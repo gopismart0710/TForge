@@ -85,3 +85,15 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Found and fixed: a purchase return read its own row in the same statement, which cannot see it; the row is now read in a second statement.
 - Tests: 12 purchase API tests; suite 81 of 81 (calc 14, db, audit and valuation 30, API including masters and purchase 37).
 - Not built yet: the purchase screens (React, needs the build step), supplier debit notes and GST, scrap and rework.
+
+## Purchase screens (React, apps/web)
+
+- Sign-in, Inspections (record an inspection, then post rejects to the rejected store), and Purchase returns (record a return, list of returns with values).
+- Every save sends an idempotency key, so a double-click or a retry cannot create two records.
+- Money and quantities are shown as the server returns them; the browser does no arithmetic on values.
+- Checked: typecheck passes; build passes; the full purchase flow (inspection, post rejects, return, list) runs through the web proxy with the MIC-17/0671 figures (8,750 moved to rejects; 3,500 reversed on a 2,000 return).
+- Found and fixed while testing: zero accepted or rejected quantities were refused. An inspection with no rejects is valid and is now accepted.
+- Inspection source document is optional until goods-receipt documents exist; the server marks the record MANUAL.
+- Not yet checked: the screens have not been viewed in a browser; the layout and wording still need a look on screen.
+- Not built: supplier debit notes and GST, scrap and rework, role-based hiding of menu items (the screens rely on the API's permission checks, so a user without access sees an error, not a hidden screen).
+- Sample company seed script is for development only (scripts/seed-sample.ts).

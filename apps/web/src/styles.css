@@ -1,0 +1,30 @@
+:root { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #1d2733; background: #f4f6f8; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+h1 { margin: 0 0 12px; font-size: 22px; }
+h2 { font-size: 18px; margin: 20px 0 8px; }
+h3 { font-size: 16px; margin: 0 0 8px; }
+.top { display: flex; align-items: center; gap: 24px; padding: 10px 20px; background: #0f3b57; color: #fff; }
+.top nav { display: flex; gap: 6px; flex: 1; }
+main { padding: 16px 20px 40px; max-width: 980px; margin: 0 auto; }
+.card { background: #fff; border: 1px solid #d9e0e7; border-radius: 8px; padding: 16px; margin: 8px 0 12px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(200px, 1fr)); gap: 12px 16px; }
+.full { grid-column: 1 / -1; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+input, select { padding: 8px; border: 1px solid #b8c3cd; border-radius: 6px; font-size: 15px; background: #fff; }
+button { padding: 9px 16px; border: 0; border-radius: 6px; background: #0f7b8a; color: #fff; font-size: 15px; cursor: pointer; }
+button:disabled { background: #9fb3bd; cursor: default; }
+button.tab { background: transparent; color: #cfe3ec; }
+button.tab.active { background: #fff; color: #0f3b57; }
+button.link { background: none; color: inherit; text-decoration: underline; padding: 0 4px; }
+.top button.link { color: #cfe3ec; }
+.actions { display: flex; justify-content: flex-end; }
+.error { color: #a32020; }
+.ok { color: #1c6b34; }
+.warn { color: #8a5a00; }
+.muted { color: #5b6b7a; font-size: 14px; }
+table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #d9e0e7; }
+th, td { padding: 8px 10px; border-bottom: 1px solid #e6ebf0; text-align: left; font-size: 14px; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.login { min-height: 100vh; display: grid; place-items: center; }
+.login .card { width: 340px; display: grid; gap: 12px; }

@@ -223,3 +223,14 @@ test("purchase return: a viewer can list returns with the value of each", async 
   assert.ok(r.body.length >= 1);
   assert.ok(r.body.every((row: { value_amount: string }) => /^\d+\.\d{2}$/.test(row.value_amount)));
 });
+
+test("inspection: a source document is optional; the server marks the record MANUAL until receipts exist", async () => {
+  const token = await buyerToken();
+  const r = await call("POST", "/inspections", token, {
+    plant_id: plant, item_id: item, inspection_type: "INCOMING",
+    inspected_qty: "4", accepted_qty: "4", rejected_qty: "0",
+  });
+  assert.equal(r.status, 201);
+  const row = await db.query(`SELECT source_doc_type FROM inspection WHERE inspection_id=$1`, [r.body.inspection_id]);
+  assert.equal(row.rows[0].source_doc_type, "MANUAL");
+});

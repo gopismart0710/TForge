@@ -371,10 +371,13 @@ function bodyObject(body: unknown): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
-function requireQty(v: unknown, name: string): string {
+function requireQty(v: unknown, name: string, allowZero = false): string {
   const s = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
-  if (!QTY_PATTERN.test(s) || Number(s) <= 0) {
-    throw new HttpError(400, "VALIDATION", `${name} must be a positive quantity with up to 3 decimals`);
+  const ok = QTY_PATTERN.test(s) && (allowZero ? true : Number(s) > 0);
+  if (!ok) {
+    throw new HttpError(400, "VALIDATION", allowZero
+      ? `${name} must be a quantity of zero or more, with up to 3 decimals`
+      : `${name} must be a positive quantity with up to 3 decimals`);
   }
   return s;
 }
@@ -411,19 +414,21 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         }
         const plantId = requireUuid(b.plant_id, "plant_id");
         const itemId = requireUuid(b.item_id, "item_id");
-        const sourceId = requireUuid(b.source_doc_id, "source_doc_id");
+        // Optional until goods-receipt documents exist: the server then generates the reference and marks it MANUAL.
+        const sourceId = b.source_doc_id === undefined || b.source_doc_id === null || b.source_doc_id === ""
+          ? null : requireUuid(b.source_doc_id, "source_doc_id");
         const inspected = requireQty(b.inspected_qty, "inspected_qty");
-        const accepted = typeof b.accepted_qty === "undefined" ? "0" : requireQty(b.accepted_qty, "accepted_qty");
-        const rejected = typeof b.rejected_qty === "undefined" ? "0" : requireQty(b.rejected_qty, "rejected_qty");
+        const accepted = typeof b.accepted_qty === "undefined" ? "0" : requireQty(b.accepted_qty, "accepted_qty", true);
+        const rejected = typeof b.rejected_qty === "undefined" ? "0" : requireQty(b.rejected_qty, "rejected_qty", true);
         await requireSameCompany(c, "plant", "plant_id", plantId, s.companyId, "plant_id");
         await requireSameCompany(c, "item", "item_id", itemId, s.companyId, "item_id");
         // R7 (accepted + rejected = inspected) is enforced by the table; a mismatch returns 400 BUSINESS_RULE.
         const row = (await c.query(
           `INSERT INTO inspection (company_id, plant_id, inspection_type, item_id, source_doc_type, source_doc_id,
                                    inspected_qty, accepted_qty, rejected_qty, inspected_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           VALUES ($1,$2,$3,$4,$5,COALESCE($6::uuid, gen_random_uuid()),$7,$8,$9,$10)
            RETURNING inspection_id, plant_id, item_id, inspected_qty::text, accepted_qty::text, rejected_qty::text`,
-          [s.companyId, plantId, type, itemId, typeof b.source_doc_type === "string" ? b.source_doc_type : "MANUAL", sourceId,
+          [s.companyId, plantId, type, itemId, sourceId ? (typeof b.source_doc_type === "string" ? b.source_doc_type : "MATERIAL_INWARD") : "MANUAL", sourceId,
            inspected, accepted, rejected, s.userId],
         )).rows[0];
         return { status: 201, body: row };

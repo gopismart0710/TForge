@@ -33,3 +33,26 @@ Manufacturing ERP. Stage 1 foundation: database engine and consistency tests.
    DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test npm run start:api
 
 Sign in: POST /api/v1/auth/login with company, username, password. Then send the token as `Authorization: Bearer <token>`.
+
+## Run the screens (Stage 1, purchase side)
+
+Use three terminal windows. Each command goes in its own window, in the project folder.
+
+1. Start the database (port 5433) and make sure migrations 001 to 007 are applied (see above).
+2. Window 1, start the API:
+
+   DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test PORT=3000 npm run start:api
+
+3. Window 2, start the screens:
+
+   npm run dev:web
+
+4. Open http://localhost:5173 in a browser.
+
+To create a sample company for trying the screens (development only, clearly marked as test data):
+
+   DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test node --experimental-strip-types scripts/seed-sample.ts
+
+Sign in with company code SAMPLE-CO, user name "sample", password "sample-pass-123".
+
+To check the screens compile: npm run typecheck:web. To build them: npm run build:web.

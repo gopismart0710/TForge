@@ -11,15 +11,25 @@
     "test:db": "node --experimental-strip-types --test db/tests/*.test.ts",
     "test:api": "node --experimental-strip-types --test apps/api/test/*.test.ts",
     "test": "npm run test:calc && npm run test:db && npm run test:api",
-    "start:api": "node --experimental-strip-types apps/api/src/main.ts"
+    "start:api": "node --experimental-strip-types apps/api/src/main.ts",
+    "dev:web": "vite --config apps/web/vite.config.ts",
+    "build:web": "vite build --config apps/web/vite.config.ts",
+    "typecheck:web": "tsc -p apps/web/tsconfig.json"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
   }
 }
