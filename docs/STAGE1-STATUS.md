@@ -13,6 +13,7 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 | Shortage check (R2) | Issue above available stock refused with `R2_STOCK_SHORT` | Refused; balance unchanged |
 | Duplicate posting (R4) | One movement per posting key (constraint fixed during testing) | Second post with same key refused |
 | Atomic posting (R15) | Failed step rolls back the whole posting | No partial ledger rows left |
+| Audit trail (R12) | Trigger on 13 masters and document tables writes who, when, what changed (before and after), and the reason, in the same transaction (migration 003) | 5 tests: create, update with reason, delete, missing user recorded as empty, audit trail itself locked |
 | Append-only ledger (C8) | UPDATE and DELETE on stock ledger, production entries and audit log refused | Refused |
 | Reconciliation (C7) | `reconcile_stock()` finds any balance changed outside posting | Detects a deliberate 5-unit tamper |
 | Inspection identity (R7) | Accepted + rejected = inspected | Legacy case 10,000 + 5,000 = 15,000 passes; mismatch refused |
@@ -28,15 +29,17 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Database consistency: 15 of 15 pass.
 - Run with `npm test`.
 
+- Calculation library: 14 of 14. Database and audit consistency: 20 of 20 (15 + 5). Total 34 of 34.
+
 ## Defects found during Stage 1 testing
 
 1. Duplicate posting protection was weaker than designed. The unique key included an optional source-line column, which allows repeats when that column is empty. Fixed: the posting key is now unique on its own.
 
 ## Not yet built (Stage 1 remaining)
 
-- Authentication, sessions and password handling
+- Authentication, sessions and password handling (next step)
 - Role and permission enforcement in the API (matrix is in Stage 0, file 04)
-- Generic audit trigger on master and document tables
+- Audit trigger for the BOM version table (needs a company lookup through the BOM header)
 - Company, plant, FY and numbering administration screens
 - Master data APIs and screens (customers, suppliers, items, UOMs, warehouses)
 - React shell: navigation, tables, forms, status indicators
