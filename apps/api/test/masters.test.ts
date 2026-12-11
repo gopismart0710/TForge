@@ -256,3 +256,21 @@ test("amend: an empty change, a bad value, and a record from another company are
   const untouched = await db.query(`SELECT name FROM supplier WHERE supplier_id=$1`, [otherCo.rows[0].supplier_id]);
   assert.equal(untouched.rows[0].name, "Elsewhere");
 });
+
+test("deactivate: a deactivated unit of measure cannot be used on new records, and can be reactivated", async () => {
+  const token = await adminToken();
+  const u = await call("POST", "/uoms", token, { code: "DEACT" });
+  assert.equal(u.status, 201);
+  const off = await call("PATCH", `/uoms/${u.body.uom_id}`, token, { is_active: false });
+  assert.equal(off.status, 200);
+  assert.equal(off.body.is_active, false);
+
+  const item = await call("POST", "/items", token, { code: "IT-DEACT", description: "Test", category_id: category, base_uom_id: u.body.uom_id });
+  assert.equal(item.status, 400);
+  assert.equal(item.body.code, "REFERENCE");
+
+  const on = await call("PATCH", `/uoms/${u.body.uom_id}`, token, { is_active: true });
+  assert.equal(on.status, 200);
+  const ok = await call("POST", "/items", token, { code: "IT-DEACT", description: "Test", category_id: category, base_uom_id: u.body.uom_id });
+  assert.equal(ok.status, 201);
+});

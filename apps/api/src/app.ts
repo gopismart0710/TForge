@@ -43,6 +43,7 @@ const resources: Resource[] = [
   {
     path: "customers", table: "customer", idColumn: "customer_id", permission: "CUSTOMER",
     fields: [
+      { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
       { name: "gstin", kind: "text" },
@@ -54,6 +55,7 @@ const resources: Resource[] = [
   {
     path: "suppliers", table: "supplier", idColumn: "supplier_id", permission: "SUPPLIER",
     fields: [
+      { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
       { name: "gstin", kind: "text" },
@@ -65,6 +67,7 @@ const resources: Resource[] = [
   {
     path: "uoms", table: "uom", idColumn: "uom_id", permission: "UOM",
     fields: [
+      { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "decimals", kind: "int", min: 0, max: 6 },
       { name: "rounding_rule", kind: "enum", values: ["NONE", "UP", "NEAREST"] },
@@ -73,6 +76,7 @@ const resources: Resource[] = [
   {
     path: "warehouses", table: "warehouse", idColumn: "warehouse_id", permission: "WAREHOUSE",
     fields: [
+      { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
       { name: "kind", kind: "enum", required: true, values: ["RAW", "PRODUCTION", "WIP", "FINISHED", "REJECTED", "SCRAP", "VENDOR"] },
@@ -82,6 +86,7 @@ const resources: Resource[] = [
   {
     path: "items", table: "item", idColumn: "item_id", permission: "ITEM",
     fields: [
+      { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "description", kind: "text", required: true },
       { name: "category_id", kind: "ref", table: "item_category", pk: "category_id", required: true },
@@ -164,6 +169,8 @@ async function inTransaction<T>(db: Pool, userId: string, fn: (c: PoolClient) =>
   }
 }
 
+const ACTIVE_TABLES = new Set(["customer", "supplier", "uom", "warehouse", "item"]);
+
 /** Validates a request body against a resource. Returns only the known, cleaned fields. */
 async function validate(
   db: Pool | PoolClient,
@@ -210,8 +217,9 @@ async function validate(
       case "ref": {
         if (typeof raw !== "string") throw new HttpError(400, "VALIDATION", `${f.name} must be an id`);
         // The referenced row must exist AND belong to the same company. Foreign keys alone do not check this.
+        const activeOnly = ACTIVE_TABLES.has(f.table) ? " AND is_active" : "";
         const found = await db.query(
-          `SELECT 1 FROM ${f.table} WHERE ${f.pk} = $1 AND company_id = $2`,
+          `SELECT 1 FROM ${f.table} WHERE ${f.pk} = $1 AND company_id = $2${activeOnly}`,
           [raw, companyId],
         );
         if (found.rowCount === 0) throw new HttpError(400, "REFERENCE", `${f.name} does not exist in this company`);
@@ -437,8 +445,9 @@ function requireUuid(v: unknown, name: string): string {
 
 /** Returns the warehouse's plant when it belongs to the company and has the expected kind. */
 async function warehouseFor(db: PoolClient, company: string, id: string, kind: string, name: string): Promise<string> {
-  const r = await db.query(`SELECT plant_id, kind FROM warehouse WHERE warehouse_id=$1 AND company_id=$2`, [id, company]);
+  const r = await db.query(`SELECT plant_id, kind, is_active FROM warehouse WHERE warehouse_id=$1 AND company_id=$2`, [id, company]);
   if (r.rowCount === 0) throw new HttpError(400, "REFERENCE", `${name} does not exist in this company`);
+  if (!r.rows[0].is_active) throw new HttpError(400, "REFERENCE", `${name} is deactivated`);
   if (r.rows[0].kind !== kind) throw new HttpError(400, "VALIDATION", `${name} must be a ${kind} store`);
   return r.rows[0].plant_id as string;
 }

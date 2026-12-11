@@ -41,6 +41,9 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Migration 016 and `is_active` on units and warehouses (customers, suppliers, items already had it). Deactivate with `PATCH` and `{"is_active": false}`. A deactivated master is refused in new references from the API and in warehouse checks on shop and purchase routes. Test in `masters.test.ts`.
+- Open: stock posting in the database does not yet check whether a warehouse is active. A deactivated warehouse can still receive stock if a caller posts to it directly.
+
 - Migration 014: audit trail for BOM versions, with the company looked up through the BOM header. Test: `db/tests/bom_audit.test.ts`.
 - Migration 015: edit permissions for suppliers, units, warehouses and items (customers already had one).
 - `PATCH /api/v1/{masters}/{id}`: amends only the fields sent; requires `<MASTER>.EDIT`; refuses an empty change (400) and a record from another company (404). Audited with the old values. Tests in `apps/api/test/masters.test.ts`.
@@ -49,7 +52,6 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 - Company, plant, FY and numbering administration screens
 - Master data screens (list, create, edit) for customers, suppliers, units, warehouses and items
-- Deactivate endpoints for masters (edit exists, see below)
 - Idempotency-Key is optional on writes for now; the spec requires it on every write, so it will become mandatory once the screens send it
 - Role administration screens and seed roles for the 15 Stage 0 roles
 - React shell: navigation, tables, forms, status indicators
