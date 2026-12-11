@@ -107,3 +107,15 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - reconcile_layers detects any layer that no longer agrees with its balance.
 - Tests: 7 costing tests. Suite: calc 14, db, audit, valuation and costing 37, API 38.
 - Not built: a settings screen to choose the method (it is set in the database for now); per-item costing if you want it per item rather than per company.
+
+## Decisions (2026-12-11)
+
+- D2: costing is per company (FIFO or weighted average), not per item. Confirmed by the customer.
+- D3: material issued to the shop floor is tied to the job card whose process is in progress. An issue is allowed only when the job card is IN_PROGRESS and its last production entry is START or RESUME (not PAUSE). Each issue is limited to the BOM required quantity on that material line. Stock moves raw store to WIP store at the same value, and the value is recorded on the job material line (issued_value), which gives the job's material cost.
+
+## Shop-floor issue (migration 009)
+
+- POST /api/v1/job-cards/{id}/issues (PRODUCTION.ISSUE): refusals PROCESS_NOT_RUNNING, JOB_NOT_IN_PROGRESS, ITEM_NOT_IN_BOM, OVER_ISSUE, R2_STOCK_SHORT, each with its own code.
+- Tests: 7 database tests and 3 API tests. Suite: calc 14, database 44, API 41 = 99 of 99.
+- Open question: "process in progress" is modelled on the job card (started, not paused). Routing operations (named steps such as cutting or crimping, each with its own issues) are not built yet; they belong to Stage 4. If the customer needs issues per operation, the routing must come first.
+- Not built: returns from the shop floor (unused material back to raw), production entries from the screens, job release and start screens, and the job material cost report.

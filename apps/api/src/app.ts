@@ -225,10 +225,22 @@ function requestHash(path: string, body: unknown): string {
   return createHash("sha256").update(path + "\n" + JSON.stringify(body ?? null)).digest("hex");
 }
 
+/** Rule refusals raised by the database. Each message starts with its code. */
+const RULE_CODES = ["R2_STOCK_SHORT", "OVER_ISSUE", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING"];
+const RULE_MESSAGES: Record<string, string> = {
+  R2_STOCK_SHORT: "not enough stock available for this quantity",
+  OVER_ISSUE: "this quantity would issue more than the job card requires",
+  ITEM_NOT_IN_BOM: "this item is not a material of the job card",
+  JOB_NOT_IN_PROGRESS: "the job card is not in progress",
+  PROCESS_NOT_RUNNING: "the process is not running (it has not started, or it is paused)",
+};
+
 function mapDbError(err: unknown): HttpError | null {
   const code = (err as { code?: string }).code;
-  if (String((err as Error).message ?? "").includes("R2_STOCK_SHORT")) {
-    return new HttpError(400, "R2_STOCK_SHORT", "not enough stock available for this quantity");
+  const message = String((err as Error).message ?? "");
+  const rule = RULE_CODES.find((r) => message.includes(r));
+  if (rule) {
+    return new HttpError(400, rule, RULE_MESSAGES[rule] ?? message);
   }
   if (code === "23505") return new HttpError(409, "DUPLICATE", "a record with this code already exists");
   if (code === "23514") return new HttpError(400, "BUSINESS_RULE", "the value breaks a business rule");
@@ -502,6 +514,26 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
           [id],
         )).rows[0];
         return { status: 201, body: row };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/issues$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.ISSUE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_shop_issue($1,$2,$3,$4,$5,$6)::text AS v`,
+          [jobId, raw, wip, item, qty, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, item_id: item, qty, issued_value: value } };
       });
     },
   },
