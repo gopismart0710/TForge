@@ -105,5 +105,5 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Weighted average: issues leave at the running average of the balance.
 - The method cannot change once the company has stock movements (enforced by the database).
 - reconcile_layers detects any layer that no longer agrees with its balance.
-- Tests: 9 costing tests. Suite: calc 14, db, audit, valuation and costing 37, API 38.
+- Tests: 7 costing tests. Suite: calc 14, db, audit, valuation and costing 37, API 38.
 - Not built: a settings screen to choose the method (it is set in the database for now); per-item costing if you want it per item rather than per company.
