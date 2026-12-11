@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, explain, newKey, type Warehouse } from "./api";
+import { api, explain, money, newKey, type Warehouse } from "./api";
 
 interface JobRow { job_card_id: string; doc_number: string; status: string; qty: string; pending_qty: string }
 interface MaterialRow {
@@ -34,6 +34,11 @@ export function Jobs() {
   const [rawReturn, setRawReturn] = useState("");
   const [wipReturn, setWipReturn] = useState("");
   const key = useRef<string | null>(null);
+  const [cost, setCost] = useState<Record<string, string> | null>(null);
+  const [outputType, setOutputType] = useState<"PRODUCED" | "REJECTED" | "SCRAP">("PRODUCED");
+  const [outQty, setOutQty] = useState("");
+  const [fgStore, setFgStore] = useState("");
+  const fgStores = warehouses.filter((w) => w.kind === "FINISHED");
 
   const job = jobs.find((j) => j.job_card_id === jobId);
   const rawStores = warehouses.filter((w) => w.kind === "RAW");
@@ -41,7 +46,49 @@ export function Jobs() {
 
   async function loadMaterials(id: string) {
     setMaterials(await api<MaterialRow[]>("GET", `/job-cards/${id}/materials`));
+    setCost(await api<Record<string, string>>("GET", `/job-cards/${id}/cost`));
   }
+
+  async function release() {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api("POST", `/job-cards/${jobId}/release`, {}, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: "Job released. It can now be started." });
+      setJobs(await api<JobRow[]>("GET", "/job-cards"));
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recordOutput(e: FormEvent) {
+    e.preventDefault();
+    if (!QTY.test(outQty) || Number(outQty) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    const body = outputType === "PRODUCED"
+      ? { output_type: outputType, qty: outQty, wip_warehouse_id: wip, fg_warehouse_id: fgStore }
+      : { output_type: outputType, qty: outQty };
+    try {
+      const r = await api<{ material_value: string }>("POST", `/job-cards/${jobId}/outputs`, body, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: outputType === "PRODUCED"
+        ? `Recorded ${outQty} produced. Material charged ${r.material_value}.`
+        : `Recorded ${outQty} ${outputType.toLowerCase()}.` });
+      setOutQty("");
+      setJobs(await api<JobRow[]>("GET", "/job-cards"));
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
 
   useEffect(() => {
     Promise.all([api<JobRow[]>("GET", "/job-cards"), api<Warehouse[]>("GET", "/warehouses")])
@@ -121,6 +168,9 @@ export function Jobs() {
           </select>
         </label>
         <div className="actions full">
+          {job?.status === "DRAFT" && (
+            <button onClick={release} disabled={busy}>Release job</button>
+          )}
           {ENTRIES.map((t) => (
             <button key={t} onClick={() => change(t)} disabled={busy || !job} className={t === "COMPLETE" ? "secondary" : undefined}>
               {t.charAt(0) + t.slice(1).toLowerCase()}
@@ -129,6 +179,22 @@ export function Jobs() {
         </div>
         {message && <p className={message.kind === "ok" ? "ok full" : "error full"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
       </div>
+
+      {cost && (
+        <div className="card">
+          <h3>Material cost of this job</h3>
+          <table>
+            <tbody>
+              <tr><td>Issued to shop floor</td><td className="num">{money(cost.material_issued)}</td></tr>
+              <tr><td>Returned to store</td><td className="num">{money(cost.material_returned)}</td></tr>
+              <tr><td>Consumed by production</td><td className="num">{money(cost.material_consumed)}</td></tr>
+              <tr><td>Still at shop floor</td><td className="num">{money(cost.material_at_shop_floor)}</td></tr>
+              <tr><td>Finished goods value</td><td className="num">{money(cost.finished_goods_value)}</td></tr>
+            </tbody>
+          </table>
+          <p className="muted">Material cost only. Labour and overhead are not included yet.</p>
+        </div>
+      )}
 
       <h3>Materials on this job</h3>
       <table>
@@ -198,6 +264,31 @@ export function Jobs() {
           <div className="full actions"><button type="submit" disabled={busy || !job || job.status === "DRAFT" || job.status === "RELEASED"}>Return</button></div>
         </form>
       </div>
+      <form className="card grid" onSubmit={recordOutput}>
+        <h3 className="full">Record production</h3>
+        <label>What happened
+          <select value={outputType} onChange={(e) => setOutputType(e.target.value as "PRODUCED" | "REJECTED" | "SCRAP")}>
+            <option value="PRODUCED">Produced (good)</option>
+            <option value="REJECTED">Rejected</option>
+            <option value="SCRAP">Scrap</option>
+          </select>
+        </label>
+        <label>Quantity
+          <input inputMode="decimal" value={outQty} onChange={(e) => setOutQty(e.target.value)} required />
+        </label>
+        {outputType === "PRODUCED" && (
+          <label>Finished goods store
+            <select value={fgStore} onChange={(e) => setFgStore(e.target.value)} required>
+              <option value="">Choose a store</option>
+              {fgStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
+            </select>
+          </label>
+        )}
+        <div className="full actions">
+          <button type="submit" disabled={busy || !job || job.status !== "IN_PROGRESS" || (outputType === "PRODUCED" && !fgStore)}>Record</button>
+        </div>
+        {outputType !== "PRODUCED" && <p className="muted full">Rejected and scrap are recorded for reporting; stock is not moved yet.</p>}
+      </form>
     </section>
   );
 }

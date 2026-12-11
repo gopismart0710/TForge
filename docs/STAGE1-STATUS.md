@@ -141,3 +141,15 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Tests: 5 database job-status tests and 3 API job tests. Suite: calc 14, database 52, API 46 = 112 of 112.
 - Found and fixed: sample stock posted before migration 008 had no costing layers, so issues from it carried zero value. Rule: stock must be posted after migrations are applied. The sample was rebuilt and the seed now checks that layers reconcile.
 - Not built: job release (DRAFT to RELEASED) screen, production quantity entry (produced, rejected, scrap), consumption of material by production, and the material cost report.
+
+## Release, production output and job cost (migrations 012 and 013)
+
+- Release: DRAFT -> RELEASED (POST /api/v1/job-cards/{id}/release). A job needs at least one material line.
+- Production output (POST /api/v1/job-cards/{id}/outputs, PRODUCTION.PRODUCE):
+  - PRODUCED: charges each BOM line (qty per unit x produced qty) from the job's shop-floor balance at the store's cost, and receives the finished goods at that same value. Refused when the shop floor holds too little of any material (MATERIAL_SHORT_AT_SHOP, nothing posted) or when the quantity exceeds what is pending (OVER_PRODUCED).
+  - REJECTED and SCRAP: recorded as production entries only; no stock moves yet.
+- Job cost (GET /api/v1/job-cards/{id}/cost): material issued, returned, consumed, still at shop floor, and finished goods value. Material only; no labour or overhead.
+- Fixed: the running check looked at the latest entry of any type, so a REJECTED or SCRAP entry would have stopped the process. Now only START, PAUSE, RESUME and COMPLETE count (migration 013).
+- Fixed: migration 013 was first built from an older copy of the shop-issue function, which reinstated the BOM cap. Caught by a test and rebuilt from the latest function.
+- Tests: 7 database output and release tests; 2 API output tests. Suite: calc 14, database 59, API 48 = 121 of 121.
+- Not built: scrap and rejected stock movements (where rejected finished goods go, and whether scrap is written off), labour and overhead in the job cost, the job cost report across jobs, and per-operation routing (Stage 4).

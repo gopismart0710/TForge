@@ -19,6 +19,7 @@ let company: string;
 let plant: string;
 let raw: string;
 let wip: string;
+let fgStore: string;
 let comp: string;
 let job: string;
 let token: string;
@@ -47,6 +48,7 @@ before(async () => {
   comp = (await db.query(`INSERT INTO item (company_id,code,description,category_id,base_uom_id) VALUES ($1,'RM-1','Component',$2,$3) RETURNING item_id`, [company, cat, uom])).rows[0].item_id;
   raw = (await db.query(`INSERT INTO warehouse (company_id,plant_id,code,kind,name) VALUES ($1,$2,'RAW','RAW','Raw') RETURNING warehouse_id`, [company, plant])).rows[0].warehouse_id;
   wip = (await db.query(`INSERT INTO warehouse (company_id,plant_id,code,kind,name) VALUES ($1,$2,'WIP','WIP','WIP') RETURNING warehouse_id`, [company, plant])).rows[0].warehouse_id;
+  fgStore = (await db.query(`INSERT INTO warehouse (company_id,plant_id,code,kind,name) VALUES ($1,$2,'FG','FINISHED','FG') RETURNING warehouse_id`, [company, plant])).rows[0].warehouse_id;
   const bomId = (await db.query(`INSERT INTO bom_header (company_id,parent_item_id) VALUES ($1,$2) RETURNING bom_id`, [company, fg])).rows[0].bom_id;
   const ver = (await db.query(`INSERT INTO bom_version (bom_id,revision,status) VALUES ($1,1,'DRAFT') RETURNING bom_version_id`, [bomId])).rows[0].bom_version_id;
   const po = (await db.query(`INSERT INTO production_order (company_id,plant_id,fy_id,doc_number,doc_date,item_id,bom_version_id,planned_qty,status)
@@ -57,7 +59,7 @@ before(async () => {
 
   const hash = await hashPassword(PASSWORD);
   const shopRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'SHOP','Shop') RETURNING role_id`, [company])).rows[0].role_id;
-  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','ITEM.VIEW')`, [shopRole]);
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','ITEM.VIEW')`, [shopRole]);
   const viewerRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'VIEWER','Viewer') RETURNING role_id`, [company])).rows[0].role_id;
   await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = 'PRODUCTION.VIEW'`, [viewerRole]);
   const shopUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'shop','Shop',$2) RETURNING user_id`, [company, hash])).rows[0].user_id;
@@ -116,4 +118,23 @@ test("a user without PRODUCTION.ENTRY cannot change job status (403)", async () 
 test("an unknown entry type is refused with 400 VALIDATION", async () => {
   const r = await call("POST", `/job-cards/${job}/entries`, token, { entry_type: "BREAK" });
   assert.equal(r.status, 400);
+});
+
+test("output: resume, produce 60 (180 consumed at 2.00 = 360.00); the cost summary shows it", async () => {
+  assert.equal((await call("POST", `/job-cards/${job}/entries`, token, { entry_type: "RESUME" })).status, 201);
+  const out = await call("POST", `/job-cards/${job}/outputs`, token,
+    { output_type: "PRODUCED", qty: "60", wip_warehouse_id: wip, fg_warehouse_id: fgStore }, { "idempotency-key": randomUUID() });
+  assert.equal(out.status, 201);
+  assert.equal(out.body.material_value, "360.00");
+  const cost = await call("GET", `/job-cards/${job}/cost`, viewerToken);
+  assert.equal(cost.status, 200);
+  assert.equal(cost.body.material_consumed, "360.00");
+  assert.equal(cost.body.finished_goods_value, "360.00");
+});
+
+test("output: producing more material than the shop floor holds is refused (MATERIAL_SHORT_AT_SHOP)", async () => {
+  const r = await call("POST", `/job-cards/${job}/outputs`, token,
+    { output_type: "PRODUCED", qty: "100", wip_warehouse_id: wip, fg_warehouse_id: fgStore });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.code, "MATERIAL_SHORT_AT_SHOP");
 });

@@ -226,7 +226,7 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED"];
 const RULE_MESSAGES: Record<string, string> = {
   R2_STOCK_SHORT: "not enough stock available for this quantity",
   JOB_NOT_OPEN: "returns are allowed only while the job is in progress or completed",
@@ -234,6 +234,11 @@ const RULE_MESSAGES: Record<string, string> = {
   NOT_RUNNING: "the job is not running, so there is nothing to pause",
   NOT_PAUSED: "the job is not paused",
   ENTRY_NOT_SUPPORTED: "this entry type is not supported",
+  JOB_NOT_DRAFT: "only a draft job can be released",
+  NO_MATERIALS: "the job has no material lines to issue",
+  MATERIAL_SHORT_AT_SHOP: "the shop floor does not hold enough of a material for this output; issue more first",
+  OVER_PRODUCED: "this quantity is more than is pending on the job",
+  OUTPUT_NOT_SUPPORTED: "this output type is not supported",
   RETURN_EXCEEDS_ISSUED: "this quantity is more than is outstanding on the job for this item",
   ITEM_NOT_IN_BOM: "this item is not a material of the job card",
   JOB_NOT_IN_PROGRESS: "the job card is not in progress",
@@ -243,7 +248,8 @@ const RULE_MESSAGES: Record<string, string> = {
 function mapDbError(err: unknown): HttpError | null {
   const code = (err as { code?: string }).code;
   const message = String((err as Error).message ?? "");
-  const rule = RULE_CODES.find((r) => message.includes(r));
+  // Match the code as a whole word followed by a colon, so NOT_RUNNING does not match PROCESS_NOT_RUNNING.
+  const rule = RULE_CODES.find((r) => new RegExp(`(^|[^A-Z_])${r}:`).test(message));
   if (rule) {
     return new HttpError(400, rule, RULE_MESSAGES[rule] ?? message);
   }
@@ -609,6 +615,67 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const status = (await c.query(`SELECT status FROM job_card WHERE job_card_id=$1`, [jobId])).rows[0].status;
         return { status: 201, body: { production_entry_id: entryId, entry_type: type, job_status: status } };
       });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/release$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.ENTRY");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        await c.query(`SELECT release_job($1,$2)`, [jobId, s.userId]);
+        return { status: 200, body: { job_card_id: jobId, job_status: "RELEASED" } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/outputs$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PRODUCE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const type = b.output_type;
+        if (typeof type !== "string" || !["PRODUCED", "REJECTED", "SCRAP"].includes(type)) {
+          throw new HttpError(400, "VALIDATION", "output_type must be PRODUCED, REJECTED or SCRAP");
+        }
+        const qty = requireQty(b.qty, "qty");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        if (type === "PRODUCED") {
+          const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+          const fg = requireUuid(b.fg_warehouse_id, "fg_warehouse_id");
+          const value = (await c.query(`SELECT post_production_output($1,$2,$3,$4,$5,$6)::text AS v`,
+            [jobId, type, qty, wip, fg, s.userId])).rows[0].v as string;
+          return { status: 201, body: { job_card_id: jobId, output_type: type, qty, material_value: value } };
+        }
+        await c.query(`SELECT post_production_output($1,$2,$3,NULL,NULL,$4)`, [jobId, type, qty, s.userId]);
+        return { status: 201, body: { job_card_id: jobId, output_type: type, qty, material_value: "0.00" } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/cost$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+      if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const cost = (await ctx.db.query(
+        `SELECT COALESCE(SUM(issued_value),0)::text AS issued, COALESCE(SUM(returned_value),0)::text AS returned,
+                COALESCE(SUM(consumed_value),0)::text AS consumed,
+                COALESCE(SUM(issued_value - returned_value - consumed_value),0)::text AS at_shop_floor
+           FROM job_card_material WHERE job_card_id=$1`, [jobId])).rows[0];
+      const finished = (await ctx.db.query(
+        `SELECT COALESCE(SUM(value_amount),0)::text AS v FROM stock_ledger
+          WHERE source_doc_type='JOB_CARD_OUTPUT' AND source_doc_id=$1 AND movement_type='RECEIPT_FG'`, [jobId])).rows[0].v;
+      return { status: 200, body: { job_card_id: jobId, material_issued: cost.issued, material_returned: cost.returned,
+        material_consumed: cost.consumed, material_at_shop_floor: cost.at_shop_floor, finished_goods_value: finished } };
     },
   },
 ];

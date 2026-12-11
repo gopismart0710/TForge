@@ -13,11 +13,20 @@ async function main(): Promise<void> {
   if (co.rowCount === 0) throw new Error("run scripts/seed-sample.ts first");
   const company = co.rows[0].company_id as string;
 
+  const plant = (await db.query(`SELECT plant_id FROM plant WHERE company_id=$1 LIMIT 1`, [company])).rows[0].plant_id;
+  // Finished-goods store for production output (added once, even if the job already exists).
+  if (!(await db.query(`SELECT 1 FROM warehouse WHERE company_id=$1 AND code='SAMPLE-FG'`, [company])).rowCount) {
+    await db.query(`INSERT INTO warehouse (company_id,plant_id,code,kind,name) VALUES ($1,$2,'SAMPLE-FG','FINISHED','SAMPLE Finished goods')`, [company, plant]);
+  }
+  await db.query(`INSERT INTO role_permission (role_id, permission_id)
+      SELECT r.role_id, p.permission_id FROM role r, permission p
+       WHERE r.company_id=$1 AND r.code='SAMPLE_BUYER'
+         AND p.code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','WAREHOUSE.VIEW','ITEM.VIEW')
+       ON CONFLICT DO NOTHING`, [company]);
   if ((await db.query(`SELECT 1 FROM job_card WHERE company_id=$1 AND doc_number='SAMPLE-JC-1'`, [company])).rowCount) {
-    console.log("Sample job SAMPLE-JC-1 already exists; nothing changed.");
+    console.log("Sample job SAMPLE-JC-1 already exists; permissions and stores checked.");
     return;
   }
-  const plant = (await db.query(`SELECT plant_id FROM plant WHERE company_id=$1 LIMIT 1`, [company])).rows[0].plant_id;
   const fy = (await db.query(`INSERT INTO financial_year (company_id,code,start_date,end_date) VALUES ($1,'SAMPLE-FY','2026-04-01','2027-03-31')
                               ON CONFLICT (company_id, code) DO UPDATE SET code = EXCLUDED.code RETURNING fy_id`, [company])).rows[0].fy_id;
   const uom = (await db.query(`SELECT uom_id FROM uom WHERE company_id=$1 LIMIT 1`, [company])).rows[0].uom_id;
@@ -35,12 +44,6 @@ async function main(): Promise<void> {
       VALUES ($1,$2,$3,'SAMPLE-JC-1',$4,$5,500,500,'RELEASED') RETURNING job_card_id`, [company, plant, fy, po, ver])).rows[0].job_card_id;
   await db.query(`INSERT INTO job_card_material (job_card_id,component_item_id,uom_id,qty_per_unit,required_qty) VALUES ($1,$2,$3,3,1500)`, [job, comp, uom]);
 
-  // Shop permissions for the sample user (the sample role is created by seed-sample.ts).
-  await db.query(`INSERT INTO role_permission (role_id, permission_id)
-      SELECT r.role_id, p.permission_id FROM role r, permission p
-       WHERE r.company_id=$1 AND r.code='SAMPLE_BUYER'
-         AND p.code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','WAREHOUSE.VIEW','ITEM.VIEW')
-       ON CONFLICT DO NOTHING`, [company]);
   console.log("Sample job SAMPLE-JC-1 (released, 500 units, 1,500 of SAMPLE-LH-100) added.");
 }
 
