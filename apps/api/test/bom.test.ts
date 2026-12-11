@@ -171,3 +171,11 @@ test("BOM read: a version comes back with its components; the approver cannot ap
   assert.equal(selfApprove.status, 403);
   void approverId;
 });
+
+test("BOM versions list: every revision with its status, newest first", async () => {
+  const bom = (await db.query(`SELECT bom_id FROM bom_header WHERE company_id=$1 AND parent_item_id=$2`, [companyId, fgA])).rows[0].bom_id as string;
+  const r = await call("GET", `/boms/${bom}/versions`, viewerToken);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.map((v: { revision: number }) => v.revision), [2, 1]);
+  assert.deepEqual(r.body.map((v: { status: string }) => v.status), ["DRAFT", "APPROVED"]);
+});

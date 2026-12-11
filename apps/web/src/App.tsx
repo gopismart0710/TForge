@@ -6,8 +6,9 @@ import { PurchaseReturns } from "./PurchaseReturns";
 import { Jobs } from "./Jobs";
 import { Masters } from "./Masters";
 import { Admin } from "./Admin";
+import { Boms } from "./Boms";
 
-type Screen = "inspections" | "returns" | "jobs" | "masters" | "admin";
+type Screen = "inspections" | "returns" | "jobs" | "masters" | "admin" | "boms";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -46,12 +47,15 @@ export function App() {
           <button className={screen === "admin" ? "tab active" : "tab"} onClick={() => setScreen("admin")}>
             Admin
           </button>
+          <button className={screen === "boms" ? "tab active" : "tab"} onClick={() => setScreen("boms")}>
+            BOMs
+          </button>
         </nav>
         <button className="link" onClick={signOut}>Sign out</button>
       </header>
       <main>
         {screen === "inspections" ? <Inspections /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters /> : <Admin />}
+          : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters /> : screen === "admin" ? <Admin /> : <Boms />}
       </main>
     </div>
   );

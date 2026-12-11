@@ -1,0 +1,200 @@
+// Bills of material: create, amend a draft, approve, and open a new revision of an approved BOM.
+// The server enforces every rule; this screen only shows what the server returns.
+import { useEffect, useState } from "react";
+import { api, explain } from "./api";
+
+interface BomRow { bom_id: string; parent_code: string; latest_revision: number | string; approved_revision: number | string | null }
+interface Version { bom_version_id: string; revision: number; status: string; approved_at: string | null }
+interface Line {
+  component_item_id: string; qty_per_unit: string; uom_id: string;
+  scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean;
+}
+interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[] }
+interface Item { item_id: string; code: string; description: string; is_active?: boolean }
+interface Uom { uom_id: string; code: string }
+
+const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0 });
+
+export function Boms() {
+  const [boms, setBoms] = useState<BomRow[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [uoms, setUoms] = useState<Uom[]>([]);
+  const [bomId, setBomId] = useState<string | null>(null);
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [detail, setDetail] = useState<VersionDetail | null>(null);
+  const [lines, setLines] = useState<Line[]>([]);
+  const [parent, setParent] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  async function loadLists() {
+    try {
+      setBoms(await api<BomRow[]>("GET", "/boms"));
+      setItems(await api<Item[]>("GET", "/items"));
+      setUoms(await api<Uom[]>("GET", "/uoms"));
+    } catch (err) { setError(explain(err)); }
+  }
+  useEffect(() => { void loadLists(); }, []);
+
+  async function openBom(id: string) {
+    setError(null); setMessage(null); setDetail(null); setBomId(id);
+    try {
+      const vs = await api<Version[]>("GET", `/boms/${id}/versions`);
+      setVersions(vs);
+      if (vs[0]) await openVersion(vs[0].bom_version_id);
+    } catch (err) { setError(explain(err)); }
+  }
+
+  async function openVersion(id: string) {
+    setError(null); setMessage(null);
+    try {
+      const d = await api<VersionDetail>("GET", `/bom-versions/${id}`);
+      setDetail(d);
+      setLines(d.components.map((c) => ({ ...c, qty_per_unit: String(c.qty_per_unit) })));
+    } catch (err) { setError(explain(err)); }
+  }
+
+  async function createBom(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null); setMessage(null);
+    try {
+      const created = await api<VersionDetail>("POST", "/boms", {
+        parent_item_id: parent,
+        components: lines.map((l) => ({ ...l, qty_per_unit: l.qty_per_unit, scrap_pct: Number(l.scrap_pct), process_loss_pct: Number(l.process_loss_pct) })),
+      });
+      setMessage("BOM created as a draft.");
+      setParent(""); setLines([]);
+      await loadLists();
+      await openBom(created.bom_id);
+    } catch (err) { setError(explain(err)); }
+  }
+
+  async function saveDraft() {
+    if (!detail) return;
+    setError(null); setMessage(null);
+    try {
+      await api("PATCH", `/bom-versions/${detail.bom_version_id}/components`, {
+        components: lines.map((l) => ({ ...l, scrap_pct: Number(l.scrap_pct), process_loss_pct: Number(l.process_loss_pct) })),
+      });
+      setMessage("Draft saved.");
+      await openVersion(detail.bom_version_id);
+    } catch (err) { setError(explain(err)); }
+  }
+
+  async function approve() {
+    if (!detail) return;
+    setError(null); setMessage(null);
+    try {
+      await api("POST", `/bom-versions/${detail.bom_version_id}/approve`, {});
+      setMessage(`Revision ${detail.revision} approved.`);
+      await openBom(detail.bom_id);
+      await loadLists();
+    } catch (err) { setError(explain(err)); }
+  }
+
+  async function newRevision() {
+    if (!detail) return;
+    setError(null); setMessage(null);
+    try {
+      const d = await api<VersionDetail>("POST", `/boms/${detail.bom_id}/revisions`, { components: lines });
+      setMessage(`Revision ${d.revision} opened as a draft.`);
+      await openBom(detail.bom_id);
+      await loadLists();
+    } catch (err) { setError(explain(err)); }
+  }
+
+  const itemName = (id: string) => items.find((i) => i.item_id === id)?.code ?? id;
+  const editable = detail?.status === "DRAFT";
+
+  return (
+    <section>
+      <h2>Bills of material</h2>
+      <table>
+        <thead><tr><th>Item</th><th>Latest revision</th><th>Approved revision</th></tr></thead>
+        <tbody>
+          {boms.map((b) => (
+            <tr key={b.bom_id} className={bomId === b.bom_id ? "active" : undefined}>
+              <td><button className="link" onClick={() => void openBom(b.bom_id)}>{b.parent_code}</button></td>
+              <td>{String(b.latest_revision)}</td>
+              <td>{b.approved_revision ?? "none yet"}</td>
+            </tr>
+          ))}
+          {boms.length === 0 && <tr><td colSpan={3}>No BOMs yet.</td></tr>}
+        </tbody>
+      </table>
+
+      {bomId && versions.length > 0 && (
+        <p>
+          Revisions:{" "}
+          {versions.map((v) => (
+            <button key={v.bom_version_id} className={detail?.bom_version_id === v.bom_version_id ? "tab active" : "tab"}
+              onClick={() => void openVersion(v.bom_version_id)}>
+              {v.revision} ({v.status.toLowerCase()})
+            </button>
+          ))}
+        </p>
+      )}
+
+      {detail && (
+        <div className="card">
+          <h3>Revision {detail.revision}: {detail.status}</h3>
+          <table>
+            <thead><tr><th>Component</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
+            <tbody>
+              {lines.map((l, i) => (
+                <tr key={i}>
+                  <td>{editable ? (
+                    <select value={l.component_item_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
+                      <option value="">-</option>
+                      {items.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+                    </select>) : itemName(l.component_item_id)}</td>
+                  <td>{editable ? <input value={l.qty_per_unit} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} /> : l.qty_per_unit}</td>
+                  <td>{editable ? (
+                    <select value={l.uom_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>
+                      {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
+                    </select>) : (uoms.find((u) => u.uom_id === l.uom_id)?.code ?? "")}</td>
+                  <td>{editable ? <input type="number" min={0} value={String(l.scrap_pct)} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, scrap_pct: e.target.value } : x))} /> : String(l.scrap_pct)}</td>
+                  <td>{editable ? <input type="number" min={0} value={String(l.process_loss_pct)} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, process_loss_pct: e.target.value } : x))} /> : String(l.process_loss_pct)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="row">
+            {editable && <button onClick={() => setLines([...lines, blankLine(uoms[0]?.uom_id ?? "")])}>Add line</button>}
+            {editable && <button onClick={() => void saveDraft()}>Save draft</button>}
+            {editable && <button onClick={() => void approve()}>Approve</button>}
+            {detail.status === "APPROVED" && <button onClick={() => void newRevision()}>Open new revision</button>}
+          </div>
+        </div>
+      )}
+
+      <form className="card" onSubmit={createBom}>
+        <h3>New BOM</h3>
+        <label className="field"><span>Parent item</span>
+          <select value={parent} required onChange={(e) => setParent(e.target.value)}>
+            <option value="">-</option>
+            {items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}
+          </select></label>
+        {lines.map((l, i) => (
+          <div key={i} className="row">
+            <select value={l.component_item_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
+              <option value="">Component</option>
+              {items.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+            </select>
+            <input value={l.qty_per_unit} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} />
+            <select value={l.uom_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>
+              {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
+            </select>
+          </div>
+        ))}
+        <div className="row">
+          <button type="button" onClick={() => setLines([...lines, blankLine(uoms[0]?.uom_id ?? "")])}>Add line</button>
+          <button type="submit" disabled={!parent || lines.length === 0}>Create BOM</button>
+        </div>
+      </form>
+
+      {error && <p className="error">{error}</p>}
+      {message && <p className="ok">{message}</p>}
+    </section>
+  );
+}

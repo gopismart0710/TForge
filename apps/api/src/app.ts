@@ -568,6 +568,21 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
   },
   {
     method: "GET",
+    pattern: /^\/api\/v1\/boms\/[0-9a-fA-F-]{36}\/versions$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT v.bom_version_id, v.revision, v.status, v.approved_at
+           FROM bom_version v JOIN bom_header bh USING (bom_id)
+          WHERE v.bom_id = $1 AND bh.company_id = $2
+          ORDER BY v.revision DESC`,
+        [path.split("/")[4], s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
     pattern: /^\/api\/v1\/boms$/,
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "BOM.VIEW");

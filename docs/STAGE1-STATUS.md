@@ -41,7 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
-- BOM endpoints: `POST /boms` (create, revision 1 as a draft), `POST /boms/{id}/revisions` (new draft; refused while a draft is open), `PATCH /bom-versions/{id}/components` (amend a draft only), `GET /boms`, `GET /bom-versions/{id}`. Components are checked for active items and units in the company, positive quantities, and no self-reference. Approval (migration 017) applies to these versions. Migration 020 audits component changes. Tests in `bom.test.ts`. BOM screens are not built yet.
+- BOM endpoints: `POST /boms` (create, revision 1 as a draft), `POST /boms/{id}/revisions` (new draft; refused while a draft is open), `PATCH /bom-versions/{id}/components` (amend a draft only), `GET /boms`, `GET /bom-versions/{id}`. Components are checked for active items and units in the company, positive quantities, and no self-reference. Approval (migration 017) applies to these versions. Migration 020 audits component changes. Tests in `bom.test.ts`. `GET /boms/{id}/versions` lists the revisions.
+- BOM screen on the web (BOMs tab): list, create, amend a draft, approve, open a new revision. Typecheck and build pass. NOT yet checked in a browser.
 
 - Migration 019: company and numbering administration. `GET` and `PATCH /company` (the code is not editable); `GET` and `POST /document-sequences` (POST sets the prefix and next number for a plant, year and document type). A next number can never go backwards (NUMBER_RESET). Each change is audited. The costing-method lock now carries a code (COSTING_LOCKED). Tests in `admin.test.ts`.
 - Admin screen on the web (Company and Numbering). NOT yet checked in a browser.
