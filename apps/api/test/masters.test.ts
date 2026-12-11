@@ -1,0 +1,215 @@
+// Master data API tests (Stage 1): suppliers, units of measure, warehouses, items.
+// Real PostgreSQL and HTTP. Covers permissions, validation, references, duplicates, idempotency and audit.
+
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import pg from "pg";
+import { createApp } from "../src/app.ts";
+import { hashPassword } from "../../../packages/auth/src/auth.ts";
+
+const CONN = process.env.TFORGE_TEST_DB ?? "postgresql://postgres@localhost:5433/tforge_test";
+const PASSWORD = "correct-horse-battery";
+
+let db: pg.Pool;
+let server: Server;
+let base: string;
+let companyCode: string;
+let otherCompanyPlant: string;
+let plant: string;
+let category: string;
+let uom: string;
+let adminId: string;
+let viewerToken: string;
+
+before(async () => {
+  db = new pg.Pool({ connectionString: CONN, max: 8 });
+  const tag = randomUUID().slice(0, 8);
+  companyCode = `MD-${tag}`;
+
+  const co = (await db.query(
+    `INSERT INTO company (code, name, state_code) VALUES ($1,'Master Co','33') RETURNING company_id`, [companyCode])).rows[0].company_id as string;
+  plant = (await db.query(
+    `INSERT INTO plant (company_id, code, name, state_code) VALUES ($1,'P1','Plant 1','33') RETURNING plant_id`, [co])).rows[0].plant_id as string;
+  category = (await db.query(
+    `INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'RM','Raw','RAW') RETURNING category_id`, [co])).rows[0].category_id as string;
+  uom = (await db.query(
+    `INSERT INTO uom (company_id, code) VALUES ($1,'NOS') RETURNING uom_id`, [co])).rows[0].uom_id as string;
+
+  // A second company, to test that references across companies are refused
+  const other = (await db.query(
+    `INSERT INTO company (code, name, state_code) VALUES ($1,'Other Co','27') RETURNING company_id`, [`OT-${tag}`])).rows[0].company_id as string;
+  otherCompanyPlant = (await db.query(
+    `INSERT INTO plant (company_id, code, name, state_code) VALUES ($1,'X1','Other plant','27') RETURNING plant_id`, [other])).rows[0].plant_id as string;
+
+  const hash = await hashPassword(PASSWORD);
+  const mkRole = async (code: string, perms: string[]) => {
+    const r = (await db.query(`INSERT INTO role (company_id, code, name) VALUES ($1,$2,$2) RETURNING role_id`, [co, code])).rows[0].role_id as string;
+    await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = ANY($2)`, [r, perms]);
+    return r;
+  };
+  const adminRole = await mkRole("MASTER_ADMIN", [
+    "SUPPLIER.VIEW", "SUPPLIER.CREATE", "UOM.VIEW", "UOM.CREATE",
+    "WAREHOUSE.VIEW", "WAREHOUSE.CREATE", "ITEM.VIEW", "ITEM.CREATE",
+  ]);
+  const viewerRole = await mkRole("VIEWER", ["SUPPLIER.VIEW"]);
+
+  const mkUser = async (name: string) => (await db.query(
+    `INSERT INTO app_user (company_id, username, display_name, password_hash) VALUES ($1,$2,$2,$3) RETURNING user_id`,
+    [co, name, hash])).rows[0].user_id as string;
+  adminId = await mkUser("admin");
+  const viewerId = await mkUser("viewer");
+  await db.query(`INSERT INTO user_role_plant (user_id, role_id, plant_id) VALUES ($1,$2,$3)`, [adminId, adminRole, plant]);
+  await db.query(`INSERT INTO user_role_plant (user_id, role_id, plant_id) VALUES ($1,$2,$3)`, [viewerId, viewerRole, plant]);
+
+  server = createApp(db);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`;
+
+  viewerToken = (await call("POST", "/auth/login", undefined, { company: companyCode, username: "viewer", password: PASSWORD })).body.token;
+});
+
+after(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await db.end();
+});
+
+async function call(method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+async function adminToken(): Promise<string> {
+  const r = await call("POST", "/auth/login", undefined, { company: companyCode, username: "admin", password: PASSWORD });
+  assert.equal(r.status, 200);
+  return r.body.token as string;
+}
+
+test("suppliers: create, list and audit", async () => {
+  const token = await adminToken();
+  const r = await call("POST", "/suppliers", token, { code: "S-1", name: "Supplier One", credit_days: 60 });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.code, "S-1");
+
+  const list = await call("GET", "/suppliers", token);
+  assert.equal(list.status, 200);
+  assert.ok(list.body.some((s: { code: string }) => s.code === "S-1"));
+
+  const audit = await db.query(`SELECT action, user_id FROM audit_log WHERE entity_type='supplier' AND entity_id=$1`, [r.body.supplier_id]);
+  assert.equal(audit.rows[0].action, "CREATE");
+  assert.equal(audit.rows[0].user_id, adminId);
+});
+
+test("permission: a viewer can list suppliers but cannot create them (403, logged)", async () => {
+  const r = await call("POST", "/suppliers", viewerToken, { code: "S-DENY", name: "No" });
+  assert.equal(r.status, 403);
+  const denied = await db.query(`SELECT 1 FROM audit_log WHERE action='DENY' AND reason='SUPPLIER.CREATE' AND user_id=(SELECT user_id FROM app_user WHERE username='viewer' AND company_id=(SELECT company_id FROM company WHERE code=$1))`, [companyCode]);
+  assert.ok((denied.rowCount ?? 0) >= 1);
+});
+
+test("validation: unknown field type, wrong type, out of range and bad enum are refused with 400", async () => {
+  const token = await adminToken();
+  assert.equal((await call("POST", "/suppliers", token, { code: "S-2", name: "X", credit_days: -5 })).status, 400);
+  assert.equal((await call("POST", "/suppliers", token, { code: "S-3", name: "X", credit_days: "60" })).status, 400);
+  assert.equal((await call("POST", "/uoms", token, { code: "KG", decimals: 9 })).status, 400);
+  assert.equal((await call("POST", "/uoms", token, { code: "KG", rounding_rule: "SOMETIMES" })).status, 400);
+  assert.equal((await call("POST", "/warehouses", token, { code: "W9", name: "W", kind: "BOGUS", plant_id: plant })).status, 400);
+});
+
+test("uoms: create with rounding rule, duplicate refused with 409", async () => {
+  const token = await adminToken();
+  const r = await call("POST", "/uoms", token, { code: "MTRS", decimals: 3, rounding_rule: "UP" });
+  assert.equal(r.status, 201);
+  const dup = await call("POST", "/uoms", token, { code: "MTRS" });
+  assert.equal(dup.status, 409);
+  assert.equal(dup.body.code, "DUPLICATE");
+});
+
+test("warehouses: plant must belong to the same company (cross-company reference refused)", async () => {
+  const token = await adminToken();
+  const bad = await call("POST", "/warehouses", token, { code: "W-X", name: "Wrong", kind: "RAW", plant_id: otherCompanyPlant });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.code, "REFERENCE");
+
+  const ok = await call("POST", "/warehouses", token, { code: "RAW", name: "Raw store", kind: "RAW", plant_id: plant });
+  assert.equal(ok.status, 201);
+  const list = await call("GET", "/warehouses", token);
+  assert.equal(list.body.length, 1);
+});
+
+test("items: created with valid category and UOM; cross-company UOM refused", async () => {
+  const token = await adminToken();
+  const ok = await call("POST", "/items", token, {
+    code: "LH-100", description: "Lamp holder", category_id: category, base_uom_id: uom,
+    inspection_required: true, hsn_code: "85369090",
+  });
+  assert.equal(ok.status, 201);
+
+  const otherUom = (await db.query(
+    `INSERT INTO uom (company_id, code) SELECT company_id, 'FOREIGN' FROM company WHERE code <> $1 LIMIT 1 RETURNING uom_id`,
+    [companyCode],
+  )).rows[0].uom_id as string;
+  const bad = await call("POST", "/items", token, { code: "LH-101", description: "X", category_id: category, base_uom_id: otherUom });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.code, "REFERENCE");
+});
+
+test("items: duplicate code refused with 409", async () => {
+  const token = await adminToken();
+  const r = await call("POST", "/items", token, { code: "LH-100", description: "Again", category_id: category, base_uom_id: uom });
+  assert.equal(r.status, 409);
+});
+
+test("idempotency: repeating the same request returns the same answer and creates one record", async () => {
+  const token = await adminToken();
+  const key = randomUUID();
+  const body = { code: "S-IDEM", name: "Idempotent supplier" };
+  const first = await call("POST", "/suppliers", token, body, { "idempotency-key": key });
+  const second = await call("POST", "/suppliers", token, body, { "idempotency-key": key });
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.deepEqual(second.body, first.body);
+  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE code='S-IDEM' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
+  assert.equal(count.rows[0].n, 1);
+});
+
+test("idempotency: the same key with a different request is refused with 422", async () => {
+  const token = await adminToken();
+  const key = randomUUID();
+  await call("POST", "/suppliers", token, { code: "S-K1", name: "First" }, { "idempotency-key": key });
+  const r = await call("POST", "/suppliers", token, { code: "S-K2", name: "Second" }, { "idempotency-key": key });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, "IDEMPOTENCY_MISMATCH");
+});
+
+test("idempotency: simultaneous requests with one key create exactly one record", async () => {
+  const token = await adminToken();
+  const key = randomUUID();
+  const body = { code: "S-RACE", name: "Race supplier" };
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () => call("POST", "/suppliers", token, body, { "idempotency-key": key })),
+  );
+  for (const r of results) assert.equal(r.status, 201);
+  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE code='S-RACE' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
+  assert.equal(count.rows[0].n, 1);
+});
+
+test("a failed create does not leave its idempotency key behind, so the corrected request can run", async () => {
+  const token = await adminToken();
+  const key = randomUUID();
+  const bad = await call("POST", "/suppliers", token, { code: "S-RETRY" }, { "idempotency-key": key });
+  assert.equal(bad.status, 400);
+  const good = await call("POST", "/suppliers", token, { code: "S-RETRY", name: "Now complete" }, { "idempotency-key": key });
+  assert.equal(good.status, 201);
+});
