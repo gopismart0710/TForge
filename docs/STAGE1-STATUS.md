@@ -41,6 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Idempotency-Key is mandatory on every write (POST and PATCH). A write without it gets 400 IDEMPOTENCY_KEY_REQUIRED. Login and logout are the only exceptions. The web client sends a key on every write: screens pass their own key so a retry is safe, and any other write gets a fresh key. Test in `api.test.ts`.
+
 - Plants and financial years: API endpoints `/plants` and `/financial-years` (list, create, amend; plants can be deactivated). Migration 018 adds the permissions. Dates must be YYYY-MM-DD and the end must follow the start. Tests in `masters.test.ts`.
 - Nightly reconciliation: `scripts/reconcile.ts` (`npm run reconcile`). Passes on a clean database built from all migrations. It flags the test database, because the test suites deliberately tamper with stock to prove the checks catch it. Scheduling on the server is still to do.
 
@@ -60,7 +62,6 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 - Company, plant, FY and numbering administration screens
 - Master data screens (list, create, edit) for customers, suppliers, units, warehouses and items
-- Idempotency-Key is optional on writes for now; the spec requires it on every write, so it will become mandatory once the screens send it
 - Role administration screens and seed roles for the 15 Stage 0 roles
 - React shell: navigation, tables, forms, status indicators
 - Deployment to the Trustline test server

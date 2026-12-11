@@ -86,7 +86,7 @@ async function call(method: string, path: string, token?: string, body?: unknown
     headers: {
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...headers,
+      ...(method === "POST" || method === "PATCH" ? { "idempotency-key": randomUUID() } : {}), ...headers,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });

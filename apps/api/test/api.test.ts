@@ -82,6 +82,7 @@ async function call(method: string, path: string, token?: string, body?: unknown
     headers: {
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(method === "POST" || method === "PATCH" ? { "idempotency-key": randomUUID() } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -217,4 +218,21 @@ test("security: passwords are stored as scrypt hashes, never in clear", async ()
   const row = await db.query(`SELECT password_hash FROM app_user WHERE username='clerk' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
   assert.match(row.rows[0].password_hash, /^scrypt\$16384\$8\$1\$/);
   assert.ok(!row.rows[0].password_hash.includes(PASSWORD));
+});
+
+test("idempotency: a write without an Idempotency-Key is refused with 400, but login is exempt", async () => {
+  const token = await signIn("clerk");
+  const res = await fetch(base + "/customers", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ code: "NOKEY", name: "No key" }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).code, "IDEMPOTENCY_KEY_REQUIRED");
+  const login = await fetch(base + "/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ company: companyCode, username: "clerk", password: PASSWORD }),
+  });
+  assert.notEqual(login.status, 400);
 });

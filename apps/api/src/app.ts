@@ -787,6 +787,12 @@ export function createApp(db: Pool): Server {
       const body = req.method === "POST" || req.method === "PATCH" ? await readBody(req) : undefined;
       const idemHeader = req.headers["idempotency-key"];
       const idemKey = typeof idemHeader === "string" && idemHeader.trim() ? idemHeader.trim() : undefined;
+      // Every write must carry an Idempotency-Key (login and logout are the only exceptions).
+      const isWrite = req.method === "POST" || req.method === "PATCH";
+      const exempt = url.pathname === "/api/v1/auth/login" || url.pathname === "/api/v1/auth/logout";
+      if (isWrite && !exempt && !idemKey) {
+        throw new HttpError(400, "IDEMPOTENCY_KEY_REQUIRED", "the Idempotency-Key header is required on every write");
+      }
       const { status, body: out } = await route.handler({ db, session, body, idemKey }, url.pathname);
 
       if (url.pathname === "/api/v1/auth/logout" && status === 204) {

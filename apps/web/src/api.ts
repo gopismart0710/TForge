@@ -33,7 +33,12 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (session.token) headers.authorization = `Bearer ${session.token}`;
-  if (opts.idempotencyKey) headers["idempotency-key"] = opts.idempotencyKey;
+  // The API requires a key on every write. Screens pass their own key so a retried submission is safe;
+  // any other write gets a fresh key here.
+  const isWrite = method === "POST" || method === "PATCH";
+  if (isWrite && path !== "/auth/login" && path !== "/auth/logout") {
+    headers["idempotency-key"] = opts.idempotencyKey ?? newKey();
+  }
 
   const res = await fetch(`/api/v1${path}`, {
     method,
