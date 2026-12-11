@@ -41,6 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- BOM endpoints: `POST /boms` (create, revision 1 as a draft), `POST /boms/{id}/revisions` (new draft; refused while a draft is open), `PATCH /bom-versions/{id}/components` (amend a draft only), `GET /boms`, `GET /bom-versions/{id}`. Components are checked for active items and units in the company, positive quantities, and no self-reference. Approval (migration 017) applies to these versions. Migration 020 audits component changes. Tests in `bom.test.ts`. BOM screens are not built yet.
+
 - Migration 019: company and numbering administration. `GET` and `PATCH /company` (the code is not editable); `GET` and `POST /document-sequences` (POST sets the prefix and next number for a plant, year and document type). A next number can never go backwards (NUMBER_RESET). Each change is audited. The costing-method lock now carries a code (COSTING_LOCKED). Tests in `admin.test.ts`.
 - Admin screen on the web (Company and Numbering). NOT yet checked in a browser.
 - Note: every number issued updates its sequence, so each issued number also writes an audit row. This is intended under R12 but adds volume; review it when the load is known.
@@ -54,7 +56,6 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 - Migration 017: role-based approval. `BOM.APPROVE` permission and `POST /api/v1/bom-versions/{id}/approve`. Rules: the approver must hold the permission in their own company; the creator cannot approve their own version (SAME_USER_APPROVAL); only a DRAFT can be approved (BOM_NOT_DRAFT). An approved version is frozen, except that it can be retired (INACTIVE). Tests in `apps/api/test/approval.test.ts`.
 - Permissions seeded for approval of purchase orders, invoices, invoice returns and vendor material issues (`PO.APPROVE`, `INVOICE.APPROVE`, `INVOICE_RETURN.APPROVE`, `VENDOR_ISSUE.APPROVE`). These documents are not built yet, so nothing is gated by them yet.
-- BOM create and edit endpoints are not built yet (`BOM.CREATE` and `BOM.EDIT` are seeded).
 - Master data screen (web, `apps/web/src/Masters.tsx`): one screen for customers, suppliers, units, warehouses and items, with list, create, amend and activate or deactivate. Dropdowns use the new read-only lists `GET /plants` and `GET /item-categories`. Typecheck and build pass. NOT yet checked in a browser. Clearing a text field on amend is not possible yet: an empty value is treated as not sent.
 
 - Migration 016 and `is_active` on units and warehouses (customers, suppliers, items already had it). Deactivate with `PATCH` and `{"is_active": false}`. A deactivated master is refused in new references from the API and in warehouse checks on shop and purchase routes. Test in `masters.test.ts`.

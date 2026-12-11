@@ -274,6 +274,93 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
+// ---- BOMs ------------------------------------------------------------------------------------------
+
+const QTY_TEXT = /^\d{1,12}(\.\d{1,6})?$/;
+
+interface ComponentRow {
+  line_no: number;
+  component_item_id: string;
+  qty_per_unit: string;
+  uom_id: string;
+  scrap_pct: number;
+  process_loss_pct: number;
+  reserve_at_release: boolean;
+}
+
+/** Checks the component lines of a BOM version. Every item and unit must exist, be active and belong to the company. */
+async function cleanComponents(c: PoolClient, company: string, parent: string, raw: unknown): Promise<ComponentRow[]> {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new HttpError(400, "VALIDATION", "components must be a non-empty list");
+  }
+  const out: ComponentRow[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i++) {
+    const row = raw[i] as Record<string, unknown>;
+    const where = `components[${i}]`;
+    if (typeof row !== "object" || row === null) throw new HttpError(400, "VALIDATION", `${where} must be an object`);
+    const item = requireUuid(row.component_item_id, `${where}.component_item_id`);
+    const uom = requireUuid(row.uom_id, `${where}.uom_id`);
+    if (item === parent) throw new HttpError(400, "BOM_SELF_REFERENCE", "a BOM cannot use its own parent item as a component");
+    if (seen.has(item)) throw new HttpError(400, "VALIDATION", `${where}: the same component appears twice`);
+    seen.add(item);
+    const qty = String(row.qty_per_unit ?? "");
+    if (!QTY_TEXT.test(qty) || Number(qty) <= 0) {
+      throw new HttpError(400, "VALIDATION", `${where}.qty_per_unit must be a positive number with up to 6 decimals`);
+    }
+    const pct = (v: unknown, name: string): number => {
+      if (v === undefined) return 0;
+      if (typeof v !== "number" || v < 0 || v >= 100) throw new HttpError(400, "VALIDATION", `${where}.${name} must be from 0 to under 100`);
+      return v;
+    };
+    if (row.reserve_at_release !== undefined && typeof row.reserve_at_release !== "boolean") {
+      throw new HttpError(400, "VALIDATION", `${where}.reserve_at_release must be true or false`);
+    }
+    const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id = $1 AND company_id = $2 AND is_active`, [item, company])).rowCount;
+    const uomOk = (await c.query(`SELECT 1 FROM uom WHERE uom_id = $1 AND company_id = $2 AND is_active`, [uom, company])).rowCount;
+    if (!itemOk) throw new HttpError(400, "REFERENCE", `${where}.component_item_id does not exist, or is deactivated, in this company`);
+    if (!uomOk) throw new HttpError(400, "REFERENCE", `${where}.uom_id does not exist, or is deactivated, in this company`);
+    out.push({
+      line_no: i + 1,
+      component_item_id: item,
+      qty_per_unit: qty,
+      uom_id: uom,
+      scrap_pct: pct(row.scrap_pct, "scrap_pct"),
+      process_loss_pct: pct(row.process_loss_pct, "process_loss_pct"),
+      reserve_at_release: row.reserve_at_release === undefined ? true : (row.reserve_at_release as boolean),
+    });
+  }
+  return out;
+}
+
+async function insertComponents(c: PoolClient, version: string, rows: ComponentRow[]): Promise<void> {
+  for (const r of rows) {
+    await c.query(
+      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release],
+    );
+  }
+}
+
+/** Reads a BOM version with its components, after any change. */
+async function readVersion(c: PoolClient | Pool, company: string, version: string): Promise<Record<string, unknown> | null> {
+  const head = (await c.query(
+    `SELECT bv.bom_version_id, bv.bom_id, bv.revision, bv.status, bv.approved_by, bv.approved_at, bh.parent_item_id
+       FROM bom_version bv JOIN bom_header bh USING (bom_id)
+      WHERE bv.bom_version_id = $1 AND bh.company_id = $2`,
+    [version, company],
+  )).rows[0];
+  if (!head) return null;
+  const components = (await c.query(
+    `SELECT line_no, component_item_id, qty_per_unit::text AS qty_per_unit, uom_id,
+            scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release
+       FROM bom_component WHERE bom_version_id = $1 ORDER BY line_no`,
+    [version],
+  )).rows;
+  return { ...head, components };
+}
+
 const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED"];
 const RULE_MESSAGES: Record<string, string> = {
   NUMBER_RESET: "a document number that has been used cannot be made available again; the next number can only move forward",
@@ -407,6 +494,94 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
 }
 
 const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  // BOM create, revise and amend. Changes are made on a DRAFT version; an approved version is frozen.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/boms$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = (ctx.body ?? {}) as Record<string, unknown>;
+        const parent = requireUuid(b.parent_item_id, "parent_item_id");
+        const parentOk = (await c.query(`SELECT 1 FROM item WHERE item_id = $1 AND company_id = $2 AND is_active`, [parent, s.companyId])).rowCount;
+        if (!parentOk) throw new HttpError(400, "REFERENCE", "parent_item_id does not exist, or is deactivated, in this company");
+        const comps = await cleanComponents(c, s.companyId, parent, b.components);
+        const bom = (await c.query(`INSERT INTO bom_header (company_id, parent_item_id) VALUES ($1, $2) RETURNING bom_id`, [s.companyId, parent])).rows[0].bom_id as string;
+        const ver = (await c.query(
+          `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, 1, $2) RETURNING bom_version_id`, [bom, s.userId],
+        )).rows[0].bom_version_id as string;
+        await insertComponents(c, ver, comps);
+        return { status: 201, body: await readVersion(c, s.companyId, ver) };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/boms\/[0-9a-fA-F-]{36}\/revisions$/,
+    handler: async (ctx, path) => {
+      const bom = path.split("/")[4];
+      const s = await requirePermission(ctx, "BOM.EDIT");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const hdr = (await c.query(`SELECT parent_item_id FROM bom_header WHERE bom_id = $1 AND company_id = $2`, [bom, s.companyId])).rows[0];
+        if (!hdr) throw new HttpError(404, "NOT_FOUND", "BOM not found in this company");
+        const open = (await c.query(`SELECT 1 FROM bom_version WHERE bom_id = $1 AND status = 'DRAFT'`, [bom])).rowCount;
+        if (open) throw new HttpError(400, "BOM_DRAFT_OPEN", "a draft revision is already open; amend that draft instead");
+        const comps = await cleanComponents(c, s.companyId, hdr.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
+        const rev = (await c.query(`SELECT coalesce(max(revision), 0) + 1 AS r FROM bom_version WHERE bom_id = $1`, [bom])).rows[0].r as number;
+        const ver = (await c.query(
+          `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, $2, $3) RETURNING bom_version_id`, [bom, rev, s.userId],
+        )).rows[0].bom_version_id as string;
+        await insertComponents(c, ver, comps);
+        return { status: 201, body: await readVersion(c, s.companyId, ver) };
+      });
+    },
+  },
+  {
+    method: "PATCH",
+    pattern: /^\/api\/v1\/bom-versions\/[0-9a-fA-F-]{36}\/components$/,
+    handler: async (ctx, path) => {
+      const ver = path.split("/")[4];
+      const s = await requirePermission(ctx, "BOM.EDIT");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const v = (await c.query(
+          `SELECT bv.status, bh.parent_item_id FROM bom_version bv JOIN bom_header bh USING (bom_id)
+            WHERE bv.bom_version_id = $1 AND bh.company_id = $2`, [ver, s.companyId],
+        )).rows[0];
+        if (!v) throw new HttpError(404, "NOT_FOUND", "BOM version not found in this company");
+        if (v.status !== "DRAFT") throw new HttpError(400, "BOM_NOT_DRAFT", "only a draft can be amended; open a new revision instead");
+        const comps = await cleanComponents(c, s.companyId, v.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
+        await c.query(`DELETE FROM bom_component WHERE bom_version_id = $1`, [ver]);
+        await insertComponents(c, ver, comps);
+        return { status: 200, body: await readVersion(c, s.companyId, ver) };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/bom-versions\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.VIEW");
+      const row = await readVersion(ctx.db, s.companyId, path.split("/")[4]);
+      if (!row) throw new HttpError(404, "NOT_FOUND", "BOM version not found in this company");
+      return { status: 200, body: row };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/boms$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "BOM.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT bh.bom_id, bh.parent_item_id, i.code AS parent_code,
+                (SELECT max(revision) FROM bom_version v WHERE v.bom_id = bh.bom_id) AS latest_revision,
+                (SELECT max(revision) FROM bom_version v WHERE v.bom_id = bh.bom_id AND v.status = 'APPROVED') AS approved_revision
+           FROM bom_header bh JOIN item i ON i.item_id = bh.parent_item_id
+          WHERE bh.company_id = $1 ORDER BY i.code`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
   // Company settings. The company itself is never created or deleted here.
   {
     method: "GET",
