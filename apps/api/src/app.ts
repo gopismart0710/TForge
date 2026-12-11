@@ -294,9 +294,14 @@ function mapDbError(err: unknown): HttpError | null {
   return null;
 }
 
+/** Dates go out as plain YYYY-MM-DD text, so screens and tests see the same value the user typed. */
+function columnList(res: Resource): string {
+  return [res.idColumn, ...res.fields.map((f) => (f.kind === "date" ? `to_char(${f.name}, 'YYYY-MM-DD') AS ${f.name}` : f.name))].join(", ");
+}
+
 async function listRecords(ctx: Ctx, res: Resource): Promise<Result> {
   const s = await requirePermission(ctx, `${res.permission}.VIEW`);
-  const cols = [res.idColumn, ...res.fields.map((f) => f.name)].join(", ");
+  const cols = columnList(res);
   const rows = (await ctx.db.query(
     `SELECT ${cols} FROM ${res.table} WHERE company_id = $1 ORDER BY ${res.fields[0].name}`,
     [s.companyId],
@@ -362,7 +367,7 @@ async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): 
     const updated = (await c.query(
       `UPDATE ${res.table} SET ${sets}
        WHERE company_id = $${names.length + 1} AND ${res.idColumn} = $${names.length + 2}
-       RETURNING ${[res.idColumn, ...names].join(", ")}`,
+       RETURNING ${columnList({ ...res, fields: res.fields.filter((f) => names.includes(f.name)) })}`,
       [...Object.values(values), s.companyId, id],
     )).rows[0];
     if (!updated) throw new HttpError(404, "NOT_FOUND", "record not found in this company");
@@ -379,7 +384,7 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
     const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
     const created = (await c.query(
       `INSERT INTO ${res.table} (${names.join(", ")}) VALUES (${placeholders})
-       RETURNING ${[res.idColumn, ...Object.keys(values)].join(", ")}`,
+       RETURNING ${columnList({ ...res, fields: res.fields.filter((f) => f.name in values) })}`,
       params,
     )).rows[0];
     return { status: 201, body: created };

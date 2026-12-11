@@ -41,6 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Plant and financial-year screens on the Masters tab. Dates are returned as YYYY-MM-DD text. NOT yet checked in a browser.
+
 - Idempotency-Key is mandatory on every write (POST and PATCH). A write without it gets 400 IDEMPOTENCY_KEY_REQUIRED. Login and logout are the only exceptions. The web client sends a key on every write: screens pass their own key so a retry is safe, and any other write gets a fresh key. Test in `api.test.ts`.
 
 - Plants and financial years: API endpoints `/plants` and `/financial-years` (list, create, amend; plants can be deactivated). Migration 018 adds the permissions. Dates must be YYYY-MM-DD and the end must follow the start. Tests in `masters.test.ts`.

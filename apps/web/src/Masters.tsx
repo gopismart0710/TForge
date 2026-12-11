@@ -8,7 +8,8 @@ type Field =
   | { name: string; label: string; kind: "int"; min?: number; max?: number }
   | { name: string; label: string; kind: "bool" }
   | { name: string; label: string; kind: "enum"; values: string[]; required?: boolean }
-  | { name: string; label: string; kind: "ref"; source: string; idField: string; labelField: string; required?: boolean };
+  | { name: string; label: string; kind: "ref"; source: string; idField: string; labelField: string; required?: boolean }
+  | { name: string; label: string; kind: "date"; required?: boolean };
 
 interface Resource {
   key: string;
@@ -20,6 +21,24 @@ interface Resource {
 }
 
 const RESOURCES: Resource[] = [
+  {
+    key: "plants", title: "Plants", path: "plants", idField: "plant_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "name", label: "Name", kind: "text", required: true },
+      { name: "address", label: "Address", kind: "text" },
+      { name: "state_code", label: "State code", kind: "text", required: true },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
+    key: "financial-years", title: "Financial years", path: "financial-years", idField: "fy_id",
+    fields: [
+      { name: "code", label: "Code (e.g. 2026-27)", kind: "text", required: true },
+      { name: "start_date", label: "Start date", kind: "date", required: true },
+      { name: "end_date", label: "End date", kind: "date", required: true },
+    ],
+  },
   {
     key: "customers", title: "Customers", path: "customers", idField: "customer_id",
     fields: [
@@ -213,6 +232,9 @@ export function Masters() {
                   <option value="">-</option>
                   {f.values.map((v) => <option key={v} value={v}>{v}</option>)}
                 </select>
+              ) : f.kind === "date" ? (
+                <input type="date" value={String(form[f.name])} required={f.required}
+                  onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
               ) : f.kind === "ref" ? (
                 <select value={String(form[f.name])} required={f.required}
                   onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>

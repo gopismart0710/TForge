@@ -316,3 +316,15 @@ test("financial years: dates must be YYYY-MM-DD and the end must follow the star
   const list = await call("GET", "/financial-years", token);
   assert.ok(list.body.some((f: { code: string }) => f.code === "2099-02"));
 });
+
+test("financial years: dates come back as plain YYYY-MM-DD text, on create and on the list", async () => {
+  const token = await adminToken();
+  const created = await call("POST", "/financial-years", token, { code: "2098-99", start_date: "2098-04-01", end_date: "2099-03-31" });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.start_date, "2098-04-01");
+  const list = await call("GET", "/financial-years", token);
+  const row = list.body.find((f: { code: string }) => f.code === "2098-99");
+  assert.equal(row.end_date, "2099-03-31");
+  const amended = await call("PATCH", `/financial-years/${created.body.fy_id}`, token, { end_date: "2099-03-30" });
+  assert.equal(amended.body.end_date, "2099-03-30");
+});
