@@ -41,6 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Deployment kit for the test server (tforge.trustline.solutions): `Dockerfile`, `docker-compose.yml` (database and app; joins the shared `trustline_default` network so Caddy can reach `tforge-app:3000`), `.env.example`, and `docs/DEPLOY-TEST-SERVER.md` with copy-paste steps. The API now serves the built web app (`WEB_DIR`), so one container serves the screens and the API. `scripts/create-company.ts` creates the first company, plant, year and admin user on a fresh server. Tested locally: web serving, path safety, login, and the bootstrap script on a fresh database. NOT tested: the container build (Docker daemon not available in the workspace) and the real server.
+
 - Item categories: `/item-categories` (list, create, amend; class RAW, SEMI_FINISHED, FINISHED, CONSUMABLE, TOOL, PACKING, SERVICE or SCRAP) and a screen on the Masters tab. Migration 021 adds the permissions. Tests in `masters.test.ts`. NOT yet checked in a browser.
 
 - Browser smoke check (Chrome, Playwright): all six screens open and show their content; a customer can be created through the Masters form; financial years list. Found and fixed: the dropdown lists shadowed the plant list (moved under `/lookups/`); a favicon 404 (added an icon link). NOT yet checked: amend and deactivate on screen, the BOM create and approve flow on screen, numbering save on screen, and the shop floor flow with real stock.

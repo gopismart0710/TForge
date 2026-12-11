@@ -1,0 +1,35 @@
+# TForge test server. Copy to /opt/tforge on the server together with .env (see docs/DEPLOY-TEST-SERVER.md).
+# The database is created from db/migrations the first time it starts (files run in name order).
+services:
+  db:
+    image: postgres:16
+    container_name: tforge-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tforge
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - tforge-db-data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    networks: [tforge]
+
+  app:
+    build: .
+    container_name: tforge-app
+    restart: unless-stopped
+    depends_on: [db]
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/tforge
+      PORT: "3000"
+    networks: [tforge, trustline]
+
+volumes:
+  tforge-db-data:
+
+networks:
+  tforge:
+  # The shared Caddy web server is on this network; it reaches the app by the name tforge-app.
+  trustline:
+    name: trustline_default
+    external: true

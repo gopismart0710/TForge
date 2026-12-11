@@ -3,6 +3,8 @@
 // Every write runs in one transaction that first records the acting user (for the audit trigger).
 
 import { createHash } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Pool, PoolClient } from "pg";
 import { AuthError, authenticate, can, login, logout, type Session } from "../../../packages/auth/src/auth.ts";
@@ -1074,10 +1076,40 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 ];
 routes.push(...purchaseRoutes);
 
+// The built web app (apps/web/dist) is served from WEB_DIR when it is set, so one process serves both.
+const WEB_DIR = process.env.WEB_DIR ? resolve(process.env.WEB_DIR) : null;
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".txt": "text/plain",
+};
+
+async function serveWeb(pathname: string, res: ServerResponse): Promise<void> {
+  const wanted = normalize(join(WEB_DIR as string, decodeURIComponent(pathname)));
+  // Never read outside the web folder.
+  const inside = wanted.startsWith((WEB_DIR as string) + sep);
+  let file = inside ? wanted : join(WEB_DIR as string, "index.html");
+  try {
+    const st = await stat(file);
+    if (st.isDirectory()) file = join(file, "index.html");
+    const body = await readFile(file);
+    res.writeHead(200, { "content-type": CONTENT_TYPES[extname(file)] ?? "application/octet-stream" });
+    res.end(body);
+  } catch {
+    // Unknown paths get the app itself, so the screens work on refresh.
+    const body = await readFile(join(WEB_DIR as string, "index.html"));
+    res.writeHead(200, { "content-type": CONTENT_TYPES[".html"] });
+    res.end(body);
+  }
+}
+
 export function createApp(db: Pool): Server {
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method === "GET" && !url.pathname.startsWith("/api/") && WEB_DIR) {
+        await serveWeb(url.pathname, res);
+        return;
+      }
       const route = routes.find((r) => r.method === req.method && r.pattern.test(url.pathname));
       if (!route) {
         throw new HttpError(404, "NOT_FOUND", `no route for ${req.method} ${url.pathname}`);
