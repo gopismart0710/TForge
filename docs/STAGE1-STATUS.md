@@ -14,6 +14,9 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 | Duplicate posting (R4) | One movement per posting key (constraint fixed during testing) | Second post with same key refused |
 | Atomic posting (R15) | Failed step rolls back the whole posting | No partial ledger rows left |
 | Audit trail (R12) | Trigger on 13 masters and document tables writes who, when, what changed (before and after), and the reason, in the same transaction (migration 003) | 5 tests: create, update with reason, delete, missing user recorded as empty, audit trail itself locked |
+| Sign-in and sessions | Scrypt password hashes; random tokens stored only as SHA-256 hashes; logout ends the session; deactivated users cannot sign in; same error for wrong password and unknown user (migration 004) | 14 API tests, including session end on logout and hash-only storage |
+| Permission checks | `user_has_permission()`: role, company and active-user checks; every denial written to the audit log | Denied create logged and no data changed; user without roles refused |
+| REST API (v1) | Sign-in, sign-out, current user, customers list and create. Writes record the acting user through the audit trail | Allowed, denied, duplicate (409), invalid (400) and invalid JSON cases tested over HTTP |
 | Append-only ledger (C8) | UPDATE and DELETE on stock ledger, production entries and audit log refused | Refused |
 | Reconciliation (C7) | `reconcile_stock()` finds any balance changed outside posting | Detects a deliberate 5-unit tamper |
 | Inspection identity (R7) | Accepted + rejected = inspected | Legacy case 10,000 + 5,000 = 15,000 passes; mismatch refused |
@@ -29,7 +32,7 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Database consistency: 15 of 15 pass.
 - Run with `npm test`.
 
-- Calculation library: 14 of 14. Database and audit consistency: 20 of 20 (15 + 5). Total 34 of 34.
+- Calculation library: 14 of 14. Database and audit consistency: 20 of 20. API and sign-in: 14 of 14. Total 48 of 48.
 
 ## Defects found during Stage 1 testing
 
@@ -37,11 +40,11 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Not yet built (Stage 1 remaining)
 
-- Authentication, sessions and password handling (next step)
-- Role and permission enforcement in the API (matrix is in Stage 0, file 04)
 - Audit trigger for the BOM version table (needs a company lookup through the BOM header)
 - Company, plant, FY and numbering administration screens
-- Master data APIs and screens (customers, suppliers, items, UOMs, warehouses)
+- Master data APIs beyond customers (suppliers, items, UOMs, warehouses) and screens
+- Idempotency keys on API writes (rule R4 at the API level; the database already refuses duplicate postings)
+- Role administration screens and seed roles for the 15 Stage 0 roles
 - React shell: navigation, tables, forms, status indicators
 - Deployment to the Trustline test server
 - Nightly reconciliation job (the function exists; scheduling is not yet built)
