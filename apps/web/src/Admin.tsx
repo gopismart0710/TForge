@@ -31,7 +31,7 @@ export function Admin() {
     try {
       setCompany(await api<Company>("GET", "/company"));
       setSeqs(await api<Seq[]>("GET", "/document-sequences"));
-      setPlants(await api<Plant[]>("GET", "/plants"));
+      setPlants(await api<Plant[]>("GET", "/lookups/plants"));
       setYears(await api<Fy[]>("GET", "/financial-years"));
     } catch (err) {
       setError(explain(err));

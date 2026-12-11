@@ -79,7 +79,7 @@ const RESOURCES: Resource[] = [
       { name: "name", label: "Name", kind: "text", required: true },
       { name: "kind", label: "Kind", kind: "enum", required: true,
         values: ["RAW", "PRODUCTION", "WIP", "FINISHED", "REJECTED", "SCRAP", "VENDOR"] },
-      { name: "plant_id", label: "Plant", kind: "ref", source: "plants", idField: "plant_id", labelField: "name", required: true },
+      { name: "plant_id", label: "Plant", kind: "ref", source: "lookups/plants", idField: "plant_id", labelField: "name", required: true },
       { name: "is_active", label: "Active", kind: "bool" },
     ],
   },
@@ -88,7 +88,7 @@ const RESOURCES: Resource[] = [
     fields: [
       { name: "code", label: "Code", kind: "text", required: true },
       { name: "description", label: "Description", kind: "text", required: true },
-      { name: "category_id", label: "Category", kind: "ref", source: "item-categories", idField: "category_id", labelField: "name", required: true },
+      { name: "category_id", label: "Category", kind: "ref", source: "lookups/item-categories", idField: "category_id", labelField: "name", required: true },
       { name: "base_uom_id", label: "Unit", kind: "ref", source: "uoms", idField: "uom_id", labelField: "code", required: true },
       { name: "hsn_code", label: "HSN code", kind: "text" },
       { name: "inspection_required", label: "Inspection required", kind: "bool" },

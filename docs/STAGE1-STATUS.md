@@ -41,6 +41,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Browser smoke check (Chrome, Playwright): all six screens open and show their content; a customer can be created through the Masters form; financial years list. Found and fixed: the dropdown lists shadowed the plant list (moved under `/lookups/`); a favicon 404 (added an icon link). NOT yet checked: amend and deactivate on screen, the BOM create and approve flow on screen, numbering save on screen, and the shop floor flow with real stock.
+
 - BOM endpoints: `POST /boms` (create, revision 1 as a draft), `POST /boms/{id}/revisions` (new draft; refused while a draft is open), `PATCH /bom-versions/{id}/components` (amend a draft only), `GET /boms`, `GET /bom-versions/{id}`. Components are checked for active items and units in the company, positive quantities, and no self-reference. Approval (migration 017) applies to these versions. Migration 020 audits component changes. Tests in `bom.test.ts`. `GET /boms/{id}/versions` lists the revisions.
 - BOM screen on the web (BOMs tab): list, create, amend a draft, approve, open a new revision. Typecheck and build pass. NOT yet checked in a browser.
 

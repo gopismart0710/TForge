@@ -278,14 +278,14 @@ test("deactivate: a deactivated unit of measure cannot be used on new records, a
 
 test("reference lists: plants and item categories are readable by a signed-in user of the company only", async () => {
   const token = await adminToken();
-  const plants = await call("GET", "/plants", token);
+  const plants = await call("GET", "/lookups/plants", token);
   assert.equal(plants.status, 200);
   assert.ok(plants.body.some((p: { plant_id: string }) => p.plant_id === plant));
   assert.ok(!plants.body.some((p: { plant_id: string }) => p.plant_id === otherCompanyPlant));
-  const cats = await call("GET", "/item-categories", token);
+  const cats = await call("GET", "/lookups/item-categories", token);
   assert.equal(cats.status, 200);
   assert.ok(cats.body.some((c: { category_id: string }) => c.category_id === category));
-  assert.equal((await call("GET", "/plants")).status, 401);
+  assert.equal((await call("GET", "/lookups/plants")).status, 401);
 });
 
 test("plants: create, amend and deactivate; state code is required", async () => {
@@ -327,4 +327,13 @@ test("financial years: dates come back as plain YYYY-MM-DD text, on create and o
   assert.equal(row.end_date, "2099-03-31");
   const amended = await call("PATCH", `/financial-years/${created.body.fy_id}`, token, { end_date: "2099-03-30" });
   assert.equal(amended.body.end_date, "2099-03-30");
+});
+
+test("plants: the full list keeps its fields (the dropdown list is separate, under /lookups)", async () => {
+  const token = await adminToken();
+  const list = await call("GET", "/plants", token);
+  assert.equal(list.status, 200);
+  const row = list.body.find((p: { plant_id: string }) => p.plant_id === plant);
+  assert.equal(row.is_active, true);
+  assert.equal(row.state_code, "33");
 });
