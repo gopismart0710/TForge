@@ -72,7 +72,7 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 - stock_balance and stock_ledger now carry value. Issues leave at weighted average; issuing the whole balance clears its value exactly.
 - post_inspection_rejects and post_purchase_return post through the same stock function, so balance value and ledger value cannot drift; reconcile_value detects any drift.
-- Tests: 16 valuation tests (worked example from MIC-17/0671, partial and full return, rounding, repeat-posting refusal, cross-company supplier refusal, value reconciliation, audit). Total suite: 69 of 69.
+- Tests: 10 valuation tests (worked example from MIC-17/0671, partial and full return, rounding, repeat-posting refusal, cross-company supplier refusal, value reconciliation, audit). Total suite at that point: 59 of 59 (calc 14, db and audit 30, API 25 plus masters).
 - Open: costing method. valuation_method defaults to FIFO in company settings, but this build issues at weighted average. FIFO needs lot tracking; to be decided before costing is used for pricing or tax reports.
 
 ## Purchase API (migration 007)
@@ -83,5 +83,5 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - GET /api/v1/purchase-returns (PURCHASE_RETURN.VIEW).
 - Writes share one idempotency helper (createRecord uses it too).
 - Found and fixed: a purchase return read its own row in the same statement, which cannot see it; the row is now read in a second statement.
-- Tests: 12 purchase API tests; suite 84 of 84 (calc 14, db and audit 30, API 40 across files).
+- Tests: 12 purchase API tests; suite 81 of 81 (calc 14, db, audit and valuation 30, API including masters and purchase 37).
 - Not built yet: the purchase screens (React, needs the build step), supplier debit notes and GST, scrap and rework.
