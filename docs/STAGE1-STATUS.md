@@ -127,3 +127,8 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Tests: 47 database, 42 API; suite 103 of 103.
 - Open question: ITEM_NOT_IN_BOM still refuses items that are not on the BOM (for example tape or consumables). Confirm whether these should be allowed onto a job with a separate line.
 - Open point on value: the job's cost uses the store's costing at issue and return. If two jobs share an item in the same WIP store, one job's cost can differ from the other's share. Tell me if you want job-level costing instead.
+
+## Decisions confirmed (2026-12-11, later)
+
+- D4: items not on the job's BOM are refused at shop issue (no separate non-BOM line). Stays as built.
+- D5: job cost uses store costing (FIFO or weighted average, per company) at issue and return. No job-level costing. Stays as built.
