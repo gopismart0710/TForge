@@ -65,6 +65,15 @@ const resources: Resource[] = [
     ],
   },
   {
+    path: "item-categories", table: "item_category", idColumn: "category_id", permission: "CATEGORY",
+    fields: [
+      { name: "code", kind: "text", required: true },
+      { name: "name", kind: "text", required: true },
+      { name: "item_class", kind: "enum", required: true,
+        values: ["RAW", "SEMI_FINISHED", "FINISHED", "CONSUMABLE", "TOOL", "PACKING", "SERVICE", "SCRAP"] },
+    ],
+  },
+  {
     path: "financial-years", table: "financial_year", idColumn: "fy_id", permission: "FY",
     fields: [
       { name: "code", kind: "text", required: true },

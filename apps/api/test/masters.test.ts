@@ -57,6 +57,7 @@ before(async () => {
     "WAREHOUSE.VIEW", "WAREHOUSE.CREATE", "ITEM.VIEW", "ITEM.CREATE",
     "SUPPLIER.EDIT", "UOM.EDIT", "WAREHOUSE.EDIT", "ITEM.EDIT",
     "PLANT.VIEW", "PLANT.CREATE", "PLANT.EDIT", "FY.VIEW", "FY.CREATE", "FY.EDIT",
+    "CATEGORY.VIEW", "CATEGORY.CREATE", "CATEGORY.EDIT",
   ]);
   const viewerRole = await mkRole("VIEWER", ["SUPPLIER.VIEW"]);
 
@@ -336,4 +337,17 @@ test("plants: the full list keeps its fields (the dropdown list is separate, und
   const row = list.body.find((p: { plant_id: string }) => p.plant_id === plant);
   assert.equal(row.is_active, true);
   assert.equal(row.state_code, "33");
+});
+
+test("item categories: create with a class, amend, and a bad class is refused", async () => {
+  const token = await adminToken();
+  const bad = await call("POST", "/item-categories", token, { code: "IC-BAD", name: "Bad", item_class: "GADGET" });
+  assert.equal(bad.status, 400);
+  const created = await call("POST", "/item-categories", token, { code: "IC-1", name: "Castings", item_class: "RAW" });
+  assert.equal(created.status, 201);
+  const amended = await call("PATCH", `/item-categories/${created.body.category_id}`, token, { name: "Castings and forgings" });
+  assert.equal(amended.status, 200);
+  assert.equal(amended.body.name, "Castings and forgings");
+  const list = await call("GET", "/item-categories", token);
+  assert.ok(list.body.some((c: { code: string }) => c.code === "IC-1"));
 });
