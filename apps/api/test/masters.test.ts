@@ -56,6 +56,7 @@ before(async () => {
     "SUPPLIER.VIEW", "SUPPLIER.CREATE", "UOM.VIEW", "UOM.CREATE",
     "WAREHOUSE.VIEW", "WAREHOUSE.CREATE", "ITEM.VIEW", "ITEM.CREATE",
     "SUPPLIER.EDIT", "UOM.EDIT", "WAREHOUSE.EDIT", "ITEM.EDIT",
+    "PLANT.VIEW", "PLANT.CREATE", "PLANT.EDIT", "FY.VIEW", "FY.CREATE", "FY.EDIT",
   ]);
   const viewerRole = await mkRole("VIEWER", ["SUPPLIER.VIEW"]);
 
@@ -285,4 +286,33 @@ test("reference lists: plants and item categories are readable by a signed-in us
   assert.equal(cats.status, 200);
   assert.ok(cats.body.some((c: { category_id: string }) => c.category_id === category));
   assert.equal((await call("GET", "/plants")).status, 401);
+});
+
+test("plants: create, amend and deactivate; state code is required", async () => {
+  const token = await adminToken();
+  const bad = await call("POST", "/plants", token, { code: "P-NOSTATE", name: "No state" });
+  assert.equal(bad.status, 400);
+  const created = await call("POST", "/plants", token, { code: "P-2", name: "Plant Two", state_code: "33", address: "Old road" });
+  assert.equal(created.status, 201);
+  const id = created.body.plant_id as string;
+  const amended = await call("PATCH", `/plants/${id}`, token, { address: "New road" });
+  assert.equal(amended.status, 200);
+  const off = await call("PATCH", `/plants/${id}`, token, { is_active: false });
+  assert.equal(off.body.is_active, false);
+  const audit = await db.query(`SELECT count(*)::int AS n FROM audit_log WHERE entity_type='plant' AND entity_id=$1`, [id]);
+  assert.equal(audit.rows[0].n, 3);
+});
+
+test("financial years: dates must be YYYY-MM-DD and the end must follow the start", async () => {
+  const token = await adminToken();
+  const badDate = await call("POST", "/financial-years", token, { code: "2099-00", start_date: "01/04/2099", end_date: "2100-03-31" });
+  assert.equal(badDate.status, 400);
+  assert.equal(badDate.body.code, "VALIDATION");
+  const backwards = await call("POST", "/financial-years", token, { code: "2099-01", start_date: "2100-04-01", end_date: "2099-03-31" });
+  assert.equal(backwards.status, 400);
+  assert.equal(backwards.body.code, "BUSINESS_RULE");
+  const ok = await call("POST", "/financial-years", token, { code: "2099-02", start_date: "2099-04-01", end_date: "2100-03-31" });
+  assert.equal(ok.status, 201);
+  const list = await call("GET", "/financial-years", token);
+  assert.ok(list.body.some((f: { code: string }) => f.code === "2099-02"));
 });

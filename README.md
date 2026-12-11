@@ -25,6 +25,7 @@ Manufacturing ERP. Stage 1 foundation: database engine and consistency tests.
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/015_master_edit.sql
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/016_master_active.sql
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/017_approvals.sql
+   psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/018_plant_fy_permissions.sql
 
 3. Install and test (Node.js 22 or newer):
 
@@ -48,7 +49,7 @@ Sign in: POST /api/v1/auth/login with company, username, password. Then send the
 
 Use three terminal windows. Each command goes in its own window, in the project folder.
 
-1. Start the database (port 5433) and make sure migrations 001 to 017 are applied (see above).
+1. Start the database (port 5433) and make sure migrations 001 to 018 are applied (see above).
 2. Window 1, start the API:
 
    DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test PORT=3000 npm run start:api
@@ -72,3 +73,11 @@ Sign in with company code SAMPLE-CO, user name "sample", password "sample-pass-1
 Note: the sample company must be created by seed-sample.ts after all migrations are applied. Stock posted before migration 008 has no costing layers, so a sample built before 008 must be rebuilt.
 
 To check the screens compile: npm run typecheck:web. To build them: npm run build:web.
+
+## Nightly reconciliation
+
+Checks that stock quantities, stock values and costing layers agree with the stock ledger, for every company.
+
+    DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test npm run reconcile
+
+Exit code 0 means all checks passed. Exit code 1 means differences were found. Schedule it once a day on the server (for example with cron), and alert on exit code 1. Do not expect a clean result on the test database: the test suites deliberately tamper with stock to prove the checks catch it.

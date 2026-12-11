@@ -14,7 +14,8 @@
     "start:api": "node --experimental-strip-types apps/api/src/main.ts",
     "dev:web": "vite --config apps/web/vite.config.ts",
     "build:web": "vite build --config apps/web/vite.config.ts",
-    "typecheck:web": "tsc -p apps/web/tsconfig.json"
+    "typecheck:web": "tsc -p apps/web/tsconfig.json",
+    "reconcile": "node --experimental-strip-types scripts/reconcile.ts"
   },
   "engines": {
     "node": ">=22"

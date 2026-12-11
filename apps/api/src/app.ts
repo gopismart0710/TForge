@@ -29,7 +29,8 @@ type FieldSpec =
   | { name: string; kind: "int"; required?: boolean; min?: number; max?: number }
   | { name: string; kind: "bool" }
   | { name: string; kind: "enum"; values: string[]; required?: boolean }
-  | { name: string; kind: "ref"; table: string; pk: string; required?: boolean };
+  | { name: string; kind: "ref"; table: string; pk: string; required?: boolean }
+  | { name: string; kind: "date"; required?: boolean };
 
 interface Resource {
   path: string;
@@ -40,6 +41,24 @@ interface Resource {
 }
 
 const resources: Resource[] = [
+  {
+    path: "plants", table: "plant", idColumn: "plant_id", permission: "PLANT",
+    fields: [
+      { name: "code", kind: "text", required: true },
+      { name: "name", kind: "text", required: true },
+      { name: "address", kind: "text" },
+      { name: "state_code", kind: "text", required: true },
+      { name: "is_active", kind: "bool" },
+    ],
+  },
+  {
+    path: "financial-years", table: "financial_year", idColumn: "fy_id", permission: "FY",
+    fields: [
+      { name: "code", kind: "text", required: true },
+      { name: "start_date", kind: "date", required: true },
+      { name: "end_date", kind: "date", required: true },
+    ],
+  },
   {
     path: "customers", table: "customer", idColumn: "customer_id", permission: "CUSTOMER",
     fields: [
@@ -206,6 +225,12 @@ async function validate(
         break;
       case "bool":
         if (typeof raw !== "boolean") throw new HttpError(400, "VALIDATION", `${f.name} must be true or false`);
+        out[f.name] = raw;
+        break;
+      case "date":
+        if (typeof raw !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(raw))) {
+          throw new HttpError(400, "VALIDATION", `${f.name} must be a date as YYYY-MM-DD`);
+        }
         out[f.name] = raw;
         break;
       case "enum":
