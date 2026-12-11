@@ -15,6 +15,7 @@ Manufacturing ERP. Stage 1 foundation: database engine and consistency tests.
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/005_masters.sql
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/006_valuation.sql
    psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/007_purchase_permissions.sql
+   psql -h localhost -p 5433 -U postgres -d tforge_test -v ON_ERROR_STOP=1 -f db/migrations/008_costing.sql
 
 3. Install and test (Node.js 22 or newer):
 
@@ -23,7 +24,7 @@ Manufacturing ERP. Stage 1 foundation: database engine and consistency tests.
 
 ## Layout
 
-- db/migrations: SQL, applied in order (001 core schema, 002 posting functions, 003 audit trail, 004 sessions and permissions, 005 masters and idempotency, 006 valuation, 007 purchase permissions)
+- db/migrations: SQL, applied in order (001 core schema, 002 posting functions, 003 audit trail, 004 sessions and permissions, 005 masters and idempotency, 006 valuation, 007 purchase permissions, 008 costing)
 - db/tests: database consistency tests
 - packages/calc: money, quantity, tax, rounding and requirement calculations
 - docs/STAGE1-STATUS.md: what is built, what is tested, and what is still open
@@ -38,7 +39,7 @@ Sign in: POST /api/v1/auth/login with company, username, password. Then send the
 
 Use three terminal windows. Each command goes in its own window, in the project folder.
 
-1. Start the database (port 5433) and make sure migrations 001 to 007 are applied (see above).
+1. Start the database (port 5433) and make sure migrations 001 to 008 are applied (see above).
 2. Window 1, start the API:
 
    DATABASE_URL=postgresql://postgres@localhost:5433/tforge_test PORT=3000 npm run start:api

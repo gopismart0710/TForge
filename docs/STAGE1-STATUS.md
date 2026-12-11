@@ -97,3 +97,13 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Not yet checked: the screens have not been viewed in a browser; the layout and wording still need a look on screen.
 - Not built: supplier debit notes and GST, scrap and rework, role-based hiding of menu items (the screens rely on the API's permission checks, so a user without access sees an error, not a hidden screen).
 - Sample company seed script is for development only (scripts/seed-sample.ts).
+
+## Costing method (migration 008)
+
+- Set per company: FIFO or WEIGHTED_AVG (company.valuation_method). New companies default to FIFO.
+- FIFO: each receipt becomes a stock layer. Issues consume the oldest layers first and carry their value; a layer used up gives exactly its remaining value, so no paise are lost.
+- Weighted average: issues leave at the running average of the balance.
+- The method cannot change once the company has stock movements (enforced by the database).
+- reconcile_layers detects any layer that no longer agrees with its balance.
+- Tests: 9 costing tests. Suite: calc 14, db, audit, valuation and costing 37, API 38.
+- Not built: a settings screen to choose the method (it is set in the database for now); per-item costing if you want it per item rather than per company.
