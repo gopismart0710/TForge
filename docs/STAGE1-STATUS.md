@@ -74,3 +74,14 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - post_inspection_rejects and post_purchase_return post through the same stock function, so balance value and ledger value cannot drift; reconcile_value detects any drift.
 - Tests: 16 valuation tests (worked example from MIC-17/0671, partial and full return, rounding, repeat-posting refusal, cross-company supplier refusal, value reconciliation, audit). Total suite: 69 of 69.
 - Open: costing method. valuation_method defaults to FIFO in company settings, but this build issues at weighted average. FIFO needs lot tracking; to be decided before costing is used for pricing or tax reports.
+
+## Purchase API (migration 007)
+
+- POST /api/v1/inspections (INSPECTION.CREATE): records an inspection; R7 enforced by the table.
+- POST /api/v1/inspections/{id}/post-rejects (INSPECTION.POST): moves rejects to the rejected store. Refuses a second posting (409 ALREADY_POSTED), a store of the wrong kind, and a store in another plant.
+- POST /api/v1/purchase-returns (PURCHASE_RETURN.CREATE): returns rejected goods at the stored value; refuses more than is in stock (400 R2_STOCK_SHORT).
+- GET /api/v1/purchase-returns (PURCHASE_RETURN.VIEW).
+- Writes share one idempotency helper (createRecord uses it too).
+- Found and fixed: a purchase return read its own row in the same statement, which cannot see it; the row is now read in a second statement.
+- Tests: 12 purchase API tests; suite 84 of 84 (calc 14, db and audit 30, API 40 across files).
+- Not built yet: the purchase screens (React, needs the build step), supplier debit notes and GST, scrap and rework.

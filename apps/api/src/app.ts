@@ -227,6 +227,9 @@ function requestHash(path: string, body: unknown): string {
 
 function mapDbError(err: unknown): HttpError | null {
   const code = (err as { code?: string }).code;
+  if (String((err as Error).message ?? "").includes("R2_STOCK_SHORT")) {
+    return new HttpError(400, "R2_STOCK_SHORT", "not enough stock available for this quantity");
+  }
   if (code === "23505") return new HttpError(409, "DUPLICATE", "a record with this code already exists");
   if (code === "23514") return new HttpError(400, "BUSINESS_RULE", "the value breaks a business rule");
   if (code === "23503") return new HttpError(400, "REFERENCE", "a referenced record does not exist");
@@ -243,15 +246,14 @@ async function listRecords(ctx: Ctx, res: Resource): Promise<Result> {
   return { status: 200, body: rows };
 }
 
-async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Result> {
-  const s = await requirePermission(ctx, `${res.permission}.CREATE`);
+/** Runs a write in one transaction with the Idempotency-Key rules (R4 at the API level). */
+async function idempotentWrite(ctx: Ctx, s: Session, path: string, run: (c: PoolClient) => Promise<Result>): Promise<Result> {
   const hash = requestHash(path, ctx.body);
-
   try {
     return await inTransaction(ctx.db, s.userId, async (c) => {
-      // Idempotency: claim the key inside this transaction. A concurrent or repeated request
-      // waits here, then receives the stored answer instead of creating a second record.
       if (ctx.idemKey) {
+        // Claim the key inside this transaction. A concurrent or repeated request waits here,
+        // then receives the stored answer instead of creating a second record.
         const claimed = await c.query(
           `INSERT INTO api_idempotency (company_id, user_id, idem_key, request_hash)
            VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING 1`,
@@ -273,17 +275,8 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
         }
       }
 
-      const values = await validate(c, res, s.companyId, ctx.body);
-      const names = ["company_id", ...Object.keys(values)];
-      const params = [s.companyId, ...Object.values(values)];
-      const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
-      const created = (await c.query(
-        `INSERT INTO ${res.table} (${names.join(", ")}) VALUES (${placeholders})
-         RETURNING ${[res.idColumn, ...Object.keys(values)].join(", ")}`,
-        params,
-      )).rows[0];
+      const result = await run(c);
 
-      const result: Result = { status: 201, body: created };
       if (ctx.idemKey) {
         await c.query(
           `UPDATE api_idempotency SET status_code=$4, response=$5
@@ -299,6 +292,22 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
     if (mapped) throw mapped;
     throw err;
   }
+}
+
+async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Result> {
+  const s = await requirePermission(ctx, `${res.permission}.CREATE`);
+  return idempotentWrite(ctx, s, path, async (c) => {
+    const values = await validate(c, res, s.companyId, ctx.body);
+    const names = ["company_id", ...Object.keys(values)];
+    const params = [s.companyId, ...Object.values(values)];
+    const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
+    const created = (await c.query(
+      `INSERT INTO ${res.table} (${names.join(", ")}) VALUES (${placeholders})
+       RETURNING ${[res.idColumn, ...Object.keys(values)].join(", ")}`,
+      params,
+    )).rows[0];
+    return { status: 201, body: created };
+  });
 }
 
 const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
@@ -346,6 +355,153 @@ for (const res of resources) {
     handler: (ctx, path) => createRecord(ctx, res, path),
   });
 }
+
+// ------------------------------------------------------------
+// Purchase side: inspections, rejects and purchase returns (decision D1)
+// Every quantity and value is computed in the database, never here.
+// ------------------------------------------------------------
+
+const QTY_PATTERN = /^\d+(\.\d{1,3})?$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function bodyObject(body: unknown): Record<string, unknown> {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "VALIDATION", "request body must be a JSON object");
+  }
+  return body as Record<string, unknown>;
+}
+
+function requireQty(v: unknown, name: string): string {
+  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+  if (!QTY_PATTERN.test(s) || Number(s) <= 0) {
+    throw new HttpError(400, "VALIDATION", `${name} must be a positive quantity with up to 3 decimals`);
+  }
+  return s;
+}
+
+function requireUuid(v: unknown, name: string): string {
+  if (typeof v !== "string" || !UUID_PATTERN.test(v)) throw new HttpError(400, "VALIDATION", `${name} must be an id`);
+  return v;
+}
+
+/** Returns the warehouse's plant when it belongs to the company and has the expected kind. */
+async function warehouseFor(db: PoolClient, company: string, id: string, kind: string, name: string): Promise<string> {
+  const r = await db.query(`SELECT plant_id, kind FROM warehouse WHERE warehouse_id=$1 AND company_id=$2`, [id, company]);
+  if (r.rowCount === 0) throw new HttpError(400, "REFERENCE", `${name} does not exist in this company`);
+  if (r.rows[0].kind !== kind) throw new HttpError(400, "VALIDATION", `${name} must be a ${kind} store`);
+  return r.rows[0].plant_id as string;
+}
+
+async function requireSameCompany(db: PoolClient, table: string, pk: string, id: string, company: string, name: string): Promise<void> {
+  const r = await db.query(`SELECT 1 FROM ${table} WHERE ${pk}=$1 AND company_id=$2`, [id, company]);
+  if (r.rowCount === 0) throw new HttpError(400, "REFERENCE", `${name} does not exist in this company`);
+}
+
+const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/inspections$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "INSPECTION.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const type = b.inspection_type;
+        if (typeof type !== "string" || !["INCOMING", "IN_PROCESS", "FINAL", "VENDOR", "CUSTOMER_RETURN"].includes(type)) {
+          throw new HttpError(400, "VALIDATION", "inspection_type is not valid");
+        }
+        const plantId = requireUuid(b.plant_id, "plant_id");
+        const itemId = requireUuid(b.item_id, "item_id");
+        const sourceId = requireUuid(b.source_doc_id, "source_doc_id");
+        const inspected = requireQty(b.inspected_qty, "inspected_qty");
+        const accepted = typeof b.accepted_qty === "undefined" ? "0" : requireQty(b.accepted_qty, "accepted_qty");
+        const rejected = typeof b.rejected_qty === "undefined" ? "0" : requireQty(b.rejected_qty, "rejected_qty");
+        await requireSameCompany(c, "plant", "plant_id", plantId, s.companyId, "plant_id");
+        await requireSameCompany(c, "item", "item_id", itemId, s.companyId, "item_id");
+        // R7 (accepted + rejected = inspected) is enforced by the table; a mismatch returns 400 BUSINESS_RULE.
+        const row = (await c.query(
+          `INSERT INTO inspection (company_id, plant_id, inspection_type, item_id, source_doc_type, source_doc_id,
+                                   inspected_qty, accepted_qty, rejected_qty, inspected_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           RETURNING inspection_id, plant_id, item_id, inspected_qty::text, accepted_qty::text, rejected_qty::text`,
+          [s.companyId, plantId, type, itemId, typeof b.source_doc_type === "string" ? b.source_doc_type : "MANUAL", sourceId,
+           inspected, accepted, rejected, s.userId],
+        )).rows[0];
+        return { status: 201, body: row };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/inspections\/[^/]+\/post-rejects$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "INSPECTION.POST");
+      const inspectionId = requireUuid(path.split("/")[4], "inspection id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const reject = requireUuid(b.reject_warehouse_id, "reject_warehouse_id");
+        const insp = (await c.query(`SELECT plant_id FROM inspection WHERE inspection_id=$1 AND company_id=$2`, [inspectionId, s.companyId])).rows[0];
+        if (!insp) throw new HttpError(404, "NOT_FOUND", "inspection not found");
+        const rawPlant = await warehouseFor(c, s.companyId, raw, "RAW", "raw_warehouse_id");
+        const rejectPlant = await warehouseFor(c, s.companyId, reject, "REJECTED", "reject_warehouse_id");
+        if (rawPlant !== insp.plant_id || rejectPlant !== insp.plant_id) {
+          throw new HttpError(400, "REFERENCE", "warehouses must belong to the inspection's plant");
+        }
+        try {
+          const value = (await c.query(`SELECT post_inspection_rejects($1,$2,$3,$4)::text AS value`,
+            [inspectionId, raw, reject, s.userId])).rows[0].value as string;
+          return { status: 200, body: { inspection_id: inspectionId, rejected_value: value } };
+        } catch (err) {
+          if ((err as { code?: string }).code === "23505") {
+            throw new HttpError(409, "ALREADY_POSTED", "this inspection has already been posted");
+          }
+          throw err;
+        }
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/purchase-returns$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PURCHASE_RETURN.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT purchase_return_id, supplier_id, warehouse_id, item_id, qty::text, unit_cost::text, value_amount::text, returned_at
+           FROM purchase_return WHERE company_id=$1 ORDER BY returned_at, purchase_return_id`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-returns$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_RETURN.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const supplier = requireUuid(b.supplier_id, "supplier_id");
+        const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
+        await requireSameCompany(c, "item", "item_id", item, s.companyId, "item_id");
+        const plant = await warehouseFor(c, s.companyId, warehouse, "REJECTED", "warehouse_id");
+        const id = (await c.query(
+          `SELECT post_purchase_return($1,$2,$3,$4,$5,$6,$7)::text AS id`,
+          [s.companyId, plant, supplier, warehouse, item, qty, s.userId],
+        )).rows[0].id as string;
+        // Read the row in a second statement: a row written inside the same statement is not visible to it.
+        const row = (await c.query(
+          `SELECT purchase_return_id, value_amount::text, unit_cost::text, qty::text FROM purchase_return WHERE purchase_return_id=$1`,
+          [id],
+        )).rows[0];
+        return { status: 201, body: row };
+      });
+    },
+  },
+];
+routes.push(...purchaseRoutes);
 
 export function createApp(db: Pool): Server {
   return createServer(async (req, res) => {
