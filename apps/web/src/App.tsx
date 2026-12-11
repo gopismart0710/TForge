@@ -3,8 +3,9 @@ import { api, session } from "./api";
 import { Login } from "./Login";
 import { Inspections } from "./Inspections";
 import { PurchaseReturns } from "./PurchaseReturns";
+import { Jobs } from "./Jobs";
 
-type Screen = "inspections" | "returns";
+type Screen = "inspections" | "returns" | "jobs";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -34,10 +35,13 @@ export function App() {
           <button className={screen === "returns" ? "tab active" : "tab"} onClick={() => setScreen("returns")}>
             Purchase returns
           </button>
+          <button className={screen === "jobs" ? "tab active" : "tab"} onClick={() => setScreen("jobs")}>
+            Shop floor
+          </button>
         </nav>
         <button className="link" onClick={signOut}>Sign out</button>
       </header>
-      <main>{screen === "inspections" ? <Inspections /> : <PurchaseReturns />}</main>
+      <main>{screen === "inspections" ? <Inspections /> : screen === "returns" ? <PurchaseReturns /> : <Jobs />}</main>
     </div>
   );
 }

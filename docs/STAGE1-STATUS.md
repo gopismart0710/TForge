@@ -132,3 +132,12 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 - D4: items not on the job's BOM are refused at shop issue (no separate non-BOM line). Stays as built.
 - D5: job cost uses store costing (FIFO or weighted average, per company) at issue and return. No job-level costing. Stays as built.
+
+## Shop floor: job status and screen (migration 011)
+
+- Job status: RELEASED -> IN_PROGRESS (START) -> PAUSE/RESUME -> COMPLETED (COMPLETE). Each change is a production entry.
+- Endpoints: GET /api/v1/job-cards, GET /api/v1/job-cards/{id}/materials (required, issued, returned, at shop floor, value), POST /api/v1/job-cards/{id}/entries (PRODUCTION.ENTRY).
+- Screen: Shop floor tab: choose a job, start, pause, resume, complete; issue and return material with the job's balances.
+- Tests: 5 database job-status tests and 3 API job tests. Suite: calc 14, database 52, API 46 = 112 of 112.
+- Found and fixed: sample stock posted before migration 008 had no costing layers, so issues from it carried zero value. Rule: stock must be posted after migrations are applied. The sample was rebuilt and the seed now checks that layers reconcile.
+- Not built: job release (DRAFT to RELEASED) screen, production quantity entry (produced, rejected, scrap), consumption of material by production, and the material cost report.

@@ -226,10 +226,14 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED"];
 const RULE_MESSAGES: Record<string, string> = {
   R2_STOCK_SHORT: "not enough stock available for this quantity",
   JOB_NOT_OPEN: "returns are allowed only while the job is in progress or completed",
+  JOB_NOT_RELEASED: "the job must be released before it can start",
+  NOT_RUNNING: "the job is not running, so there is nothing to pause",
+  NOT_PAUSED: "the job is not paused",
+  ENTRY_NOT_SUPPORTED: "this entry type is not supported",
   RETURN_EXCEEDS_ISSUED: "this quantity is more than is outstanding on the job for this item",
   ITEM_NOT_IN_BOM: "this item is not a material of the job card",
   JOB_NOT_IN_PROGRESS: "the job card is not in progress",
@@ -555,6 +559,55 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const value = (await c.query(`SELECT post_shop_return($1,$2,$3,$4,$5,$6)::text AS v`,
           [jobId, wip, raw, item, qty, s.userId])).rows[0].v as string;
         return { status: 201, body: { job_card_id: jobId, item_id: item, qty, returned_value: value } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT job_card_id, doc_number, plant_id, status, qty::text, pending_qty::text
+           FROM job_card WHERE company_id=$1 ORDER BY doc_number`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/materials$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+      if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const rows = (await ctx.db.query(
+        `SELECT m.job_card_material_id, m.component_item_id, i.code, i.description,
+                m.required_qty::text, m.issued_qty::text, m.returned_qty::text, m.consumed_qty::text,
+                (m.issued_qty - m.returned_qty - m.consumed_qty)::text AS outstanding_qty,
+                m.issued_value::text, m.returned_value::text
+           FROM job_card_material m JOIN item i ON i.item_id = m.component_item_id
+          WHERE m.job_card_id=$1 ORDER BY i.code`, [jobId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/entries$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.ENTRY");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const type = b.entry_type;
+        if (typeof type !== "string" || !["START", "PAUSE", "RESUME", "COMPLETE"].includes(type)) {
+          throw new HttpError(400, "VALIDATION", "entry_type must be START, PAUSE, RESUME or COMPLETE");
+        }
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const entryId = (await c.query(`SELECT post_production_entry($1,$2,$3)::text AS id`, [jobId, type, s.userId])).rows[0].id as string;
+        const status = (await c.query(`SELECT status FROM job_card WHERE job_card_id=$1`, [jobId])).rows[0].status;
+        return { status: 201, body: { production_entry_id: entryId, entry_type: type, job_status: status } };
       });
     },
   },

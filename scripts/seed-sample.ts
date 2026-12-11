@@ -41,6 +41,9 @@ async function main(): Promise<void> {
   const it = (await db.query(`SELECT item_id FROM item WHERE company_id=$1`, [company])).rows[0].item_id;
   await db.query(`SELECT post_stock_movement($1,$2,$3,$4,'RECEIPT_RM',15000,'SAMPLE_RECEIPT',gen_random_uuid(),NULL,gen_random_uuid(),NULL,$5,false,26250)`,
     [company, plant, wh, it, user]);
+  // Consistency check: the stock layers must agree with the balances (see migration 008).
+  const layerDiffs = await db.query(`SELECT * FROM reconcile_layers($1)`, [company]);
+  if (layerDiffs.rowCount) throw new Error(`sample stock does not reconcile (${layerDiffs.rowCount} rows)`);
   console.log(`Sample company ${CODE} ready. Sign in with company code ${CODE}, user name "sample", password "${PASSWORD}".`);
 }
 
