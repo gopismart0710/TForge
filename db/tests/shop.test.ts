@@ -94,11 +94,43 @@ test("no issue while paused; allowed again after RESUME", async () => {
   assert.equal((await onHand(j.wip, j.comp)).q, "10.000");
 });
 
-test("no issue beyond the required quantity on the BOM line (OVER_ISSUE)", async () => {
+test("issue beyond the BOM requirement is allowed: 1,600 issued against 1,500 required", async () => {
   const j = await setup();
   await entry(j, "START");
-  await issue(j, "1500");
-  await assert.rejects(issue(j, "1"), /OVER_ISSUE/);
+  await issue(j, "1600");
+  const line = (await c.query(`SELECT issued_qty::text AS q, required_qty::text AS r FROM job_card_material WHERE job_card_material_id=$1`, [j.matLine])).rows[0];
+  assert.equal(line.q, "1600.000");
+  assert.equal(line.r, "1500.000");
+});
+
+test("return after completion: 100 unused comes back to RAW at its value; the job line is reduced", async () => {
+  const j = await setup();
+  await entry(j, "START");
+  await issue(j, "500");
+  await c.query(`UPDATE job_card SET status='COMPLETED' WHERE job_card_id=$1`, [j.job]);
+  const r = await c.query(`SELECT post_shop_return($1,$2,$3,$4,100,$5)::text AS v`, [j.job, j.wip, j.raw, j.comp, j.user]);
+  assert.equal(r.rows[0].v, "200.00");
+  assert.equal((await onHand(j.raw, j.comp)).q, "2600.000");
+  assert.equal((await onHand(j.wip, j.comp)).q, "400.000");
+  const line = (await c.query(`SELECT returned_qty::text AS q, returned_value::text AS v FROM job_card_material WHERE job_card_material_id=$1`, [j.matLine])).rows[0];
+  assert.equal(line.q, "100.000");
+  assert.equal(line.v, "200.00");
+  assert.equal((await c.query(`SELECT * FROM reconcile_value($1)`, [j.company])).rowCount, 0);
+});
+
+test("return cannot exceed what is outstanding on the job line (RETURN_EXCEEDS_ISSUED)", async () => {
+  const j = await setup();
+  await entry(j, "START");
+  await issue(j, "300");
+  await assert.rejects(c.query(`SELECT post_shop_return($1,$2,$3,$4,301,$5)`, [j.job, j.wip, j.raw, j.comp, j.user]), /RETURN_EXCEEDS_ISSUED/);
+});
+
+test("return is refused on a cancelled job (JOB_NOT_OPEN)", async () => {
+  const j = await setup();
+  await entry(j, "START");
+  await issue(j, "100");
+  await c.query(`UPDATE job_card SET status='CANCELLED' WHERE job_card_id=$1`, [j.job]);
+  await assert.rejects(c.query(`SELECT post_shop_return($1,$2,$3,$4,1,$5)`, [j.job, j.wip, j.raw, j.comp, j.user]), /JOB_NOT_OPEN/);
 });
 
 test("an item that is not a material of the job card is refused (ITEM_NOT_IN_BOM)", async () => {

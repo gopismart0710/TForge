@@ -58,7 +58,7 @@ before(async () => {
 
   const hash = await hashPassword(PASSWORD);
   const shopRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'SHOP','Shop') RETURNING role_id`, [company])).rows[0].role_id;
-  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = 'PRODUCTION.ISSUE'`, [shopRole]);
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.ISSUE','PRODUCTION.RETURN')`, [shopRole]);
   const viewerRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'VIEWER','Viewer') RETURNING role_id`, [company])).rows[0].role_id;
   const shopUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'shop','Shop','${hash}') RETURNING user_id`, [company])).rows[0].user_id;
   const viewerUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'viewer','Viewer','${hash}') RETURNING user_id`, [company])).rows[0].user_id;
@@ -101,4 +101,15 @@ test("a user without PRODUCTION.ISSUE is refused (403) and nothing moves", async
   assert.equal(r.status, 403);
   const after = await db.query(`SELECT on_hand_qty::text AS q FROM stock_balance WHERE warehouse_id=$1 AND item_id=$2`, [raw, comp]);
   assert.equal(after.rows[0].q, before.rows[0].q);
+});
+
+test("return: 100 of the 300 issued comes back to RAW at 2.00 each (200.00); more than outstanding is refused", async () => {
+  const ok = await call("POST", `/job-cards/${job}/returns`, shopToken,
+    { raw_warehouse_id: raw, wip_warehouse_id: wip, item_id: comp, qty: "100" }, { "idempotency-key": randomUUID() });
+  assert.equal(ok.status, 201);
+  assert.equal(ok.body.returned_value, "200.00");
+  const over = await call("POST", `/job-cards/${job}/returns`, shopToken,
+    { raw_warehouse_id: raw, wip_warehouse_id: wip, item_id: comp, qty: "201" });
+  assert.equal(over.status, 400);
+  assert.equal(over.body.code, "RETURN_EXCEEDS_ISSUED");
 });

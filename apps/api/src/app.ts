@@ -226,10 +226,11 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
-const RULE_CODES = ["R2_STOCK_SHORT", "OVER_ISSUE", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED"];
 const RULE_MESSAGES: Record<string, string> = {
   R2_STOCK_SHORT: "not enough stock available for this quantity",
-  OVER_ISSUE: "this quantity would issue more than the job card requires",
+  JOB_NOT_OPEN: "returns are allowed only while the job is in progress or completed",
+  RETURN_EXCEEDS_ISSUED: "this quantity is more than is outstanding on the job for this item",
   ITEM_NOT_IN_BOM: "this item is not a material of the job card",
   JOB_NOT_IN_PROGRESS: "the job card is not in progress",
   PROCESS_NOT_RUNNING: "the process is not running (it has not started, or it is paused)",
@@ -534,6 +535,26 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const value = (await c.query(`SELECT post_shop_issue($1,$2,$3,$4,$5,$6)::text AS v`,
           [jobId, raw, wip, item, qty, s.userId])).rows[0].v as string;
         return { status: 201, body: { job_card_id: jobId, item_id: item, qty, issued_value: value } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/returns$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.RETURN");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_shop_return($1,$2,$3,$4,$5,$6)::text AS v`,
+          [jobId, wip, raw, item, qty, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, item_id: item, qty, returned_value: value } };
       });
     },
   },

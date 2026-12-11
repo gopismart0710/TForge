@@ -111,7 +111,7 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 ## Decisions (2026-12-11)
 
 - D2: costing is per company (FIFO or weighted average), not per item. Confirmed by the customer.
-- D3: material issued to the shop floor is tied to the job card whose process is in progress. An issue is allowed only when the job card is IN_PROGRESS and its last production entry is START or RESUME (not PAUSE). Each issue is limited to the BOM required quantity on that material line. Stock moves raw store to WIP store at the same value, and the value is recorded on the job material line (issued_value), which gives the job's material cost.
+- D3: material issued to the shop floor is tied to the job card whose process is in progress. An issue is allowed only when the job card is IN_PROGRESS and its last production entry is START or RESUME (not PAUSE). Issues are not capped at the BOM requirement (a 500 m coil can be issued for a 400 m requirement); the outstanding balance is returned after the job (migration 010). Stock moves raw store to WIP store at the same value, and the value is recorded on the job material line (issued_value), which gives the job's material cost.
 
 ## Shop-floor issue (migration 009)
 
@@ -119,3 +119,11 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Tests: 7 database tests and 3 API tests. Suite: calc 14, database 44, API 41 = 99 of 99.
 - Open question: "process in progress" is modelled on the job card (started, not paused). Routing operations (named steps such as cutting or crimping, each with its own issues) are not built yet; they belong to Stage 4. If the customer needs issues per operation, the routing must come first.
 - Not built: returns from the shop floor (unused material back to raw), production entries from the screens, job release and start screens, and the job material cost report.
+
+## Shop-floor returns (migration 010)
+
+- Issues are no longer capped at the BOM requirement. Outstanding material on a job line = issued - returned - consumed.
+- POST /api/v1/job-cards/{id}/returns (PRODUCTION.RETURN): returns unused material WIP to RAW at the value WIP carries it at. Allowed while the job is in progress or completed; refused for cancelled jobs; cannot exceed what is outstanding on that line.
+- Tests: 47 database, 42 API; suite 103 of 103.
+- Open question: ITEM_NOT_IN_BOM still refuses items that are not on the BOM (for example tape or consumables). Confirm whether these should be allowed onto a job with a separate line.
+- Open point on value: the job's cost uses the store's costing at issue and return. If two jobs share an item in the same WIP store, one job's cost can differ from the other's share. Tell me if you want job-level costing instead.
