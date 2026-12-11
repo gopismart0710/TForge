@@ -1,0 +1,54 @@
+# TForge Stage 1 - Status
+
+Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and financial-year management, masters, common UI, document numbering, audit log.
+
+## Completed in this build (verified by tests)
+
+| Area | What exists | Verified by |
+|---|---|---|
+| Database schema | 34 tables, keys, constraints, triggers (migration 001) | Applied to PostgreSQL 16 without errors |
+| Document numbering | `next_doc_number()`: FY-scoped, row-locked sequence | 3 sequential numbers; 20 concurrent callers get 20 distinct numbers |
+| Duplicate document numbers (R5) | Unique key per company, plant, FY and number | Duplicate insert refused |
+| Stock posting engine | `post_stock_movement()`: one ledger row and one balance update in the caller's transaction | Receipt and issue; reserved stock excluded |
+| Shortage check (R2) | Issue above available stock refused with `R2_STOCK_SHORT` | Refused; balance unchanged |
+| Duplicate posting (R4) | One movement per posting key (constraint fixed during testing) | Second post with same key refused |
+| Atomic posting (R15) | Failed step rolls back the whole posting | No partial ledger rows left |
+| Append-only ledger (C8) | UPDATE and DELETE on stock ledger, production entries and audit log refused | Refused |
+| Reconciliation (C7) | `reconcile_stock()` finds any balance changed outside posting | Detects a deliberate 5-unit tamper |
+| Inspection identity (R7) | Accepted + rejected = inspected | Legacy case 10,000 + 5,000 = 15,000 passes; mismatch refused |
+| Closed financial year (R14) | Inserts into closed year refused | Refused |
+| Approved BOM immutability (R11) | Approved version and its components locked | Update, delete and insert refused |
+| Stored invoice totals | Line and header identities enforced | Mismatched line total refused |
+| Money and quantity arithmetic | Exact decimal library; no floating point (C2) | 14 tests, including legacy figures: 672 invoice, 1,770 order, 2,500 lamp holders, 70 m sleeve |
+| Rounding and UOM | Paise or rupee policy; UOM rounding (none, up, nearest) | Tests for half-up on both signs, round-up, rupee round-off |
+
+## Test results
+
+- Calculation library: 14 of 14 pass.
+- Database consistency: 15 of 15 pass.
+- Run with `npm test`.
+
+## Defects found during Stage 1 testing
+
+1. Duplicate posting protection was weaker than designed. The unique key included an optional source-line column, which allows repeats when that column is empty. Fixed: the posting key is now unique on its own.
+
+## Not yet built (Stage 1 remaining)
+
+- Authentication, sessions and password handling
+- Role and permission enforcement in the API (matrix is in Stage 0, file 04)
+- Generic audit trigger on master and document tables
+- Company, plant, FY and numbering administration screens
+- Master data APIs and screens (customers, suppliers, items, UOMs, warehouses)
+- React shell: navigation, tables, forms, status indicators
+- Deployment to the Trustline test server
+- Nightly reconciliation job (the function exists; scheduling is not yet built)
+
+## Stage 1 exit gate (not yet met)
+
+"Create and amend a master and a numbered document with a complete audit trail, with consistency tests passing." The posting engine and its tests are in place. The API, the screens and the audit trigger are still to do.
+
+## Open questions used as assumptions
+
+- Q11 approval roles: not yet modelled as data; permissions table exists, no seed roles yet.
+- Q17 financial year: block on closed year is enforced; document-date-within-open-year check is not yet added to the insert path.
+- Q18 numbering: prefix per document type per plant per FY, using the default prefix when none is set.

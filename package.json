@@ -1,0 +1,23 @@
+{
+  "name": "tforge",
+  "version": "0.1.0-stage1",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test:calc": "node --experimental-strip-types --test packages/calc/test/*.test.ts",
+    "test:db": "node --experimental-strip-types --test db/tests/*.test.ts",
+    "test": "npm run test:calc && npm run test:db"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
+}
