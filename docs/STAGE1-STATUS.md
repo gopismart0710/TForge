@@ -41,6 +41,10 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Migration 017: role-based approval. `BOM.APPROVE` permission and `POST /api/v1/bom-versions/{id}/approve`. Rules: the approver must hold the permission in their own company; the creator cannot approve their own version (SAME_USER_APPROVAL); only a DRAFT can be approved (BOM_NOT_DRAFT). An approved version is frozen, except that it can be retired (INACTIVE). Tests in `apps/api/test/approval.test.ts`.
+- Permissions seeded for approval of purchase orders, invoices, invoice returns and vendor material issues (`PO.APPROVE`, `INVOICE.APPROVE`, `INVOICE_RETURN.APPROVE`, `VENDOR_ISSUE.APPROVE`). These documents are not built yet, so nothing is gated by them yet.
+- BOM create and edit endpoints are not built yet (`BOM.CREATE` and `BOM.EDIT` are seeded).
+
 - Migration 016 and `is_active` on units and warehouses (customers, suppliers, items already had it). Deactivate with `PATCH` and `{"is_active": false}`. A deactivated master is refused in new references from the API and in warehouse checks on shop and purchase routes. Test in `masters.test.ts`.
 - Open: stock posting in the database does not yet check whether a warehouse is active. A deactivated warehouse can still receive stock if a caller posts to it directly.
 

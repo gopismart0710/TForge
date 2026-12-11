@@ -236,7 +236,7 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL"];
 const RULE_MESSAGES: Record<string, string> = {
   R2_STOCK_SHORT: "not enough stock available for this quantity",
   JOB_NOT_OPEN: "returns are allowed only while the job is in progress or completed",
@@ -362,6 +362,22 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
 }
 
 const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/bom-versions\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "BOM.APPROVE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT approve_bom_version($1, $2)`, [id, s.userId]);
+        // Read in a second statement: the row changed in the statement above.
+        const row = (await c.query(
+          `SELECT bom_version_id, status, approved_by, approved_at FROM bom_version WHERE bom_version_id = $1`, [id],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
   {
     method: "POST",
     pattern: /^\/api\/v1\/auth\/login$/,
