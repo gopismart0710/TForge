@@ -18,6 +18,7 @@ let server: Server;
 let base: string;
 let companyCode: string;
 let otherCompanyPlant: string;
+let otherCompany: string;
 let plant: string;
 let category: string;
 let uom: string;
@@ -41,6 +42,7 @@ before(async () => {
   // A second company, to test that references across companies are refused
   const other = (await db.query(
     `INSERT INTO company (code, name, state_code) VALUES ($1,'Other Co','27') RETURNING company_id`, [`OT-${tag}`])).rows[0].company_id as string;
+  otherCompany = other;
   otherCompanyPlant = (await db.query(
     `INSERT INTO plant (company_id, code, name, state_code) VALUES ($1,'X1','Other plant','27') RETURNING plant_id`, [other])).rows[0].plant_id as string;
 
@@ -157,8 +159,8 @@ test("items: created with valid category and UOM; cross-company UOM refused", as
   assert.equal(ok.status, 201);
 
   const otherUom = (await db.query(
-    `INSERT INTO uom (company_id, code) SELECT company_id, 'FOREIGN' FROM company WHERE code <> $1 LIMIT 1 RETURNING uom_id`,
-    [companyCode],
+    `INSERT INTO uom (company_id, code) VALUES ($1, 'FOREIGN') RETURNING uom_id`,
+    [otherCompany],
   )).rows[0].uom_id as string;
   const bad = await call("POST", "/items", token, { code: "LH-101", description: "X", category_id: category, base_uom_id: otherUom });
   assert.equal(bad.status, 400);
