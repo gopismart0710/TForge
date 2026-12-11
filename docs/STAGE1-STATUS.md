@@ -60,3 +60,17 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 - Q11 approval roles: not yet modelled as data; permissions table exists, no seed roles yet.
 - Q17 financial year: block on closed year is enforced; document-date-within-open-year check is not yet added to the insert path.
 - Q18 numbering: prefix per document type per plant per FY, using the default prefix when none is set.
+
+## Decision D1: inspection valuation (confirmed 2026-12-11)
+
+- Inspection values goods on the received quantity. Accepted goods stay in the raw store; rejected goods move to the rejected store at the same value, so total value does not change at inspection.
+- Rejected value is reversed only when goods are returned to the supplier (purchase return, migration 006).
+- Scrap and rework routes are not built yet; they will be decided with the return screen (open question Q21).
+- Debit notes and GST input-tax-credit reversal are deferred to the GST stage, as instructed.
+
+## Valuation (migration 006)
+
+- stock_balance and stock_ledger now carry value. Issues leave at weighted average; issuing the whole balance clears its value exactly.
+- post_inspection_rejects and post_purchase_return post through the same stock function, so balance value and ledger value cannot drift; reconcile_value detects any drift.
+- Tests: 16 valuation tests (worked example from MIC-17/0671, partial and full return, rounding, repeat-posting refusal, cross-company supplier refusal, value reconciliation, audit). Total suite: 69 of 69.
+- Open: costing method. valuation_method defaults to FIFO in company settings, but this build issues at weighted average. FIFO needs lot tracking; to be decided before costing is used for pricing or tax reports.
