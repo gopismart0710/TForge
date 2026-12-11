@@ -41,6 +41,10 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 ## Added in the latest build
 
+- Migration 019: company and numbering administration. `GET` and `PATCH /company` (the code is not editable); `GET` and `POST /document-sequences` (POST sets the prefix and next number for a plant, year and document type). A next number can never go backwards (NUMBER_RESET). Each change is audited. The costing-method lock now carries a code (COSTING_LOCKED). Tests in `admin.test.ts`.
+- Admin screen on the web (Company and Numbering). NOT yet checked in a browser.
+- Note: every number issued updates its sequence, so each issued number also writes an audit row. This is intended under R12 but adds volume; review it when the load is known.
+
 - Plant and financial-year screens on the Masters tab. Dates are returned as YYYY-MM-DD text. NOT yet checked in a browser.
 
 - Idempotency-Key is mandatory on every write (POST and PATCH). A write without it gets 400 IDEMPOTENCY_KEY_REQUIRED. Login and logout are the only exceptions. The web client sends a key on every write: screens pass their own key so a retry is safe, and any other write gets a fresh key. Test in `api.test.ts`.

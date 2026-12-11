@@ -40,6 +40,19 @@ interface Resource {
   fields: FieldSpec[];
 }
 
+/** Company settings. Not a list resource: the company is changed through /company only. */
+const companyResource: Resource = {
+  path: "company", table: "company", idColumn: "company_id", permission: "COMPANY",
+  fields: [
+    { name: "name", kind: "text", required: true },
+    { name: "gstin", kind: "text" },
+    { name: "pan", kind: "text" },
+    { name: "state_code", kind: "text", required: true },
+    { name: "rounding_mode", kind: "enum", values: ["PAISE", "RUPEE"] },
+    { name: "valuation_method", kind: "enum", values: ["FIFO", "WEIGHTED_AVG"] },
+  ],
+};
+
 const resources: Resource[] = [
   {
     path: "plants", table: "plant", idColumn: "plant_id", permission: "PLANT",
@@ -261,8 +274,10 @@ function requestHash(path: string, body: unknown): string {
 }
 
 /** Rule refusals raised by the database. Each message starts with its code. */
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED"];
 const RULE_MESSAGES: Record<string, string> = {
+  NUMBER_RESET: "a document number that has been used cannot be made available again; the next number can only move forward",
+  COSTING_LOCKED: "the costing method cannot change after stock has moved",
   R2_STOCK_SHORT: "not enough stock available for this quantity",
   JOB_NOT_OPEN: "returns are allowed only while the job is in progress or completed",
   JOB_NOT_RELEASED: "the job must be released before it can start",
@@ -392,6 +407,86 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
 }
 
 const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  // Company settings. The company itself is never created or deleted here.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/company$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "COMPANY.VIEW");
+      const row = (await ctx.db.query(`SELECT ${columnList(companyResource)} FROM company WHERE company_id = $1`, [s.companyId])).rows[0];
+      return { status: 200, body: row };
+    },
+  },
+  {
+    method: "PATCH",
+    pattern: /^\/api\/v1\/company$/,
+    handler: async (ctx, path) => {
+      const s = requireSession(ctx);
+      return updateRecord(ctx, companyResource, path, s.companyId);
+    },
+  },
+  // Document numbering. Each (plant, financial year, document type) has one sequence.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/document-sequences$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "NUMBERING.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT ds.plant_id, p.code AS plant_code, ds.fy_id, f.code AS fy_code, ds.doc_type, ds.prefix, ds.next_value
+           FROM document_sequence ds
+           JOIN plant p ON p.plant_id = ds.plant_id
+           JOIN financial_year f ON f.fy_id = ds.fy_id
+          WHERE ds.company_id = $1
+          ORDER BY f.code, p.code, ds.doc_type`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/document-sequences$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "NUMBERING.EDIT");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = (ctx.body ?? {}) as Record<string, unknown>;
+        const plant = requireUuid(b.plant_id, "plant_id");
+        const fy = requireUuid(b.fy_id, "fy_id");
+        if (typeof b.doc_type !== "string" || !/^[A-Z]{1,6}$/.test(b.doc_type)) {
+          throw new HttpError(400, "VALIDATION", "doc_type must be 1 to 6 capital letters");
+        }
+        const docType = b.doc_type;
+        const prefix = typeof b.prefix === "string" && b.prefix.trim() ? b.prefix.trim() : docType;
+        if (!/^[A-Za-z0-9-]{1,10}$/.test(prefix)) {
+          throw new HttpError(400, "VALIDATION", "prefix must be letters, digits or hyphens, up to 10 characters");
+        }
+        const next = b.next_value === undefined ? 1 : b.next_value;
+        if (typeof next !== "number" || !Number.isInteger(next) || next < 1) {
+          throw new HttpError(400, "VALIDATION", "next_value must be a whole number of 1 or more");
+        }
+        const plantOk = (await c.query(`SELECT 1 FROM plant WHERE plant_id = $1 AND company_id = $2`, [plant, s.companyId])).rowCount;
+        const fyOk = (await c.query(`SELECT 1 FROM financial_year WHERE fy_id = $1 AND company_id = $2`, [fy, s.companyId])).rowCount;
+        if (!plantOk) throw new HttpError(400, "REFERENCE", "plant_id does not exist in this company");
+        if (!fyOk) throw new HttpError(400, "REFERENCE", "fy_id does not exist in this company");
+
+        // The database trigger refuses any next_value that goes backwards (NUMBER_RESET).
+        await c.query(
+          `INSERT INTO document_sequence (company_id, plant_id, fy_id, doc_type, prefix, next_value)
+           VALUES ($1,$2,$3,$4,$5,$6)
+           ON CONFLICT (company_id, plant_id, fy_id, doc_type)
+           DO UPDATE SET prefix = EXCLUDED.prefix, next_value = EXCLUDED.next_value`,
+          [s.companyId, plant, fy, docType, prefix, next],
+        );
+        // Read in a second statement: the row changed in the statement above.
+        const row = (await c.query(
+          `SELECT plant_id, fy_id, doc_type, prefix, next_value FROM document_sequence
+            WHERE company_id = $1 AND plant_id = $2 AND fy_id = $3 AND doc_type = $4`,
+          [s.companyId, plant, fy, docType],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
   // Reference lists for dropdowns on the master screens. Any signed-in user of the company can read them.
   {
     method: "GET",

@@ -24,7 +24,7 @@ CREATE FUNCTION guard_valuation_method() RETURNS trigger AS $$
 BEGIN
     IF NEW.valuation_method IS DISTINCT FROM OLD.valuation_method
        AND EXISTS (SELECT 1 FROM stock_ledger WHERE company_id = OLD.company_id) THEN
-        RAISE EXCEPTION 'valuation method cannot change after stock movements have been posted'
+        RAISE EXCEPTION 'COSTING_LOCKED: valuation method cannot change after stock movements have been posted'
             USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
