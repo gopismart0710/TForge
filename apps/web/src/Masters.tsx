@@ -1,0 +1,273 @@
+// Master data screen: list, create, amend and deactivate customers, suppliers, units, warehouses and items.
+// One screen drives all five masters from a single description of their fields.
+import { useEffect, useState } from "react";
+import { api, explain, newKey } from "./api";
+
+type Field =
+  | { name: string; label: string; kind: "text"; required?: boolean }
+  | { name: string; label: string; kind: "int"; min?: number; max?: number }
+  | { name: string; label: string; kind: "bool" }
+  | { name: string; label: string; kind: "enum"; values: string[]; required?: boolean }
+  | { name: string; label: string; kind: "ref"; source: string; idField: string; labelField: string; required?: boolean };
+
+interface Resource {
+  key: string;
+  title: string;
+  path: string;
+  idField: string;
+  /** The first field is shown in the list and used as the sort key. */
+  fields: Field[];
+}
+
+const RESOURCES: Resource[] = [
+  {
+    key: "customers", title: "Customers", path: "customers", idField: "customer_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "name", label: "Name", kind: "text", required: true },
+      { name: "gstin", label: "GSTIN", kind: "text" },
+      { name: "pan", label: "PAN", kind: "text" },
+      { name: "state_code", label: "State code", kind: "text" },
+      { name: "credit_days", label: "Credit days", kind: "int", min: 0 },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
+    key: "suppliers", title: "Suppliers", path: "suppliers", idField: "supplier_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "name", label: "Name", kind: "text", required: true },
+      { name: "gstin", label: "GSTIN", kind: "text" },
+      { name: "pan", label: "PAN", kind: "text" },
+      { name: "state_code", label: "State code", kind: "text" },
+      { name: "credit_days", label: "Credit days", kind: "int", min: 0 },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
+    key: "uoms", title: "Units", path: "uoms", idField: "uom_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "decimals", label: "Decimals", kind: "int", min: 0, max: 6 },
+      { name: "rounding_rule", label: "Rounding", kind: "enum", values: ["NONE", "UP", "NEAREST"] },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
+    key: "warehouses", title: "Warehouses", path: "warehouses", idField: "warehouse_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "name", label: "Name", kind: "text", required: true },
+      { name: "kind", label: "Kind", kind: "enum", required: true,
+        values: ["RAW", "PRODUCTION", "WIP", "FINISHED", "REJECTED", "SCRAP", "VENDOR"] },
+      { name: "plant_id", label: "Plant", kind: "ref", source: "plants", idField: "plant_id", labelField: "name", required: true },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
+    key: "items", title: "Items", path: "items", idField: "item_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "description", label: "Description", kind: "text", required: true },
+      { name: "category_id", label: "Category", kind: "ref", source: "item-categories", idField: "category_id", labelField: "name", required: true },
+      { name: "base_uom_id", label: "Unit", kind: "ref", source: "uoms", idField: "uom_id", labelField: "code", required: true },
+      { name: "hsn_code", label: "HSN code", kind: "text" },
+      { name: "inspection_required", label: "Inspection required", kind: "bool" },
+      { name: "batch_tracked", label: "Batch tracked", kind: "bool" },
+      { name: "serial_tracked", label: "Serial tracked", kind: "bool" },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+];
+
+type Row = Record<string, unknown>;
+type Form = Record<string, string | boolean>;
+
+function toForm(res: Resource, row: Row | null): Form {
+  const out: Form = {};
+  for (const f of res.fields) {
+    const v = row?.[f.name];
+    if (f.kind === "bool") out[f.name] = row ? Boolean(v) : f.name === "is_active";
+    else out[f.name] = v === null || v === undefined ? "" : String(v);
+  }
+  return out;
+}
+
+/** Converts form text into the request body. Empty text is left out, so the server applies its default. */
+function toBody(res: Resource, form: Form): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  for (const f of res.fields) {
+    const v = form[f.name];
+    if (f.kind === "bool") body[f.name] = v === true;
+    else if (f.kind === "int") { if (v !== "") body[f.name] = Number(v); }
+    else if (v !== "") body[f.name] = v;
+  }
+  return body;
+}
+
+export function Masters() {
+  const [resKey, setResKey] = useState(RESOURCES[0].key);
+  const res = RESOURCES.find((r) => r.key === resKey) ?? RESOURCES[0];
+  const [rows, setRows] = useState<Row[]>([]);
+  const [refs, setRefs] = useState<Record<string, Row[]>>({});
+  const [editing, setEditing] = useState<string | null>(null); // record id, or "new"
+  const [form, setForm] = useState<Form>(toForm(res, null));
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  async function load() {
+    setError(null);
+    try {
+      setRows(await api<Row[]>("GET", `/${res.path}`));
+      const sources = [...new Set(res.fields.flatMap((f) => (f.kind === "ref" ? [f.source] : [])))];
+      const loaded: Record<string, Row[]> = {};
+      for (const s of sources) loaded[s] = await api<Row[]>("GET", `/${s}`);
+      setRefs(loaded);
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
+  useEffect(() => {
+    setEditing(null);
+    setMessage(null);
+    setForm(toForm(res, null));
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resKey]);
+
+  function startEdit(row: Row | null) {
+    setError(null);
+    setMessage(null);
+    setEditing(row ? String(row[res.idField]) : "new");
+    setForm(toForm(res, row));
+  }
+
+  async function save() {
+    setError(null);
+    setMessage(null);
+    try {
+      const body = toBody(res, form);
+      if (editing === "new") {
+        await api("POST", `/${res.path}`, body, { idempotencyKey: newKey() });
+        setMessage("Saved.");
+      } else {
+        await api("PATCH", `/${res.path}/${editing}`, body);
+        setMessage("Changes saved.");
+      }
+      setEditing(null);
+      await load();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
+  async function toggleActive(row: Row) {
+    setError(null);
+    setMessage(null);
+    try {
+      await api("PATCH", `/${res.path}/${String(row[res.idField])}`, { is_active: !row.is_active });
+      setMessage(row.is_active ? "Deactivated. It can no longer be used on new records." : "Reactivated.");
+      await load();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
+  function labelFor(f: Field, value: unknown): string {
+    if (f.kind !== "ref") return String(value ?? "");
+    const hit = (refs[f.source] ?? []).find((r) => r[f.idField] === value);
+    return hit ? String(hit[f.labelField]) : String(value ?? "");
+  }
+
+  return (
+    <section>
+      <div className="row">
+        {RESOURCES.map((r) => (
+          <button key={r.key} className={r.key === resKey ? "tab active" : "tab"} onClick={() => setResKey(r.key)}>
+            {r.title}
+          </button>
+        ))}
+      </div>
+
+      <div className="row">
+        <h2>{res.title}</h2>
+        <button onClick={() => startEdit(null)}>New</button>
+      </div>
+
+      {error && <p className="error">{error}</p>}
+      {message && <p className="ok">{message}</p>}
+
+      {editing && (
+        <form className="card" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+          <h3>{editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"}</h3>
+          {res.fields.map((f) => (
+            <label key={f.name} className="field">
+              <span>{f.label}</span>
+              {f.kind === "bool" ? (
+                <input type="checkbox" checked={form[f.name] === true}
+                  onChange={(e) => setForm({ ...form, [f.name]: e.target.checked })} />
+              ) : f.kind === "enum" ? (
+                <select value={String(form[f.name])} required={f.required}
+                  onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>
+                  <option value="">-</option>
+                  {f.values.map((v) => <option key={v} value={v}>{v}</option>)}
+                </select>
+              ) : f.kind === "ref" ? (
+                <select value={String(form[f.name])} required={f.required}
+                  onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>
+                  <option value="">-</option>
+                  {(refs[f.source] ?? []).map((r) => (
+                    <option key={String(r[f.idField])} value={String(r[f.idField])}>
+                      {String(r[f.labelField])}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input type={f.kind === "int" ? "number" : "text"} value={String(form[f.name])}
+                  required={"required" in f ? f.required : false}
+                  min={f.kind === "int" ? f.min : undefined} max={f.kind === "int" ? f.max : undefined}
+                  onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
+              )}
+            </label>
+          ))}
+          <div className="row">
+            <button type="submit">Save</button>
+            <button type="button" className="link" onClick={() => setEditing(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
+
+      <table>
+        <thead>
+          <tr>
+            {res.fields.map((f) => <th key={f.name}>{f.label}</th>)}
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={String(row[res.idField])} className={row.is_active === false ? "muted" : undefined}>
+              {res.fields.map((f) => (
+                <td key={f.name}>
+                  {f.kind === "bool" ? (row[f.name] ? "Yes" : "No") : labelFor(f, row[f.name])}
+                </td>
+              ))}
+              <td>
+                <button className="link" onClick={() => startEdit(row)}>Amend</button>
+                {"is_active" in row && (
+                  <button className="link" onClick={() => void toggleActive(row)}>
+                    {row.is_active ? "Deactivate" : "Reactivate"}
+                  </button>
+                )}
+              </td>
+            </tr>
+          ))}
+          {rows.length === 0 && (
+            <tr><td colSpan={res.fields.length + 1}>No records yet.</td></tr>
+          )}
+        </tbody>
+      </table>
+    </section>
+  );
+}

@@ -362,6 +362,25 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
 }
 
 const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  // Reference lists for dropdowns on the master screens. Any signed-in user of the company can read them.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/plants$/,
+    handler: async (ctx) => {
+      const s = requireSession(ctx);
+      const rows = (await ctx.db.query(`SELECT plant_id, code, name FROM plant WHERE company_id = $1 ORDER BY code`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/item-categories$/,
+    handler: async (ctx) => {
+      const s = requireSession(ctx);
+      const rows = (await ctx.db.query(`SELECT category_id, code, name, item_class FROM item_category WHERE company_id = $1 ORDER BY code`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
   {
     method: "POST",
     pattern: /^\/api\/v1\/bom-versions\/[0-9a-fA-F-]{36}\/approve$/,

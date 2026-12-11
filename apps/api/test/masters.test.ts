@@ -274,3 +274,15 @@ test("deactivate: a deactivated unit of measure cannot be used on new records, a
   const ok = await call("POST", "/items", token, { code: "IT-DEACT", description: "Test", category_id: category, base_uom_id: u.body.uom_id });
   assert.equal(ok.status, 201);
 });
+
+test("reference lists: plants and item categories are readable by a signed-in user of the company only", async () => {
+  const token = await adminToken();
+  const plants = await call("GET", "/plants", token);
+  assert.equal(plants.status, 200);
+  assert.ok(plants.body.some((p: { plant_id: string }) => p.plant_id === plant));
+  assert.ok(!plants.body.some((p: { plant_id: string }) => p.plant_id === otherCompanyPlant));
+  const cats = await call("GET", "/item-categories", token);
+  assert.equal(cats.status, 200);
+  assert.ok(cats.body.some((c: { category_id: string }) => c.category_id === category));
+  assert.equal((await call("GET", "/plants")).status, 401);
+});
