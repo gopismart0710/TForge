@@ -170,6 +170,7 @@ async function validate(
   res: Resource,
   companyId: string,
   body: unknown,
+  partial = false,
 ): Promise<Record<string, string | number | boolean>> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new HttpError(400, "VALIDATION", "request body must be a JSON object");
@@ -180,6 +181,7 @@ async function validate(
     const raw = input[f.name];
     const missing = raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "");
     if (missing) {
+      if (partial) continue; // an amendment only sends the fields that change
       if (f.kind !== "bool" && f.required) throw new HttpError(400, "VALIDATION", `${f.name} is required`);
       continue;
     }
@@ -317,6 +319,24 @@ async function idempotentWrite(ctx: Ctx, s: Session, path: string, run: (c: Pool
   }
 }
 
+async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): Promise<Result> {
+  const s = await requirePermission(ctx, `${res.permission}.EDIT`);
+  return idempotentWrite(ctx, s, path, async (c) => {
+    const values = await validate(c, res, s.companyId, ctx.body, true);
+    const names = Object.keys(values);
+    if (names.length === 0) throw new HttpError(400, "VALIDATION", "no fields to change");
+    const sets = names.map((n, i) => `${n} = $${i + 1}`).join(", ");
+    const updated = (await c.query(
+      `UPDATE ${res.table} SET ${sets}
+       WHERE company_id = $${names.length + 1} AND ${res.idColumn} = $${names.length + 2}
+       RETURNING ${[res.idColumn, ...names].join(", ")}`,
+      [...Object.values(values), s.companyId, id],
+    )).rows[0];
+    if (!updated) throw new HttpError(404, "NOT_FOUND", "record not found in this company");
+    return { status: 200, body: updated };
+  });
+}
+
 async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Result> {
   const s = await requirePermission(ctx, `${res.permission}.CREATE`);
   return idempotentWrite(ctx, s, path, async (c) => {
@@ -376,6 +396,11 @@ for (const res of resources) {
     method: "POST",
     pattern: new RegExp(`^${escaped}$`),
     handler: (ctx, path) => createRecord(ctx, res, path),
+  });
+  routes.push({
+    method: "PATCH",
+    pattern: new RegExp(`^${escaped}\\/[0-9a-fA-F-]{36}$`),
+    handler: (ctx, path) => updateRecord(ctx, res, path, path.split("/").pop() ?? ""),
   });
 }
 
@@ -690,7 +715,7 @@ export function createApp(db: Pool): Server {
         throw new HttpError(404, "NOT_FOUND", `no route for ${req.method} ${url.pathname}`);
       }
       const session = await authenticate(db, bearer(req));
-      const body = req.method === "POST" ? await readBody(req) : undefined;
+      const body = req.method === "POST" || req.method === "PATCH" ? await readBody(req) : undefined;
       const idemHeader = req.headers["idempotency-key"];
       const idemKey = typeof idemHeader === "string" && idemHeader.trim() ? idemHeader.trim() : undefined;
       const { status, body: out } = await route.handler({ db, session, body, idemKey }, url.pathname);

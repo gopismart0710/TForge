@@ -55,6 +55,7 @@ before(async () => {
   const adminRole = await mkRole("MASTER_ADMIN", [
     "SUPPLIER.VIEW", "SUPPLIER.CREATE", "UOM.VIEW", "UOM.CREATE",
     "WAREHOUSE.VIEW", "WAREHOUSE.CREATE", "ITEM.VIEW", "ITEM.CREATE",
+    "SUPPLIER.EDIT", "UOM.EDIT", "WAREHOUSE.EDIT", "ITEM.EDIT",
   ]);
   const viewerRole = await mkRole("VIEWER", ["SUPPLIER.VIEW"]);
 
@@ -214,4 +215,44 @@ test("a failed create does not leave its idempotency key behind, so the correcte
   assert.equal(bad.status, 400);
   const good = await call("POST", "/suppliers", token, { code: "S-RETRY", name: "Now complete" }, { "idempotency-key": key });
   assert.equal(good.status, 201);
+});
+
+test("amend: a supplier can be changed by sending only the changed fields, and the change is audited", async () => {
+  const token = await adminToken();
+  const created = await call("POST", "/suppliers", token, { code: "S-AMEND", name: "Before name", credit_days: 30 });
+  assert.equal(created.status, 201);
+  const id = created.body.supplier_id as string;
+
+  const r = await call("PATCH", `/suppliers/${id}`, token, { name: "After name" });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.name, "After name");
+  assert.equal(r.body.code, undefined, "only the sent fields come back");
+
+  const row = await db.query(`SELECT name, credit_days FROM supplier WHERE supplier_id=$1`, [id]);
+  assert.equal(row.rows[0].name, "After name");
+  assert.equal(row.rows[0].credit_days, 30, "fields not sent keep their values");
+
+  const audit = await db.query(`SELECT action, user_id, before_json->>'name' AS old_name FROM audit_log WHERE entity_type='supplier' AND entity_id=$1 AND action='UPDATE'`, [id]);
+  assert.equal(audit.rowCount, 1);
+  assert.equal(audit.rows[0].user_id, adminId);
+  assert.equal(audit.rows[0].old_name, "Before name");
+});
+
+test("amend: an empty change, a bad value, and a record from another company are refused", async () => {
+  const token = await adminToken();
+  const created = await call("POST", "/suppliers", token, { code: "S-AMEND2", name: "Keep", credit_days: 10 });
+  const id = created.body.supplier_id as string;
+
+  const none = await call("PATCH", `/suppliers/${id}`, token, {});
+  assert.equal(none.status, 400);
+  assert.equal(none.body.code, "VALIDATION");
+
+  const bad = await call("PATCH", `/suppliers/${id}`, token, { credit_days: -5 });
+  assert.equal(bad.status, 400);
+
+  const otherCo = await db.query(`INSERT INTO supplier (company_id, code, name) VALUES ($1,'X-1','Elsewhere') RETURNING supplier_id`, [otherCompany]);
+  const foreign = await call("PATCH", `/suppliers/${otherCo.rows[0].supplier_id}`, token, { name: "Hijack" });
+  assert.equal(foreign.status, 404);
+  const untouched = await db.query(`SELECT name FROM supplier WHERE supplier_id=$1`, [otherCo.rows[0].supplier_id]);
+  assert.equal(untouched.rows[0].name, "Elsewhere");
 });

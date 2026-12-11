@@ -39,12 +39,17 @@ Stage 1 scope (from the Stage 0 plan): foundation, authentication, company and f
 
 1. Duplicate posting protection was weaker than designed. The unique key included an optional source-line column, which allows repeats when that column is empty. Fixed: the posting key is now unique on its own.
 
+## Added in the latest build
+
+- Migration 014: audit trail for BOM versions, with the company looked up through the BOM header. Test: `db/tests/bom_audit.test.ts`.
+- Migration 015: edit permissions for suppliers, units, warehouses and items (customers already had one).
+- `PATCH /api/v1/{masters}/{id}`: amends only the fields sent; requires `<MASTER>.EDIT`; refuses an empty change (400) and a record from another company (404). Audited with the old values. Tests in `apps/api/test/masters.test.ts`.
+
 ## Not yet built (Stage 1 remaining)
 
-- Audit trigger for the BOM version table (needs a company lookup through the BOM header)
 - Company, plant, FY and numbering administration screens
 - Master data screens (list, create, edit) for customers, suppliers, units, warehouses and items
-- Edit and deactivate endpoints for masters (only create and list exist)
+- Deactivate endpoints for masters (edit exists, see below)
 - Idempotency-Key is optional on writes for now; the spec requires it on every write, so it will become mandatory once the screens send it
 - Role administration screens and seed roles for the 15 Stage 0 roles
 - React shell: navigation, tables, forms, status indicators
