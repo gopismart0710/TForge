@@ -2,6 +2,9 @@
 
 const TOKEN_KEY = "tforge.token";
 
+/** Sign-in and password-reset calls: no business write, so no Idempotency-Key is sent. */
+const AUTH_PATHS = new Set(["/auth/login", "/auth/logout", "/auth/forgot-password", "/auth/reset-password"]);
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -36,7 +39,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   // The API requires a key on every write. Screens pass their own key so a retried submission is safe;
   // any other write gets a fresh key here.
   const isWrite = method === "POST" || method === "PATCH";
-  if (isWrite && path !== "/auth/login" && path !== "/auth/logout") {
+  if (isWrite && !AUTH_PATHS.has(path)) {
     headers["idempotency-key"] = opts.idempotencyKey ?? newKey();
   }
 
@@ -64,6 +67,8 @@ export function explain(err: unknown): string {
     case "REFERENCE": return err.message;
     case "FORBIDDEN": return "Your user does not have permission for this action.";
     case "AUTH": return "Your session has ended. Please sign in again.";
+    case "INVALID_LOGIN": return "Company code, user name or password is wrong.";
+    case "RESET_INVALID": return "This reset link is invalid or has expired. Please request a new one.";
     case "VALIDATION": return err.message;
     default: return err.message;
   }

@@ -22,6 +22,11 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/tforge
       PORT: "3000"
+      # Public address of the app, used in password reset links
+      PUBLIC_URL: ${PUBLIC_URL:-https://tforge.trustline.solutions}
+      # Email for password reset (Resend, same account as TRecon). Leave empty until the key is set.
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_FROM_EMAIL: ${RESEND_FROM_EMAIL:-}
     networks: [tforge, trustline]
 
 volumes:

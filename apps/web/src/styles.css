@@ -26,7 +26,43 @@ button.link { background: none; color: inherit; text-decoration: underline; padd
 table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #d9e0e7; }
 th, td { padding: 8px 10px; border-bottom: 1px solid #e6ebf0; text-align: left; font-size: 14px; }
 th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.login { min-height: 100vh; display: grid; place-items: center; }
-.login .card { width: 340px; display: grid; gap: 12px; }
+/* Sign-in, forgot password and reset password: split layout modelled on TRecon's login page. */
+.login-page { min-height: 100vh; display: flex; background: #fff; color: #0b2a3f; }
+.login-page .brand-panel {
+  flex: 1 1 44%; min-width: 320px; max-width: 520px; color: #fff; padding: 48px 44px;
+  display: flex; flex-direction: column; justify-content: space-between;
+  background: linear-gradient(160deg, #061b2b 0%, #0f3b57 60%, #0f7b8a 130%);
+}
+.login-page .wordmark { display: flex; align-items: baseline; gap: 2px; font-size: 28px; font-weight: 700; }
+.login-page .w-t { color: #fff; }
+.login-page .w-rest { color: #8fd3dc; }
+.login-page .underline { width: 52px; height: 3px; background: #8fd3dc; border-radius: 2px; margin: 8px 0 6px; }
+.login-page .tagline { font-size: 11px; letter-spacing: .14em; color: #b9dfe6; font-weight: 600; text-transform: uppercase; }
+.login-page .pitch { margin-top: 40px; }
+.login-page .pitch h2 { font-size: 24px; line-height: 1.35; font-weight: 600; margin: 0 0 20px; max-width: 380px; }
+.login-page .bullets { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.login-page .bullets li { font-size: 14px; color: #d8eef2; padding-left: 22px; position: relative; }
+.login-page .bullets li::before { content: "✓"; position: absolute; left: 0; color: #8fd3dc; font-weight: 700; }
+.login-page .powered { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.login-page .powered-label { color: #ff6a45; font-weight: 700; letter-spacing: .04em; }
+.login-page .trust-pill { background: #fff; border-radius: 20px; padding: 4px 12px; display: flex; align-items: center; gap: 2px; }
+.login-page .trust-pill b { color: #0b2a3f; font-weight: 700; }
+.login-page .trust-pill span { color: #00a6c8; font-weight: 700; }
+.login-page .form-panel { flex: 1; display: flex; align-items: center; justify-content: center; padding: 32px; }
+.login-page .card { width: 380px; max-width: 100%; display: grid; gap: 6px; border: 0; padding: 0; margin: 0; background: transparent; }
+.login-page h1 { font-size: 22px; margin: 0 0 14px; }
+.login-page .sub { font-size: 13px; color: #64748b; margin: 0 0 8px; }
+.login-page label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; color: #334155; margin-top: 12px; }
+.login-page .row-label { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; color: #334155; margin-top: 12px; }
+.login-page input { width: 100%; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 14px; font-family: inherit; }
+.login-page input:focus { outline: none; border-color: #0f7b8a; box-shadow: 0 0 0 3px #e3f3f5; }
+.login-page button.primary { width: 100%; margin-top: 18px; padding: 12px; border-radius: 8px; font-size: 14px; font-weight: 600; }
+.login-page button.primary:hover:not(:disabled) { background: #0b5f6c; }
+.login-page button.link-btn { background: none; color: #0f7b8a; font-size: 12px; font-weight: 600; padding: 0; text-decoration: none; }
+.login-page button.link-btn:hover { text-decoration: underline; }
+.login-page button.link-btn.centered { display: block; margin: 18px auto 0; font-size: 13px; }
+.login-page .error { background: #fef2f2; color: #b91c1c; padding: 9px 12px; border-radius: 8px; font-size: 13px; margin: 12px 0 0; }
+.login-page .ok { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; padding: 12px 14px; border-radius: 8px; font-size: 13px; margin: 12px 0 0; line-height: 1.5; }
+@media (max-width: 820px) { .login-page .brand-panel { display: none; } }
 button.secondary { background: #5b6b7a; }
 .actions button { margin-left: 6px; }
