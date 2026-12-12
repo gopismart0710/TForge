@@ -10,7 +10,7 @@ import type { Pool, PoolClient } from "pg";
 import { AuthError, authenticate, can, hashPassword, login, logout, type Session } from "../../../packages/auth/src/auth.ts";
 import { sendMail } from "../../../packages/mail/src/mail.ts";
 import { Dec } from "../../../packages/calc/src/decimal.ts";
-import { lineValue, taxValue, MONEY_SCALE } from "../../../packages/calc/src/rules.ts";
+import { lineValue, taxValue, invoiceTotals, gstSplit, MONEY_SCALE, type RoundingPolicy } from "../../../packages/calc/src/rules.ts";
 
 type Json = Record<string, unknown> | unknown[] | null;
 
@@ -1384,13 +1384,17 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
           return { value, rate: l.tax_rate_pct };
         });
         const total = taxable.add(tax);
+        // Place of supply is the delivery state (Q15). If not given, the customer's state is used.
+        const deliveryState = typeof b.delivery_state_code === "string" && /^\d{2}$/.test(b.delivery_state_code)
+          ? b.delivery_state_code
+          : (await c.query(`SELECT state_code FROM customer WHERE customer_id = $1`, [customer])).rows[0].state_code as string;
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'SO', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
         const order = (await c.query(
           `INSERT INTO sales_order (company_id, plant_id, fy_id, doc_number, doc_date, order_type, customer_id,
-                                    customer_po_no, status, total_value, created_by, updated_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT',$9,$10,$10) RETURNING sales_order_id`,
+                                    customer_po_no, status, total_value, created_by, updated_by, delivery_state_code)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT',$9,$10,$10,$11) RETURNING sales_order_id`,
           [s.companyId, plant, fy, docNo, b.doc_date, orderType, customer,
-            typeof b.customer_po_no === "string" ? b.customer_po_no : null, total.toString(), s.userId],
+            typeof b.customer_po_no === "string" ? b.customer_po_no : null, total.toString(), s.userId, deliveryState],
         )).rows[0].sales_order_id as string;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
@@ -1443,6 +1447,72 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         )).rows[0];
         return { status: 200, body: row };
       });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}\/invoice-preview$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const order = (await ctx.db.query(
+        `SELECT so.doc_number, so.status, so.delivery_state_code, co.state_code AS company_state, co.rounding_mode
+           FROM sales_order so JOIN company co ON co.company_id = so.company_id
+          WHERE so.sales_order_id = $1 AND so.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!order) throw new HttpError(404, "NOT_FOUND", "no sales order with that number");
+      const lines = (await ctx.db.query(
+        `SELECT sol.line_no, i.code AS item_code, i.hsn_code, sol.ordered_qty, sol.rate, sol.discount_pct,
+                sol.tax_rate_pct, sol.line_value
+           FROM sales_order_line sol JOIN item i ON i.item_id = sol.item_id
+          WHERE sol.sales_order_id = $1 ORDER BY sol.line_no`,
+        [id],
+      )).rows;
+      // Same-state supply takes CGST and SGST; any other state takes IGST (Q15, delivery state).
+      const sameState = order.delivery_state_code === order.company_state;
+      const totals = invoiceTotals(
+        lines.map((l) => ({
+          qty: Dec.parse(l.ordered_qty as string), rate: Dec.parse(l.rate as string),
+          discountPct: Dec.parse(l.discount_pct as string), taxRatePct: Dec.parse(l.tax_rate_pct as string),
+        })),
+        Dec.zero(MONEY_SCALE),
+        order.rounding_mode as RoundingPolicy,
+      );
+      let cgst = Dec.zero(MONEY_SCALE);
+      let sgst = Dec.zero(MONEY_SCALE);
+      let igst = Dec.zero(MONEY_SCALE);
+      const outLines = lines.map((l, i) => {
+        const split = gstSplit(totals.lines[i].taxable, Dec.parse(l.tax_rate_pct as string), sameState);
+        cgst = cgst.add(split.cgst);
+        sgst = sgst.add(split.sgst);
+        igst = igst.add(split.igst);
+        return {
+          line_no: l.line_no, item_code: l.item_code, hsn_code: l.hsn_code,
+          qty: l.ordered_qty, rate: l.rate, discount_pct: l.discount_pct, tax_rate_pct: l.tax_rate_pct,
+          taxable_value: totals.lines[i].taxable.toString(),
+          cgst: split.cgst.toString(), sgst: split.sgst.toString(), igst: split.igst.toString(),
+          line_total: totals.lines[i].total.toString(),
+        };
+      });
+      return {
+        status: 200,
+        body: {
+          sales_order_id: id,
+          doc_number: order.doc_number,
+          place_of_supply: order.delivery_state_code,
+          supply_type: sameState ? "INTRA_STATE" : "INTER_STATE",
+          lines: outLines,
+          taxable_value: totals.taxable.toString(),
+          cgst: cgst.toString(),
+          sgst: sgst.toString(),
+          igst: igst.toString(),
+          tax_value: totals.tax.toString(),
+          rounding_off: totals.roundingOff.toString(),
+          net_value: totals.net.toString(),
+          rounding_mode: order.rounding_mode,
+        },
+      };
     },
   },
   {
