@@ -73,6 +73,7 @@ before(async () => {
   };
   await mk("drafter", drafter);
   approverId = await mk("approver", approver);
+  await db.query(`INSERT INTO approval_grant (company_id, user_id, approval_type) VALUES ($1,$2,'BOM')`, [companyId, approverId]);
   await mk("viewer", viewer);
 
   server = createApp(db);

@@ -59,6 +59,7 @@ before(async () => {
     `INSERT INTO app_user (company_id, username, display_name, password_hash) VALUES ($1,$2,$2,$3) RETURNING user_id`, [c, name, hash])).rows[0].user_id as string;
   creatorId = await mkUser(co, "creator");
   approverId = await mkUser(co, "approver");
+  await db.query(`INSERT INTO approval_grant (company_id, user_id, approval_type) VALUES ($1,$2,'BOM')`, [co, approverId]);
   const viewerId = await mkUser(co, "viewer");
   await db.query(`INSERT INTO user_role_plant (user_id, role_id, plant_id) VALUES ($1,$2,$3)`, [creatorId, drafter, plant]);
   await db.query(`INSERT INTO user_role_plant (user_id, role_id, plant_id) VALUES ($1,$2,$3)`, [approverId, approver, plant]);

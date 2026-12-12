@@ -9,6 +9,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Pool, PoolClient } from "pg";
 import { AuthError, authenticate, can, hashPassword, login, logout, type Session } from "../../../packages/auth/src/auth.ts";
 import { sendMail } from "../../../packages/mail/src/mail.ts";
+import { Dec } from "../../../packages/calc/src/decimal.ts";
+import { lineValue, taxValue, MONEY_SCALE } from "../../../packages/calc/src/rules.ts";
 
 type Json = Record<string, unknown> | unknown[] | null;
 
@@ -142,6 +144,9 @@ const resources: Resource[] = [
     ],
   },
 ];
+
+/** Approval types in the approval matrix (migration 024). */
+const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE"];
 
 /** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
 const RESET_MAX_ATTEMPTS = 5;
@@ -390,8 +395,14 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT"];
 const RULE_MESSAGES: Record<string, string> = {
+  CREDIT_LIMIT_EXCEEDED: "this order would take the customer over the credit limit; an approver with the credit override grant can override it",
+  SALES_ORDER_NOT_FOUND: "no sales order with that number in this company",
+  SALES_ORDER_NOT_DRAFT: "only a draft sales order can be approved",
+  APPROVAL_NOT_GRANTED: "this user is not in the approval matrix for this approval type",
+  APPROVAL_GRANT_DELETE: "approval grants are revoked, not deleted",
+  APPROVAL_GRANT_FIXED: "only revoking an approval grant can change it",
   NUMBER_RESET: "a document number that has been used cannot be made available again; the next number can only move forward",
   COSTING_LOCKED: "the costing method cannot change after stock has moved",
   R2_STOCK_SHORT: "not enough stock available for this quantity",
@@ -758,6 +769,64 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       }
       const { token, session } = result;
       return { status: 200, body: { token, user: { id: session.userId, username: session.username } } };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/approval-grants$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "APPROVAL.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT g.approval_grant_id, g.user_id, u.username, u.display_name, g.approval_type, g.granted_at
+           FROM approval_grant g JOIN app_user u ON u.user_id = g.user_id
+          WHERE g.company_id = $1 AND g.revoked_at IS NULL
+          ORDER BY g.approval_type, u.username`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/approval-grants$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "APPROVAL.MANAGE");
+      const b = (ctx.body ?? {}) as Record<string, unknown>;
+      if (typeof b.user_id !== "string" || !/^[0-9a-fA-F-]{36}$/.test(b.user_id)) {
+        throw new HttpError(400, "VALIDATION", "user_id is required");
+      }
+      if (!APPROVAL_TYPES.includes(b.approval_type as string)) {
+        throw new HttpError(400, "VALIDATION", `approval_type must be one of ${APPROVAL_TYPES.join(", ")}`);
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const user = (await c.query(
+          `SELECT user_id FROM app_user WHERE user_id = $1 AND company_id = $2 AND is_active`, [b.user_id, s.companyId],
+        )).rows[0];
+        if (!user) throw new HttpError(400, "REFERENCE", "that user is not an active user of this company");
+        const id = (await c.query(
+          `INSERT INTO approval_grant (company_id, user_id, approval_type, granted_by)
+           VALUES ($1, $2, $3, $4) RETURNING approval_grant_id`,
+          [s.companyId, b.user_id, b.approval_type, s.userId],
+        )).rows[0].approval_grant_id as string;
+        return { status: 201, body: { approval_grant_id: id } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/approval-grants\/[0-9a-fA-F-]{36}\/revoke$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "APPROVAL.MANAGE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const r = await c.query(
+          `UPDATE approval_grant SET revoked_by = $3, revoked_at = now()
+            WHERE approval_grant_id = $1 AND company_id = $2 AND revoked_at IS NULL`,
+          [id, s.companyId, s.userId],
+        );
+        if (!r.rowCount) throw new HttpError(404, "NOT_FOUND", "no active grant with that number");
+        return { status: 200, body: { approval_grant_id: id, revoked: true } };
+      });
     },
   },
   {
@@ -1278,6 +1347,185 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
   },
 ];
 routes.push(...purchaseRoutes);
+// Sales orders and receipts (Stage 2). Line values are computed with the shared calc package, then stored (gap G7).
+const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-orders$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.CREATE");
+      const b = bodyObject(ctx.body);
+      const customer = requireUuid(b.customer_id, "customer_id");
+      const plant = requireUuid(b.plant_id, "plant_id");
+      const fy = requireUuid(b.fy_id, "fy_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      const orderType = b.order_type ?? "REGULAR";
+      if (!["REGULAR", "JOB", "SAMPLE"].includes(orderType as string)) {
+        throw new HttpError(400, "VALIDATION", "order_type must be REGULAR, JOB or SAMPLE");
+      }
+      const lines = parseOrderLines(b.lines);
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "customer", "customer_id", customer, s.companyId, "customer");
+        await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+        await requireSameCompany(c, "financial_year", "fy_id", fy, s.companyId, "financial year");
+        for (const l of lines) {
+          await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
+          await requireSameCompany(c, "uom", "uom_id", l.uom_id, s.companyId, "unit");
+        }
+        let taxable = Dec.zero(MONEY_SCALE);
+        let tax = Dec.zero(MONEY_SCALE);
+        const computed = lines.map((l) => {
+          const value = lineValue(Dec.parse(l.qty), Dec.parse(l.rate), Dec.parse(l.discount_pct));
+          const lineTax = taxValue(value, Dec.parse(l.tax_rate_pct));
+          taxable = taxable.add(value);
+          tax = tax.add(lineTax);
+          return { value, rate: l.tax_rate_pct };
+        });
+        const total = taxable.add(tax);
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'SO', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const order = (await c.query(
+          `INSERT INTO sales_order (company_id, plant_id, fy_id, doc_number, doc_date, order_type, customer_id,
+                                    customer_po_no, status, total_value, created_by, updated_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT',$9,$10,$10) RETURNING sales_order_id`,
+          [s.companyId, plant, fy, docNo, b.doc_date, orderType, customer,
+            typeof b.customer_po_no === "string" ? b.customer_po_no : null, total.toString(), s.userId],
+        )).rows[0].sales_order_id as string;
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          await c.query(
+            `INSERT INTO sales_order_line (sales_order_id, line_no, item_id, uom_id, ordered_qty, rate, discount_pct, line_value, tax_rate_pct)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [order, i + 1, l.item_id, l.uom_id, l.qty, l.rate, l.discount_pct, computed[i].value.toString(), computed[i].rate],
+          );
+        }
+        return {
+          status: 201,
+          body: {
+            sales_order_id: order, doc_number: docNo, status: "DRAFT",
+            taxable_value: taxable.toString(), tax_value: tax.toString(), total_value: total.toString(),
+          },
+        };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-orders$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT so.sales_order_id, so.doc_number, so.doc_date, so.status, so.total_value, c.code AS customer_code,
+                so.approved_by, so.approved_at, so.credit_override_by
+           FROM sales_order so JOIN customer c ON c.customer_id = so.customer_id
+          WHERE so.company_id = $1 ORDER BY so.doc_date DESC, so.doc_number DESC LIMIT 200`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "SALES_ORDER.APPROVE");
+      const b = (ctx.body && typeof ctx.body === "object" ? ctx.body : {}) as Record<string, unknown>;
+      const override = b.override === true;
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT approve_sales_order($1, $2, $3)`, [id, s.userId, override]);
+        // Read in a second statement: the row changed in the statement above.
+        const row = (await c.query(
+          `SELECT sales_order_id, doc_number, status, total_value, approved_by, approved_at, credit_override_by
+             FROM sales_order WHERE sales_order_id = $1`,
+          [id],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-receipts$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "RECEIPT.CREATE");
+      const b = bodyObject(ctx.body);
+      const customer = requireUuid(b.customer_id, "customer_id");
+      const plant = requireUuid(b.plant_id, "plant_id");
+      const fy = requireUuid(b.fy_id, "fy_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      if (typeof b.amount !== "string" || !/^\d{1,14}(\.\d{1,2})?$/.test(b.amount) || Dec.parse(b.amount).cmp(Dec.zero(2)) <= 0) {
+        throw new HttpError(400, "VALIDATION", "amount must be a positive amount with up to two decimals");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "customer", "customer_id", customer, s.companyId, "customer");
+        await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+        await requireSameCompany(c, "financial_year", "fy_id", fy, s.companyId, "financial year");
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'RC', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO sales_receipt (company_id, plant_id, fy_id, doc_number, doc_date, customer_id, amount, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING sales_receipt_id`,
+          [s.companyId, plant, fy, docNo, b.doc_date, customer, b.amount, s.userId],
+        )).rows[0].sales_receipt_id as string;
+        return { status: 201, body: { sales_receipt_id: id, doc_number: docNo, amount: b.amount } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/customers\/[0-9a-fA-F-]{36}\/credit$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const row = (await ctx.db.query(
+        `SELECT credit_limit FROM customer WHERE customer_id = $1 AND company_id = $2`, [id, s.companyId],
+      )).rows[0];
+      if (!row) throw new HttpError(404, "NOT_FOUND", "no customer with that number");
+      const outstanding = (await ctx.db.query(`SELECT customer_outstanding($1, $2) AS n`, [s.companyId, id])).rows[0].n as string;
+      const limit = row.credit_limit as string;
+      const hasLimit = Dec.parse(limit).cmp(Dec.zero(2)) > 0;
+      return {
+        status: 200,
+        body: {
+          customer_id: id,
+          credit_limit: limit,
+          limit_applies: hasLimit,
+          outstanding,
+          available: hasLimit ? Dec.parse(limit).sub(Dec.parse(outstanding)).toString() : null,
+        },
+      };
+    },
+  },
+];
+routes.push(...salesRoutes);
+
+function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
+    throw new HttpError(400, "VALIDATION", "an order needs between 1 and 50 lines");
+  }
+  return raw.map((x, i) => {
+    if (typeof x !== "object" || x === null) throw new HttpError(400, "VALIDATION", `line ${i + 1} is not an object`);
+    const l = x as Record<string, unknown>;
+    const money = (v: unknown, name: string, max: string) => {
+      if (typeof v !== "string" || !/^\d{1,12}(\.\d{1,4})?$/.test(v) || Dec.parse(v).cmp(Dec.parse(max)) > 0) {
+        throw new HttpError(400, "VALIDATION", `line ${i + 1}: ${name} must be a number between 0 and ${max}`);
+      }
+      return v;
+    };
+    return {
+      item_id: requireUuid(l.item_id, `line ${i + 1} item_id`),
+      uom_id: requireUuid(l.uom_id, `line ${i + 1} uom_id`),
+      qty: requireQty(l.qty, `line ${i + 1} qty`),
+      rate: money(l.rate ?? "0", "rate", "999999999999"),
+      discount_pct: money(l.discount_pct ?? "0", "discount", "100"),
+      tax_rate_pct: money(l.tax_rate_pct ?? "0", "tax rate", "100"),
+    };
+  });
+}
+
 
 // The built web app (apps/web/dist) is served from WEB_DIR when it is set, so one process serves both.
 const WEB_DIR = process.env.WEB_DIR ? resolve(process.env.WEB_DIR) : null;

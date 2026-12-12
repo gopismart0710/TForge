@@ -139,3 +139,24 @@ test("two invoices from one order net to the same total as one invoice (legacy e
   assert.equal(second.net.toString(), "224.00");
   assert.equal(first.net.add(second.net).toString(), "672.00");
 });
+
+test("GST by delivery state: same state splits CGST and SGST, other state takes IGST", async () => {
+  const { gstSplit } = await import("../src/rules.ts");
+  const d = (s: string) => Dec.parse(s);
+  const same = gstSplit(d("1000.00"), d("18"), true);
+  assert.equal(same.cgst.toString(), "90.00");
+  assert.equal(same.sgst.toString(), "90.00");
+  assert.equal(same.igst.toString(), "0.00");
+  const inter = gstSplit(d("1000.00"), d("18"), false);
+  assert.equal(inter.igst.toString(), "180.00");
+  assert.equal(inter.cgst.toString(), "0.00");
+});
+
+test("GST split: CGST and SGST always add up to the line tax, even with odd paise", async () => {
+  const { gstSplit, taxValue } = await import("../src/rules.ts");
+  const d = (s: string) => Dec.parse(s);
+  for (const [taxable, rate] of [["333.33", "5"], ["12.07", "12"], ["999.99", "28"]] as const) {
+    const s = gstSplit(d(taxable), d(rate), true);
+    assert.equal(s.cgst.add(s.sgst).toString(), taxValue(d(taxable), d(rate)).toString(), `${taxable} at ${rate}%`);
+  }
+});
