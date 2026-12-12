@@ -14,8 +14,10 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 input, select { padding: 8px; border: 1px solid #b8c3cd; border-radius: 6px; font-size: 15px; background: #fff; }
 button { padding: 9px 16px; border: 0; border-radius: 6px; background: #0f7b8a; color: #fff; font-size: 15px; cursor: pointer; }
 button:disabled { background: #9fb3bd; cursor: default; }
-button.tab { background: transparent; color: #cfe3ec; }
-button.tab.active { background: #fff; color: #0f3b57; }
+button.tab { background: transparent; color: #0f3b57; }
+button.tab.active { background: #0f3b57; color: #fff; }
+.top button.tab { color: #cfe3ec; }
+.top button.tab.active { background: #fff; color: #0f3b57; }
 button.link { background: none; color: inherit; text-decoration: underline; padding: 0 4px; }
 .top button.link { color: #cfe3ec; }
 .actions { display: flex; justify-content: flex-end; }
