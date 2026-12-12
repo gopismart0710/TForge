@@ -237,3 +237,14 @@ test("bad input is refused with a clear code", async () => {
   const missing = await call("POST", "/auth/forgot-password", { company, username: "" });
   assert.equal(missing.body.code, "VALIDATION");
 });
+
+test("the company code is matched whatever its capitals", async () => {
+  const lower = await call("POST", "/auth/login", { company: company.toLowerCase(), username: "admin", password: "not-the-password" });
+  assert.equal(lower.body.code, "INVALID_LOGIN", "wrong password is still refused, but the company is found");
+  const req = await call("POST", "/auth/forgot-password", { company: company.toLowerCase(), username: "carol" });
+  assert.equal(req.status, 200);
+  const open = (await db.query(
+    `SELECT count(*)::int AS n FROM password_reset r JOIN app_user u USING (user_id)
+      WHERE u.username = 'carol' AND r.status = 'REQUESTED' AND u.company_id = '${companyId}'`)).rows[0].n as number;
+  assert.equal(open, 1, "a lower-case company code still creates the request");
+});

@@ -166,7 +166,7 @@ export function Admin() {
         <button type="submit">Save numbering</button>
       </form>
 
-      <h2>Password reset requests</h2>
+      <h2>Password reset requests <button type="button" className="secondary" onClick={() => void loadRequests()}>Refresh</button></h2>
       <table>
         <thead><tr><th>User name</th><th>Name</th><th>Requested</th><th>Status</th><th></th></tr></thead>
         <tbody>

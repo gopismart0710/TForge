@@ -59,7 +59,7 @@ export async function login(
   const row = (await db.query(
     `SELECT u.user_id, u.company_id, u.username, u.password_hash, u.is_active
        FROM app_user u JOIN company c ON c.company_id = u.company_id
-      WHERE c.code = $1 AND u.username = $2`,
+      WHERE upper(c.code) = upper($1) AND u.username = $2`,
     [companyCode, username],
   )).rows[0];
 

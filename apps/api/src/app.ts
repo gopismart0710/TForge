@@ -776,7 +776,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       const user = (await ctx.db.query(
         `SELECT u.user_id, u.company_id, u.display_name, u.username
            FROM app_user u JOIN company c ON c.company_id = u.company_id
-          WHERE c.code = $1 AND u.username = $2 AND u.is_active`,
+          WHERE upper(c.code) = upper($1) AND u.username = $2 AND u.is_active`,
         [b.company.trim(), b.username.trim()],
       )).rows[0];
       if (!user) return generic;
@@ -897,7 +897,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
              FROM password_reset r
              JOIN app_user u ON u.user_id = r.user_id
              JOIN company c ON c.company_id = u.company_id
-            WHERE c.code = $1 AND u.username = $2 AND u.is_active AND r.status = 'CODE_ISSUED'
+            WHERE upper(c.code) = upper($1) AND u.username = $2 AND u.is_active AND r.status = 'CODE_ISSUED'
             FOR UPDATE OF r`,
           [b.company.trim(), b.username.trim()],
         )).rows[0];
