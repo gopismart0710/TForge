@@ -2,12 +2,12 @@
 // Master data resources share one code path: same validation, permissions, audit trail and idempotency.
 // Every write runs in one transaction that first records the acting user (for the audit trigger).
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Pool, PoolClient } from "pg";
-import { AuthError, authenticate, can, hashPassword, login, logout, tokenHash, type Session } from "../../../packages/auth/src/auth.ts";
+import { AuthError, authenticate, can, hashPassword, login, logout, type Session } from "../../../packages/auth/src/auth.ts";
 import { sendMail } from "../../../packages/mail/src/mail.ts";
 
 type Json = Record<string, unknown> | unknown[] | null;
@@ -142,6 +142,15 @@ const resources: Resource[] = [
     ],
   },
 ];
+
+/** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
+const RESET_MAX_ATTEMPTS = 5;
+function resetCodeHash(resetId: string, code: string): string {
+  return createHash("sha256").update(`${resetId}:${code}`).digest("hex");
+}
+function escapeHtml(v: string): string {
+  return v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+}
 
 /** Sign-in and password-reset calls are not business writes, so they do not need an Idempotency-Key. */
 const AUTH_EXEMPT_FROM_KEY = new Set([
@@ -756,77 +765,100 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     pattern: /^\/api\/v1\/auth\/forgot-password$/,
     handler: async (ctx) => {
       const b = (ctx.body ?? {}) as Record<string, unknown>;
-      if (typeof b.company !== "string" || typeof b.email !== "string" || !b.company.trim() || !b.email.trim()) {
-        throw new HttpError(400, "VALIDATION", "company code and email are required");
+      if (typeof b.company !== "string" || typeof b.username !== "string" || !b.company.trim() || !b.username.trim()) {
+        throw new HttpError(400, "VALIDATION", "company code and user name are required");
       }
       // Same answer whether or not the account exists, so the form cannot be used to find accounts.
       const generic = {
         status: 200,
-        body: { ok: true, message: "If that email is registered with this company, a password reset link has been sent to it." },
+        body: { ok: true, message: "Your request has been sent to your administrator. Ask them for a reset code." },
       };
-      const company = b.company.trim();
-      const email = b.email.trim().toLowerCase();
       const user = (await ctx.db.query(
-        `SELECT u.user_id FROM app_user u JOIN company c ON c.company_id = u.company_id
-          WHERE c.code = $1 AND lower(u.email) = $2 AND u.is_active`,
-        [company, email],
+        `SELECT u.user_id, u.company_id, u.display_name, u.username
+           FROM app_user u JOIN company c ON c.company_id = u.company_id
+          WHERE c.code = $1 AND u.username = $2 AND u.is_active`,
+        [b.company.trim(), b.username.trim()],
       )).rows[0];
       if (!user) return generic;
 
-      const token = randomBytes(32).toString("base64url");
-      await ctx.db.query(`DELETE FROM password_reset WHERE user_id = $1 AND used_at IS NULL`, [user.user_id]);
-      await ctx.db.query(
-        `INSERT INTO password_reset (token_hash, user_id, expires_at) VALUES ($1, $2, now() + interval '30 minutes')`,
-        [tokenHash(token), user.user_id],
+      // One open request per user; a repeat request while one is open changes nothing.
+      const created = await ctx.db.query(
+        `INSERT INTO password_reset (user_id, status) VALUES ($1, 'REQUESTED')
+         ON CONFLICT (user_id) WHERE status IN ('REQUESTED', 'CODE_ISSUED') DO NOTHING
+         RETURNING reset_id`,
+        [user.user_id],
       );
-      const base = process.env.PUBLIC_URL;
-      if (!base) {
-        console.error("PUBLIC_URL is not set, so the reset email was not sent");
-        return generic;
+      if (created.rowCount) {
+        // Notify the administrators who can issue codes. The email carries no code and no link.
+        const admins = (await ctx.db.query(
+          `SELECT u.email FROM app_user u
+            WHERE u.company_id = $1 AND u.is_active AND u.email IS NOT NULL
+              AND user_has_permission(u.user_id, 'USER.RESET_PASSWORD')`,
+          [user.company_id],
+        )).rows as { email: string }[];
+        for (const admin of admins) {
+          const sent = await sendMail(
+            admin.email,
+            "TForge: password reset requested",
+            `<p>${escapeHtml(user.display_name)} (user name ${escapeHtml(user.username)}) has asked for a password reset.</p>` +
+              `<p>Open TForge, go to Admin and then Password reset requests. Confirm who is asking before you give them a code.</p>`,
+          );
+          if (!sent.sent) console.error(`reset notice not sent: ${sent.reason}`);
+        }
       }
-      const link = `${base.replace(/\/$/, "")}/?reset=${encodeURIComponent(token)}`;
-      const sent = await sendMail(
-        email,
-        "Reset your TForge password",
-        `<p>We received a request to reset your TForge password.</p>` +
-          `<p><a href="${link}">Set a new password</a></p>` +
-          `<p>This link is valid for 30 minutes and can be used once. If you did not ask for this, ignore this email.</p>`,
-      );
-      if (!sent.sent) console.error(`reset email not sent: ${sent.reason}`);
       return generic;
     },
   },
   {
-    method: "POST",
-    pattern: /^\/api\/v1\/auth\/reset-password$/,
+    method: "GET",
+    pattern: /^\/api\/v1\/reset-requests$/,
     handler: async (ctx) => {
-      const b = (ctx.body ?? {}) as Record<string, unknown>;
-      if (typeof b.token !== "string" || typeof b.password !== "string" || !b.token) {
-        throw new HttpError(400, "VALIDATION", "token and new password are required");
-      }
-      if (b.password.length < 12) {
-        throw new HttpError(400, "VALIDATION", "the new password must be at least 12 characters");
-      }
-      const newHash = await hashPassword(b.password);
+      const s = await requirePermission(ctx, "USER.RESET_PASSWORD");
+      const rows = (await ctx.db.query(
+        `SELECT r.reset_id, u.username, u.display_name, r.status, r.requested_at, r.code_expires_at, r.attempts
+           FROM password_reset r JOIN app_user u ON u.user_id = r.user_id
+          WHERE u.company_id = $1 AND r.status IN ('REQUESTED', 'CODE_ISSUED')
+          ORDER BY r.requested_at`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/reset-requests\/[0-9a-fA-F-]{36}\/code$/,
+    handler: async (ctx, path) => {
+      const id = path.split("/")[4];
+      const s = await requirePermission(ctx, "USER.RESET_PASSWORD");
+      // Not wrapped in idempotentWrite: a stored response would keep the code in plain text.
+      const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
       const client = await ctx.db.connect();
+      let issued: { username: string; display_name: string; user_id: string } | undefined;
       try {
         await client.query("BEGIN");
-        // Marking the link used and checking it are one statement, so a link works only once.
-        const row = (await client.query(
-          `UPDATE password_reset SET used_at = now()
-            WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
-            RETURNING user_id`,
-          [tokenHash(b.token)],
+        const req = (await client.query(
+          `SELECT r.reset_id, r.user_id, u.username, u.display_name
+             FROM password_reset r JOIN app_user u ON u.user_id = r.user_id
+            WHERE r.reset_id = $1 AND u.company_id = $2 AND r.status IN ('REQUESTED', 'CODE_ISSUED')
+            FOR UPDATE OF r`,
+          [id, s.companyId],
         )).rows[0];
-        if (!row) {
-          throw new HttpError(400, "RESET_INVALID", "This reset link is invalid or has expired. Please request a new one.");
+        if (req) {
+          // Replaces any earlier code for this request, and resets the attempt count.
+          await client.query(
+            `UPDATE password_reset
+                SET status = 'CODE_ISSUED', code_hash = $2, code_expires_at = now() + interval '15 minutes',
+                    attempts = 0, issued_by = $3, issued_at = now()
+              WHERE reset_id = $1`,
+            [id, resetCodeHash(id, code), s.userId],
+          );
+          await client.query(
+            `INSERT INTO audit_log (company_id, user_id, action, entity_type, entity_id, after_json, reason)
+             VALUES ($1, $2, 'RESET_CODE_ISSUED', 'app_user', $3, $4, 'Password reset code issued')`,
+            [s.companyId, s.userId, req.user_id, JSON.stringify({ username: req.username, reset_id: id })],
+          );
+          issued = { username: req.username, display_name: req.display_name, user_id: req.user_id };
         }
-        await client.query(`UPDATE app_user SET password_hash = $2 WHERE user_id = $1`, [row.user_id, newHash]);
-        // Sign out every existing session for this user.
-        await client.query(
-          `UPDATE app_session SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
-          [row.user_id],
-        );
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
@@ -834,6 +866,75 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       } finally {
         client.release();
       }
+      if (!issued) throw new HttpError(404, "NOT_FOUND", "no open reset request with that number");
+      return {
+        status: 200,
+        body: { code, username: issued.username, display_name: issued.display_name, expires_in_minutes: 15 },
+      };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/auth\/reset-password$/,
+    handler: async (ctx) => {
+      const b = (ctx.body ?? {}) as Record<string, unknown>;
+      if (typeof b.company !== "string" || typeof b.username !== "string" || typeof b.code !== "string" || typeof b.password !== "string") {
+        throw new HttpError(400, "VALIDATION", "company code, user name, code and new password are required");
+      }
+      if (b.password.length < 12) {
+        throw new HttpError(400, "VALIDATION", "the new password must be at least 12 characters");
+      }
+      const reject = () =>
+        new HttpError(400, "RESET_INVALID", "This code is wrong, has expired or has already been used. Ask your administrator for a new code.");
+      const newHash = await hashPassword(b.password);
+      const client = await ctx.db.connect();
+      let ok = false;
+      try {
+        await client.query("BEGIN");
+        // The code is checked only against this user's open request, so a code for one user cannot reset another.
+        const row = (await client.query(
+          `SELECT r.reset_id, r.user_id, r.code_hash, r.attempts, (r.code_expires_at > now()) AS live
+             FROM password_reset r
+             JOIN app_user u ON u.user_id = r.user_id
+             JOIN company c ON c.company_id = u.company_id
+            WHERE c.code = $1 AND u.username = $2 AND u.is_active AND r.status = 'CODE_ISSUED'
+            FOR UPDATE OF r`,
+          [b.company.trim(), b.username.trim()],
+        )).rows[0];
+        if (row && row.live && row.attempts < RESET_MAX_ATTEMPTS) {
+          const given = Buffer.from(resetCodeHash(row.reset_id, b.code.trim()));
+          const expected = Buffer.from(row.code_hash as string);
+          if (given.length === expected.length && timingSafeEqual(given, expected)) {
+            ok = true;
+            await client.query(`UPDATE password_reset SET status = 'USED', used_at = now() WHERE reset_id = $1`, [row.reset_id]);
+            await client.query(`UPDATE app_user SET password_hash = $2 WHERE user_id = $1`, [row.user_id, newHash]);
+            // Sign out every existing session for this user.
+            await client.query(
+              `UPDATE app_session SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+              [row.user_id],
+            );
+          } else {
+            // A wrong code is recorded and kept, even though the request is refused.
+            const attempts = (row.attempts as number) + 1;
+            await client.query(
+              `UPDATE password_reset
+                  SET attempts = $2::integer,
+                      status = CASE WHEN $2::integer >= $3::integer THEN 'CANCELLED' ELSE status END
+                WHERE reset_id = $1`,
+              [row.reset_id, attempts, RESET_MAX_ATTEMPTS],
+            );
+          }
+        } else if (row && !row.live) {
+          await client.query(`UPDATE password_reset SET status = 'CANCELLED' WHERE reset_id = $1`, [row.reset_id]);
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (!ok) throw reject();
       return { status: 200, body: { ok: true } };
     },
   },

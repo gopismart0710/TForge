@@ -17,6 +17,22 @@ interface Seq {
 interface Plant { plant_id: string; code: string; name: string }
 interface Fy { fy_id: string; code: string }
 
+interface ResetRequest {
+  reset_id: string;
+  username: string;
+  display_name: string;
+  status: string;
+  requested_at: string;
+  attempts: number;
+}
+
+interface IssuedCode {
+  code: string;
+  username: string;
+  display_name: string;
+  expires_in_minutes: number;
+}
+
 export function Admin() {
   const [company, setCompany] = useState<Company | null>(null);
   const [seqs, setSeqs] = useState<Seq[]>([]);
@@ -25,6 +41,8 @@ export function Admin() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [seq, setSeq] = useState({ plant_id: "", fy_id: "", doc_type: "", prefix: "", next_value: "1" });
+  const [requests, setRequests] = useState<ResetRequest[]>([]);
+  const [issued, setIssued] = useState<IssuedCode | null>(null);
 
   async function load() {
     setError(null);
@@ -36,8 +54,29 @@ export function Admin() {
     } catch (err) {
       setError(explain(err));
     }
+    // Loaded on its own, so a problem with the other lists does not hide the reset requests.
+    await loadRequests();
   }
   useEffect(() => { void load(); }, []);
+
+  async function loadRequests() {
+    try {
+      setRequests(await api<ResetRequest[]>("GET", "/reset-requests"));
+    } catch {
+      // Users without the reset permission do not see the list.
+      setRequests([]);
+    }
+  }
+
+  async function generateCode(r: ResetRequest) {
+    setError(null); setMessage(null); setIssued(null);
+    try {
+      setIssued(await api<IssuedCode>("POST", `/reset-requests/${r.reset_id}/code`));
+      await loadRequests();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
 
   async function saveCompany(e: React.FormEvent) {
     e.preventDefault();
@@ -126,6 +165,29 @@ export function Admin() {
           <input type="number" min={1} value={seq.next_value} required onChange={(e) => setSeq({ ...seq, next_value: e.target.value })} /></label>
         <button type="submit">Save numbering</button>
       </form>
+
+      <h2>Password reset requests</h2>
+      <table>
+        <thead><tr><th>User name</th><th>Name</th><th>Requested</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          {requests.map((r) => (
+            <tr key={r.reset_id}>
+              <td>{r.username}</td><td>{r.display_name}</td>
+              <td>{new Date(r.requested_at).toLocaleString("en-IN")}</td>
+              <td>{r.status === "CODE_ISSUED" ? "Code issued, not yet used" : "Waiting for a code"}</td>
+              <td><button type="button" onClick={() => void generateCode(r)}>Generate code</button></td>
+            </tr>
+          ))}
+          {requests.length === 0 && <tr><td colSpan={5}>No open requests.</td></tr>}
+        </tbody>
+      </table>
+      {issued && (
+        <div className="card" role="status">
+          <p>Code for <b>{issued.display_name}</b> (user name <b>{issued.username}</b>):</p>
+          <p style={{ fontSize: 28, letterSpacing: 6, fontWeight: 700 }}>{issued.code}</p>
+          <p>Confirm the person before you give this code. It works once, for {issued.expires_in_minutes} minutes, and only for {issued.username}. It is not shown again.</p>
+        </div>
+      )}
 
       {error && <p className="error">{error}</p>}
       {message && <p className="ok">{message}</p>}

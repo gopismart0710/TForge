@@ -3,18 +3,11 @@ import { api, explain, session } from "./api";
 
 type Mode = "signin" | "forgot" | "reset";
 
-/** The reset link from the email opens the app with ?reset=TOKEN. */
-function resetTokenFromUrl(): string | null {
-  return new URLSearchParams(window.location.search).get("reset");
-}
-
 export function Login({ onSignedIn }: { onSignedIn: () => void }) {
-  const [mode, setMode] = useState<Mode>(() => (resetTokenFromUrl() ? "reset" : "signin"));
+  const [mode, setMode] = useState<Mode>("signin");
   const [notice, setNotice] = useState<string | null>(null);
 
   function backToSignIn(message: string | null) {
-    // Remove ?reset=TOKEN from the address bar so a refresh does not reopen the form.
-    window.history.replaceState(null, "", window.location.pathname);
     setNotice(message);
     setMode("signin");
   }
@@ -49,9 +42,11 @@ export function Login({ onSignedIn }: { onSignedIn: () => void }) {
             onForgot={() => { setNotice(null); setMode("forgot"); }}
           />
         )}
-        {mode === "forgot" && <ForgotForm onBack={() => backToSignIn(null)} />}
+        {mode === "forgot" && (
+          <ForgotForm onBack={() => backToSignIn(null)} onHaveCode={() => setMode("reset")} />
+        )}
         {mode === "reset" && (
-          <ResetForm token={resetTokenFromUrl() ?? ""} onDone={() => backToSignIn("Your password has been set. Please sign in.")} />
+          <ResetForm onBack={() => backToSignIn(null)} onDone={() => backToSignIn("Your password has been set. Please sign in.")} />
         )}
       </main>
     </div>
@@ -101,9 +96,9 @@ function SignInForm({ onSignedIn, notice, onForgot }: { onSignedIn: () => void; 
   );
 }
 
-function ForgotForm({ onBack }: { onBack: () => void }) {
+function ForgotForm({ onBack, onHaveCode }: { onBack: () => void; onHaveCode: () => void }) {
   const [company, setCompany] = useState("");
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -113,7 +108,7 @@ function ForgotForm({ onBack }: { onBack: () => void }) {
     setError(null);
     setBusy(true);
     try {
-      const r = await api<{ message: string }>("POST", "/auth/forgot-password", { company, email });
+      const r = await api<{ message: string }>("POST", "/auth/forgot-password", { company, username });
       setDone(r.message);
     } catch (err) {
       setError(explain(err));
@@ -125,7 +120,7 @@ function ForgotForm({ onBack }: { onBack: () => void }) {
   return (
     <form className="card" onSubmit={submit}>
       <h1>Forgot your password?</h1>
-      <p className="sub">Enter your company code and the email address on your account. We will send you a link to set a new password.</p>
+      <p className="sub">Enter your company code and user name. Your administrator will give you a six-digit code to set a new password.</p>
       {done ? (
         <p className="ok" role="status">{done}</p>
       ) : (
@@ -133,19 +128,23 @@ function ForgotForm({ onBack }: { onBack: () => void }) {
           <label>Company code
             <input value={company} onChange={(e) => setCompany(e.target.value)} required autoComplete="organization" />
           </label>
-          <label>Email
-            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" />
+          <label>User name
+            <input value={username} onChange={(e) => setUsername(e.target.value)} required autoComplete="username" />
           </label>
           {error && <p className="error" role="alert">{error}</p>}
-          <button type="submit" className="primary" disabled={busy}>{busy ? "Sending…" : "Send reset link"}</button>
+          <button type="submit" className="primary" disabled={busy}>{busy ? "Sending…" : "Request reset"}</button>
         </>
       )}
+      <button type="button" className="link-btn centered" onClick={onHaveCode}>I have a reset code</button>
       <button type="button" className="link-btn centered" onClick={onBack}>Back to log in</button>
     </form>
   );
 }
 
-function ResetForm({ token, onDone }: { token: string; onDone: () => void }) {
+function ResetForm({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
+  const [company, setCompany] = useState("");
+  const [username, setUsername] = useState("");
+  const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -154,11 +153,12 @@ function ResetForm({ token, onDone }: { token: string; onDone: () => void }) {
   async function submit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    if (!/^\d{6}$/.test(code.trim())) return setError("The code is six digits.");
     if (password.length < 12) return setError("The new password must be at least 12 characters.");
     if (password !== confirm) return setError("The two passwords do not match.");
     setBusy(true);
     try {
-      await api("POST", "/auth/reset-password", { token, password });
+      await api("POST", "/auth/reset-password", { company, username, code: code.trim(), password });
       onDone();
     } catch (err) {
       setError(explain(err));
@@ -169,7 +169,17 @@ function ResetForm({ token, onDone }: { token: string; onDone: () => void }) {
 
   return (
     <form className="card" onSubmit={submit}>
-      <h1>Choose a new password</h1>
+      <h1>Set a new password</h1>
+      <p className="sub">Enter the six-digit code your administrator gave you. The code works once and expires after 15 minutes.</p>
+      <label>Company code
+        <input value={company} onChange={(e) => setCompany(e.target.value)} required autoComplete="organization" />
+      </label>
+      <label>User name
+        <input value={username} onChange={(e) => setUsername(e.target.value)} required autoComplete="username" />
+      </label>
+      <label>Reset code
+        <input value={code} onChange={(e) => setCode(e.target.value)} required inputMode="numeric" maxLength={6} autoComplete="one-time-code" />
+      </label>
       <label>New password
         <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password" />
       </label>
@@ -179,6 +189,7 @@ function ResetForm({ token, onDone }: { token: string; onDone: () => void }) {
       <p className="sub">At least 12 characters.</p>
       {error && <p className="error" role="alert">{error}</p>}
       <button type="submit" className="primary" disabled={busy}>{busy ? "Saving…" : "Set password"}</button>
+      <button type="button" className="link-btn centered" onClick={onBack}>Back to log in</button>
     </form>
   );
 }

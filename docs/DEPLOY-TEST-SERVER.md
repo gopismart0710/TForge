@@ -92,36 +92,39 @@ Expected: `Created company TEST with plant P1, financial year 2026-27 and admin 
 
 Open https://tforge.trustline.solutions in a browser. Company code: `TEST`. User: `admin`. Password: the one you set in Step 8.
 
-## Updating an existing server (migration 022: password reset)
+## Updating an existing server (password reset by admin code)
 
-The database only runs the migration files when it is first created, so an existing server needs migration 022 added by hand. Run these on the server, one block at a time.
+The database only runs the migration files when it is first created, so an existing server needs migrations 022 and 023 added by hand, in that order. Run these on the server, one block at a time.
 
-Add the migration to the database:
+Add the migrations to the database:
 
     cd /opt/tforge
     git pull
     docker compose exec -T db psql -U postgres -d tforge -v ON_ERROR_STOP=1 < db/migrations/022_password_reset.sql
+    docker compose exec -T db psql -U postgres -d tforge -v ON_ERROR_STOP=1 < db/migrations/023_reset_requests.sql
 
-Expected: lines saying `ALTER TABLE`, `CREATE INDEX`, `CREATE TABLE`, `CREATE INDEX`.
+Expected: lines saying `ALTER TABLE`, `CREATE INDEX`, `CREATE TABLE`, `DROP TABLE`, `INSERT 0 1`, `INSERT 0 N`. No line should say `ERROR`.
 
 Rebuild and restart the app:
 
     docker compose up -d --build app
 
-Set the admin password and email (replaces the placeholder password from Step 8). Use your own password, at least 12 characters, and the email address of the admin:
+Set the admin password and email (replaces the placeholder password from Step 8). Use your own password, at least 12 characters, and the admin's email address:
 
     docker compose exec -e COMPANY_CODE=TEST -e USERNAME=admin -e PASSWORD='YOUR-NEW-PASSWORD' -e EMAIL=you@example.com app node --experimental-strip-types scripts/set-password.ts
 
 Expected: `Password updated for admin in company TEST; email set to ...`
 
-Forgot-password emails need the Resend key from TRecon. Open the server's `.env` file (`nano /opt/tforge/.env`), add these two lines at the end, save, then restart the app:
+How a forgotten password is handled: the user asks for a reset from the sign-in page, and the administrator (any user with the Reset password permission) generates a six-digit code on the Admin screen and gives it to the person. The code works once, for that user only, for 15 minutes.
+
+Email notices to administrators need the Resend key from TRecon. Open the server's `.env` file (`nano /opt/tforge/.env`), add these two lines at the end, save, then restart the app:
 
     RESEND_API_KEY=paste-the-key-here
     RESEND_FROM_EMAIL=TForge <no-reply@mail.trustline.solutions>
 
     cd /opt/tforge && docker compose up -d app
 
-Until the key is set, the "Forgot password" form still answers the same way, but no email is sent. Use the set-password command above to change a password in the meantime.
+Without the key, reset requests still appear on the Admin screen. Only the email notice is skipped.
 
 ## If something goes wrong
 
