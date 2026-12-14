@@ -1773,6 +1773,48 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
 ];
 routes.push(...goodsRoutes);
 
+// Bulk user creation (028). Each new account gets no usable password; the administrator issues a reset code.
+const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/users\/bulk$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "USER.CREATE");
+      const b = bodyObject(ctx.body);
+      const prefix = typeof b.prefix === "string" && b.prefix.trim() !== "" ? b.prefix.trim() : "User";
+      if (!/^[A-Za-z][A-Za-z ]{0,30}$/.test(prefix)) {
+        throw new HttpError(400, "VALIDATION", "prefix may contain letters and spaces only");
+      }
+      const from = Number(b.from);
+      const to = Number(b.to);
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from + 1 > 50) {
+        throw new HttpError(400, "VALIDATION", "from and to must be whole numbers, with from ≤ to, and at most 50 users per run");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const people = [];
+        for (let n = from; n <= to; n++) {
+          people.push({ username: `${prefix.toLowerCase().replace(/ /g, "")}${n}`, display_name: `${prefix} ${n}` });
+        }
+        const clash = (await c.query(
+          `SELECT username FROM app_user WHERE company_id = $1 AND username = ANY($2)`,
+          [s.companyId, people.map((p) => p.username)],
+        )).rows.map((r) => r.username as string);
+        if (clash.length) {
+          throw new HttpError(409, "DUPLICATE", `These user names already exist: ${clash.join(", ")}`);
+        }
+        for (const p of people) {
+          await c.query(
+            `INSERT INTO app_user (company_id, username, display_name, password_hash) VALUES ($1,$2,$3,'!')`,
+            [s.companyId, p.username, p.display_name],
+          );
+        }
+        return { status: 201, body: { created: people.map((p) => p.display_name) } };
+      });
+    },
+  },
+];
+routes.push(...bulkUserRoutes);
+
 function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
     throw new HttpError(400, "VALIDATION", "an order needs between 1 and 50 lines");

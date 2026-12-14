@@ -121,6 +121,22 @@ export function Admin() {
     }
   }
 
+  const [bulk, setBulk] = useState({ prefix: "User", from: "1", to: "15" });
+
+  async function createUsers(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null); setMessage(null);
+    try {
+      const r = await api<{ created: string[] }>("POST", "/users/bulk", {
+        prefix: bulk.prefix, from: Number(bulk.from), to: Number(bulk.to),
+      });
+      setMessage(`Created ${r.created.length} users: ${r.created.join(", ")}. Each needs a password set through Forgot password.`);
+      await loadApprovals();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
   async function saveCompany(e: React.FormEvent) {
     e.preventDefault();
     if (!company) return;
@@ -231,6 +247,21 @@ export function Admin() {
           <p>Confirm the person before you give this code. It works once, for {issued.expires_in_minutes} minutes, and only for {issued.username}. It is not shown again.</p>
         </div>
       )}
+
+      <h2>Add users</h2>
+      <form className="card grid" onSubmit={createUsers}>
+        <label>Name prefix
+          <input value={bulk.prefix} onChange={(e) => setBulk({ ...bulk, prefix: e.target.value })} required />
+        </label>
+        <label>From
+          <input type="number" min={1} value={bulk.from} onChange={(e) => setBulk({ ...bulk, from: e.target.value })} required />
+        </label>
+        <label>To
+          <input type="number" min={1} value={bulk.to} onChange={(e) => setBulk({ ...bulk, to: e.target.value })} required />
+        </label>
+        <p className="full muted">Creates users such as "User 1" to "User 15", with sign-in names user1 to user15. They cannot sign in until each sets a password (Forgot password, then a code from this screen).</p>
+        <div className="full actions"><button type="submit">Create users</button></div>
+      </form>
 
       <h2>Approval rights</h2>
       <p>Tick the approvals each user may give. A user cannot approve a document they created. Credit limit override is a separate right.</p>
