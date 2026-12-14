@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type InspectionRow, type Item, type PostRejectsResult, type Warehouse } from "./api";
+import { Modal } from "./Modal";
 
 const TYPES = ["INCOMING", "IN_PROCESS", "FINAL", "VENDOR", "CUSTOMER_RETURN"] as const;
 const QTY = /^\d+(\.\d{1,3})?$/;
 
 export function Inspections() {
+  const [newOpen, setNewOpen] = useState(false);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -113,8 +115,10 @@ export function Inspections() {
 
   return (
     <section>
-      <h2>Record an inspection</h2>
-      <form className="card grid" onSubmit={submitInspection}>
+      <button onClick={() => setNewOpen(true)}>New inspection</button>
+      {newOpen && (
+        <Modal title="Record an inspection" onClose={() => setNewOpen(false)}>
+          <form className="card grid" onSubmit={submitInspection}>
         <label>Store (raw material)
           <select value={raw} onChange={(e) => setRaw(e.target.value)} required>
             <option value="">Choose a store</option>
@@ -147,6 +151,8 @@ export function Inspections() {
           <button type="submit" disabled={busy || !!balanceMessage}>{busy ? "Saving…" : "Save inspection"}</button>
         </div>
       </form>
+        </Modal>
+      )}
 
       {created && (
         <div className="card">

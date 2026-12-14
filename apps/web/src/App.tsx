@@ -28,35 +28,29 @@ export function App() {
     }
   }
 
+  const items: { key: Screen; label: string }[] = [
+    { key: "inspections", label: "Inspections" },
+    { key: "inward", label: "Inward" },
+    { key: "returns", label: "Purchase returns" },
+    { key: "jobs", label: "Shop floor" },
+    { key: "masters", label: "Masters" },
+    { key: "admin", label: "Admin" },
+    { key: "boms", label: "BOMs" },
+  ];
+
   return (
     <div className="shell">
-      <header className="top">
-        <strong>TForge</strong>
+      <aside className="side">
+        <strong className="brand">TForge</strong>
         <nav>
-          <button className={screen === "inspections" ? "tab active" : "tab"} onClick={() => setScreen("inspections")}>
-            Inspections
-          </button>
-          <button className={screen === "inward" ? "tab active" : "tab"} onClick={() => setScreen("inward")}>
-            Inward
-          </button>
-          <button className={screen === "returns" ? "tab active" : "tab"} onClick={() => setScreen("returns")}>
-            Purchase returns
-          </button>
-          <button className={screen === "jobs" ? "tab active" : "tab"} onClick={() => setScreen("jobs")}>
-            Shop floor
-          </button>
-          <button className={screen === "masters" ? "tab active" : "tab"} onClick={() => setScreen("masters")}>
-            Masters
-          </button>
-          <button className={screen === "admin" ? "tab active" : "tab"} onClick={() => setScreen("admin")}>
-            Admin
-          </button>
-          <button className={screen === "boms" ? "tab active" : "tab"} onClick={() => setScreen("boms")}>
-            BOMs
-          </button>
+          {items.map((it) => (
+            <button key={it.key} className={screen === it.key ? "side-item active" : "side-item"} onClick={() => setScreen(it.key)}>
+              {it.label}
+            </button>
+          ))}
         </nav>
-        <button className="link" onClick={signOut}>Sign out</button>
-      </header>
+        <button className="link side-out" onClick={signOut}>Sign out</button>
+      </aside>
       <main>
         {screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "returns" ? <PurchaseReturns />
           : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters /> : screen === "admin" ? <Admin /> : <Boms />}

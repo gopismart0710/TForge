@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type Warehouse } from "./api";
+import { Modal } from "./Modal";
 
 interface JobRow { job_card_id: string; doc_number: string; status: string; qty: string; pending_qty: string }
 interface MaterialRow {
@@ -19,6 +20,7 @@ const QTY = /^\d+(\.\d{1,3})?$/;
 const ENTRIES = ["START", "PAUSE", "RESUME", "COMPLETE"] as const;
 
 export function Jobs() {
+  const [openForm, setOpenForm] = useState<"issue" | "return" | "output" | null>(null);
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [jobId, setJobId] = useState("");
@@ -216,7 +218,10 @@ export function Jobs() {
       </table>
 
       <div className="grid">
-        <form className="card grid" onSubmit={(e) => moveMaterial("issues", e)}>
+        <button onClick={() => setOpenForm("issue")}>Issue material to shop floor</button>
+      {openForm === "issue" && (
+        <Modal title="Issue material to shop floor" onClose={() => setOpenForm(null)}>
+          <form className="card grid" onSubmit={(e) => moveMaterial("issues", e)}>
           <h3 className="full">Issue to shop floor</h3>
           <label>Material
             <select value={material} onChange={(e) => setMaterial(e.target.value)} required>
@@ -239,8 +244,13 @@ export function Jobs() {
           </label>
           <div className="full actions"><button type="submit" disabled={busy || !job || job.status !== "IN_PROGRESS"}>Issue</button></div>
         </form>
+        </Modal>
+      )}
 
-        <form className="card grid" onSubmit={(e) => moveMaterial("returns", e)}>
+        <button onClick={() => setOpenForm("return")}>Return unused material</button>
+      {openForm === "return" && (
+        <Modal title="Return unused material" onClose={() => setOpenForm(null)}>
+          <form className="card grid" onSubmit={(e) => moveMaterial("returns", e)}>
           <h3 className="full">Return unused material</h3>
           <label>Material
             <select value={material} onChange={(e) => setMaterial(e.target.value)} required>
@@ -263,8 +273,13 @@ export function Jobs() {
           </label>
           <div className="full actions"><button type="submit" disabled={busy || !job || job.status === "DRAFT" || job.status === "RELEASED"}>Return</button></div>
         </form>
+        </Modal>
+      )}
       </div>
-      <form className="card grid" onSubmit={recordOutput}>
+      <button onClick={() => setOpenForm("output")}>Record production</button>
+      {openForm === "output" && (
+        <Modal title="Record production" onClose={() => setOpenForm(null)}>
+          <form className="card grid" onSubmit={recordOutput}>
         <h3 className="full">Record production</h3>
         <label>What happened
           <select value={outputType} onChange={(e) => setOutputType(e.target.value as "PRODUCED" | "REJECTED" | "SCRAP")}>
@@ -289,6 +304,8 @@ export function Jobs() {
         </div>
         {outputType !== "PRODUCED" && <p className="muted full">Rejected and scrap are recorded for reporting; stock is not moved yet.</p>}
       </form>
+        </Modal>
+      )}
     </section>
   );
 }

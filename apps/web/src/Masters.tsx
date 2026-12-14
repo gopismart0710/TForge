@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, explain, newKey } from "./api";
 import { DOC_LABELS, type RuleSet } from "./documents";
+import { Modal } from "./Modal";
 
 type Field =
   | { name: string; label: string; kind: "text"; required?: boolean }
@@ -276,6 +277,7 @@ export function Masters() {
       {message && <p className="ok">{message}</p>}
 
       {editing && (
+        <Modal title={editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"} onClose={() => setEditing(null)}>
         <form className="card" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <h3>{editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"}</h3>
           {res.fields.map((f) => (
@@ -336,6 +338,7 @@ export function Masters() {
             <button type="button" className="link" onClick={() => setEditing(null)}>Cancel</button>
           </div>
         </form>
+        </Modal>
       )}
 
       <table>

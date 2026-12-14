@@ -1,6 +1,7 @@
 // Company settings and document numbering. Numbers can move forward only; the server refuses anything else.
 import { useEffect, useState } from "react";
 import { api, explain } from "./api";
+import { Modal } from "./Modal";
 
 interface Company {
   name: string;
@@ -47,6 +48,7 @@ interface IssuedCode {
 }
 
 export function Admin() {
+  const [newOpen, setNewOpen] = useState(false);
   const [company, setCompany] = useState<Company | null>(null);
   const [seqs, setSeqs] = useState<Seq[]>([]);
   const [plants, setPlants] = useState<Plant[]>([]);
@@ -273,8 +275,10 @@ export function Admin() {
         </div>
       )}
 
-      <h2>Add users</h2>
-      <form className="card grid" onSubmit={createUsers}>
+      <button onClick={() => setNewOpen(true)}>Add users</button>
+      {newOpen && (
+        <Modal title="Add users" onClose={() => setNewOpen(false)}>
+          <form className="card grid" onSubmit={createUsers}>
         <label>Name prefix
           <input value={bulk.prefix} onChange={(e) => setBulk({ ...bulk, prefix: e.target.value })} required />
         </label>
@@ -287,6 +291,8 @@ export function Admin() {
         <p className="full muted">Creates users such as "User 1" to "User 15", with sign-in names user1 to user15. They cannot sign in until each sets a password (Forgot password, then a code from this screen).</p>
         <div className="full actions"><button type="submit">Create users</button></div>
       </form>
+        </Modal>
+      )}
 
       {renaming && (
         <form className="card grid" onSubmit={saveRename}>

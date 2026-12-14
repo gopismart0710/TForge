@@ -2,6 +2,7 @@
 // The server enforces every rule; this screen only shows what the server returns.
 import { useEffect, useState } from "react";
 import { api, explain } from "./api";
+import { Modal } from "./Modal";
 
 interface BomRow { bom_id: string; parent_code: string; latest_revision: number | string; approved_revision: number | string | null }
 interface Version { bom_version_id: string; revision: number; status: string; approved_at: string | null }
@@ -16,6 +17,7 @@ interface Uom { uom_id: string; code: string }
 const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0 });
 
 export function Boms() {
+  const [newOpen, setNewOpen] = useState(false);
   const [boms, setBoms] = useState<BomRow[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [uoms, setUoms] = useState<Uom[]>([]);
@@ -168,7 +170,10 @@ export function Boms() {
         </div>
       )}
 
-      <form className="card" onSubmit={createBom}>
+      <button onClick={() => setNewOpen(true)}>New BOM</button>
+      {newOpen && (
+        <Modal title="New BOM" onClose={() => setNewOpen(false)}>
+          <form className="card" onSubmit={createBom}>
         <h3>New BOM</h3>
         <label className="field"><span>Parent item</span>
           <select value={parent} required onChange={(e) => setParent(e.target.value)}>
@@ -192,6 +197,8 @@ export function Boms() {
           <button type="submit" disabled={!parent || lines.length === 0}>Create BOM</button>
         </div>
       </form>
+        </Modal>
+      )}
 
       {error && <p className="error">{error}</p>}
       {message && <p className="ok">{message}</p>}

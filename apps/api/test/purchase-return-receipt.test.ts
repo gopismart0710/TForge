@@ -128,3 +128,18 @@ test("a reversed receipt takes no returns", async () => {
   assert.equal(r.status, 400);
   assert.match(r.body.message, /has been reversed/);
 });
+
+test("a receipt takes its financial year from its date; a date outside every year is refused", async () => {
+  const r = await call("POST", "/goods-receipts", token, {
+    supplier_id: supplierId, warehouse_id: rawId, doc_date: "2030-01-01",
+    documents: [], lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
+  });
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /no financial year covers 2030-01-01/);
+  const ok = await call("POST", "/goods-receipts", token, {
+    supplier_id: supplierId, warehouse_id: rawId, doc_date: "2026-12-14",
+    documents: [], lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
+  });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.match(ok.body.doc_number, /^GR\/2026-27\//);
+});

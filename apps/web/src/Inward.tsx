@@ -2,8 +2,9 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type Item, type Supplier, type Warehouse } from "./api";
 import { DOC_LABELS, type RuleSet } from "./documents";
+import { Modal } from "./Modal";
 
-interface Fy { fy_id: string; code: string }
+interface Fy { fy_id: string; code: string; start_date: string; end_date: string }
 interface ReceiptRow { goods_receipt_id: string; doc_number: string; doc_date: string; total_value: string; supplier_code: string; supplier_invoice_no: string | null }
 interface Saved { goods_receipt_id: string; doc_number: string; total_value: string }
 interface Line { item_id: string; qty: string; unit_rate: string }
@@ -13,6 +14,7 @@ const RATE = /^\d{1,12}(\.\d{1,4})?$/;
 const emptyLine = (): Line => ({ item_id: "", qty: "", unit_rate: "" });
 
 export function Inward() {
+  const [newOpen, setNewOpen] = useState(false);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [stores, setStores] = useState<Warehouse[]>([]);
   const [items, setItems] = useState<Item[]>([]);
@@ -27,7 +29,6 @@ export function Inward() {
   // Receipt form
   const [supplier, setSupplier] = useState("");
   const [store, setStore] = useState("");
-  const [fy, setFy] = useState("");
   const [docDate, setDocDate] = useState(new Date().toISOString().slice(0, 10));
   const [invoiceNo, setInvoiceNo] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
@@ -114,7 +115,6 @@ export function Inward() {
         {
           supplier_id: supplier,
           warehouse_id: store,
-          fy_id: fy,
           doc_date: docDate,
           supplier_invoice_no: invoiceNo,
           supplier_invoice_date: invoiceDate || undefined,
@@ -139,8 +139,10 @@ export function Inward() {
 
   return (
     <section>
-      <h2>New goods receipt</h2>
-      <form className="card grid" onSubmit={submit}>
+      <button onClick={() => setNewOpen(true)}>New goods receipt</button>
+      {newOpen && (
+        <Modal title="New goods receipt" onClose={() => setNewOpen(false)}>
+          <form className="card grid" onSubmit={submit}>
         <label>Supplier
           <select value={supplier} onChange={(e) => setSupplier(e.target.value)} required>
             <option value="">Choose a supplier</option>
@@ -153,14 +155,9 @@ export function Inward() {
             {stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
           </select>
         </label>
-        <label>Financial year
-          <select value={fy} onChange={(e) => setFy(e.target.value)} required>
-            <option value="">Choose a year</option>
-            {years.map((y) => <option key={y.fy_id} value={y.fy_id}>{y.code}</option>)}
-          </select>
-        </label>
         <label>Receipt date
           <input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
+          <small className="muted">Financial year: {years.find((y) => docDate >= y.start_date.slice(0, 10) && docDate <= y.end_date.slice(0, 10))?.code ?? "none covers this date"}</small>
         </label>
         <label>Supplier invoice no
           <input value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} />
@@ -216,6 +213,8 @@ export function Inward() {
           <button type="submit" disabled={busy}>{busy ? "Posting…" : "Post receipt"}</button>
         </div>
       </form>
+        </Modal>
+      )}
 
       <h2>Receipts</h2>
       {reversal && <p className="ok" role="status">{reversal}</p>}

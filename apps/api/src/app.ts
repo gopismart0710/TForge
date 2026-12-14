@@ -1776,7 +1776,6 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
       const b = bodyObject(ctx.body);
       const supplier = requireUuid(b.supplier_id, "supplier_id");
       const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
-      const fy = requireUuid(b.fy_id, "fy_id");
       if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
         throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
       }
@@ -1796,7 +1795,13 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
       const lines = parseReceiptLines(b.lines);
       return idempotentWrite(ctx, s, path, async (c) => {
         await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
-        await requireSameCompany(c, "financial_year", "fy_id", fy, s.companyId, "financial year");
+        // The financial year comes from the receipt date, so the year and the document number always agree.
+        const fyRow = (await c.query(
+          `SELECT fy_id, code FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
+          [s.companyId, b.doc_date],
+        )).rows[0];
+        if (!fyRow) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        const fy = fyRow.fy_id as string;
         const plant = await warehouseFor(c, s.companyId, warehouse, "RAW", "warehouse_id");
         for (const l of lines) await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type Item, type PurchaseReturn, type Supplier, type Warehouse } from "./api";
+import { Modal } from "./Modal";
 
 const QTY = /^\d+(\.\d{1,3})?$/;
 
@@ -8,6 +9,7 @@ type ReceiptRow = { goods_receipt_id: string; doc_number: string; doc_date: stri
 type ReceiptDetail = { goods_receipt_id: string; lines: { item_id: string; qty: string }[] };
 
 export function PurchaseReturns() {
+  const [newOpen, setNewOpen] = useState(false);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [stores, setStores] = useState<Warehouse[]>([]);
@@ -101,8 +103,10 @@ export function PurchaseReturns() {
 
   return (
     <section>
-      <h2>Return rejected goods to supplier</h2>
-      <form className="card grid" onSubmit={submit}>
+      <button onClick={() => setNewOpen(true)}>New return</button>
+      {newOpen && (
+        <Modal title="Return rejected goods to supplier" onClose={() => setNewOpen(false)}>
+          <form className="card grid" onSubmit={submit}>
         <label>Supplier
           <select value={supplier} onChange={(e) => { setSupplier(e.target.value); void pickReceipt(""); }} required>
             <option value="">Choose a supplier</option>
@@ -142,6 +146,8 @@ export function PurchaseReturns() {
           <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save return"}</button>
         </div>
       </form>
+        </Modal>
+      )}
 
       <h2>Returns</h2>
       {returns.length === 0 ? (
