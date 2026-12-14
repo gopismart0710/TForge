@@ -1,0 +1,226 @@
+// Goods receipt (inward): supplier document checklist, then the receipt itself. Posting stock happens on save.
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { api, explain, money, newKey, type Item, type Supplier, type Warehouse } from "./api";
+import { DOC_LABELS, type RuleSet } from "./documents";
+
+interface Fy { fy_id: string; code: string }
+interface ReceiptRow { goods_receipt_id: string; doc_number: string; doc_date: string; total_value: string; supplier_code: string; supplier_invoice_no: string | null }
+interface Saved { goods_receipt_id: string; doc_number: string; total_value: string }
+interface Line { item_id: string; qty: string; unit_rate: string }
+
+const QTY = /^\d+(\.\d{1,3})?$/;
+const RATE = /^\d{1,12}(\.\d{1,4})?$/;
+const emptyLine = (): Line => ({ item_id: "", qty: "", unit_rate: "" });
+
+export function Inward() {
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [stores, setStores] = useState<Warehouse[]>([]);
+  const [items, setItems] = useState<Item[]>([]);
+  const [years, setYears] = useState<Fy[]>([]);
+  const [receipts, setReceipts] = useState<ReceiptRow[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // The checklist itself is set on the supplier master; here it only applies to the receipt.
+  const [ruleSet, setRuleSet] = useState<RuleSet | null>(null);
+  const [required, setRequired] = useState<Record<string, boolean>>({});
+
+  // Receipt form
+  const [supplier, setSupplier] = useState("");
+  const [store, setStore] = useState("");
+  const [fy, setFy] = useState("");
+  const [docDate, setDocDate] = useState(new Date().toISOString().slice(0, 10));
+  const [invoiceNo, setInvoiceNo] = useState("");
+  const [invoiceDate, setInvoiceDate] = useState("");
+  const [ticked, setTicked] = useState<Record<string, boolean>>({});
+  const [lines, setLines] = useState<Line[]>([emptyLine()]);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<Saved | null>(null);
+  const [busy, setBusy] = useState(false);
+  const key = useRef<string | null>(null);
+
+  async function loadReceipts() {
+    setReceipts(await api<ReceiptRow[]>("GET", "/goods-receipts"));
+  }
+
+  useEffect(() => {
+    Promise.all([
+      api<Supplier[]>("GET", "/suppliers"),
+      api<Warehouse[]>("GET", "/warehouses"),
+      api<Item[]>("GET", "/items"),
+      api<Fy[]>("GET", "/financial-years"),
+      api<ReceiptRow[]>("GET", "/goods-receipts"),
+    ])
+      .then(([s, w, i, y, r]) => {
+        setSuppliers(s);
+        setStores(w.filter((x) => x.kind === "RAW"));
+        setItems(i);
+        setYears(y);
+        setReceipts(r);
+      })
+      .catch((err) => setLoadError(explain(err)));
+  }, []);
+
+  // The checklist for the receipt follows the supplier chosen on the form.
+  useEffect(() => {
+    if (!supplier) { setTicked({}); return; }
+    api<RuleSet>("GET", `/suppliers/${supplier}/document-rules`)
+      .then((set) => {
+        setRuleSet(set);
+        setRequired(Object.fromEntries(set.rules.filter((r) => r.is_required).map((r) => [r.doc_code, true])));
+      })
+      .catch(() => { setRuleSet(null); setRequired({}); });
+    setTicked({});
+  }, [supplier]);
+
+  function updateLine(i: number, patch: Partial<Line>) {
+    setLines(lines.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const missing = Object.keys(required).filter((code) => required[code] && !ticked[code]);
+    if (missing.length) {
+      setError(`Not received yet: ${missing.map((c) => DOC_LABELS[c] ?? c).join(", ")}. Tick them when they arrive.`);
+      return;
+    }
+    for (const [i, l] of lines.entries()) {
+      if (!l.item_id) { setError(`Line ${i + 1}: choose an item.`); return; }
+      if (!QTY.test(l.qty) || Number(l.qty) <= 0) { setError(`Line ${i + 1}: quantity must be a positive number with up to 3 decimals.`); return; }
+      if (!RATE.test(l.unit_rate)) { setError(`Line ${i + 1}: rate must be a number with up to 4 decimals.`); return; }
+    }
+    setError(null);
+    setSaved(null);
+    setBusy(true);
+    key.current ??= newKey();
+    try {
+      const r = await api<Saved>(
+        "POST",
+        "/goods-receipts",
+        {
+          supplier_id: supplier,
+          warehouse_id: store,
+          fy_id: fy,
+          doc_date: docDate,
+          supplier_invoice_no: invoiceNo,
+          supplier_invoice_date: invoiceDate || undefined,
+          documents: Object.keys(ticked).filter((c) => ticked[c]),
+          lines,
+        },
+        { idempotencyKey: key.current },
+      );
+      key.current = null;
+      setSaved(r);
+      setLines([emptyLine()]);
+      setInvoiceNo(""); setInvoiceDate(""); setTicked({});
+      await loadReceipts();
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (loadError) return <p className="error">{loadError}</p>;
+
+  return (
+    <section>
+      <h2>New goods receipt</h2>
+      <form className="card grid" onSubmit={submit}>
+        <label>Supplier
+          <select value={supplier} onChange={(e) => setSupplier(e.target.value)} required>
+            <option value="">Choose a supplier</option>
+            {suppliers.map((s) => <option key={s.supplier_id} value={s.supplier_id}>{s.code} – {s.name}</option>)}
+          </select>
+        </label>
+        <label>Raw material store
+          <select value={store} onChange={(e) => setStore(e.target.value)} required>
+            <option value="">Choose a store</option>
+            {stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
+          </select>
+        </label>
+        <label>Financial year
+          <select value={fy} onChange={(e) => setFy(e.target.value)} required>
+            <option value="">Choose a year</option>
+            {years.map((y) => <option key={y.fy_id} value={y.fy_id}>{y.code}</option>)}
+          </select>
+        </label>
+        <label>Receipt date
+          <input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
+        </label>
+        <label>Supplier invoice no
+          <input value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} />
+        </label>
+        <label>Supplier invoice date
+          <input type="date" value={invoiceDate} onChange={(e) => setInvoiceDate(e.target.value)} />
+        </label>
+
+        <div className="full">
+          <strong>Documents received</strong>
+          {supplier && !ruleSet && <p className="muted">This supplier has no checklist yet. Nothing is required.</p>}
+          {ruleSet && Object.keys(required).some((c) => required[c]) && (
+            <p className="muted">Required from this supplier: {Object.keys(required).filter((c) => required[c]).map((c) => DOC_LABELS[c] ?? c).join(", ")}</p>
+          )}
+          {supplier && ruleSet && ruleSet.codes.map((code) => (
+            <label key={code} style={{ display: "inline-block", marginRight: 18 }}>
+              <input type="checkbox" checked={!!ticked[code]} onChange={(e) => setTicked({ ...ticked, [code]: e.target.checked })} />
+              {" "}{DOC_LABELS[code] ?? code}{required[code] ? " *" : ""}
+            </label>
+          ))}
+        </div>
+
+        <div className="full">
+          <strong>Items received</strong>
+          <table>
+            <thead><tr><th>Item</th><th className="num">Qty received</th><th className="num">Rate</th><th></th></tr></thead>
+            <tbody>
+              {lines.map((l, i) => (
+                <tr key={i}>
+                  <td>
+                    <select value={l.item_id} onChange={(e) => updateLine(i, { item_id: e.target.value })}>
+                      <option value="">Choose an item</option>
+                      {items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} – {it.description}</option>)}
+                    </select>
+                  </td>
+                  <td><input inputMode="decimal" className="num" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} /></td>
+                  <td><input inputMode="decimal" className="num" value={l.unit_rate} onChange={(e) => updateLine(i, { unit_rate: e.target.value })} /></td>
+                  <td>{lines.length > 1 && <button type="button" className="secondary" onClick={() => setLines(lines.filter((_, idx) => idx !== i))}>Remove</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <button type="button" className="secondary" onClick={() => setLines([...lines, emptyLine()])} disabled={lines.length >= 50}>Add line</button>
+        </div>
+
+        {error && <p className="error full" role="alert">{error}</p>}
+        {saved && (
+          <p className="ok full" role="status">
+            Receipt {saved.doc_number} posted: value {money(saved.total_value)} taken into stock.
+          </p>
+        )}
+        <div className="full actions">
+          <button type="submit" disabled={busy}>{busy ? "Posting…" : "Post receipt"}</button>
+        </div>
+      </form>
+
+      <h2>Receipts</h2>
+      {receipts.length === 0 ? (
+        <p className="muted">No receipts yet.</p>
+      ) : (
+        <table>
+          <thead><tr><th>Number</th><th>Date</th><th>Supplier</th><th>Supplier invoice</th><th className="num">Value</th></tr></thead>
+          <tbody>
+            {receipts.map((r) => (
+              <tr key={r.goods_receipt_id}>
+                <td>{r.doc_number}</td>
+                <td>{new Date(r.doc_date).toLocaleDateString("en-IN")}</td>
+                <td>{r.supplier_code}</td>
+                <td>{r.supplier_invoice_no ?? ""}</td>
+                <td className="num">{money(r.total_value)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}

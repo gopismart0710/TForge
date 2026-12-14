@@ -2,6 +2,7 @@
 // One screen drives all five masters from a single description of their fields.
 import { useEffect, useState } from "react";
 import { api, explain, newKey } from "./api";
+import { DOC_LABELS, type RuleSet } from "./documents";
 
 type Field =
   | { name: string; label: string; kind: "text"; required?: boolean }
@@ -142,6 +143,36 @@ export function Masters() {
   const [form, setForm] = useState<Form>(toForm(res, null));
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // Supplier document checklist, shown on the supplier amend form.
+  const [docSet, setDocSet] = useState<RuleSet | null>(null);
+  const [docRequired, setDocRequired] = useState<Record<string, boolean>>({});
+  const [docMessage, setDocMessage] = useState<string | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
+
+  async function loadDocRules(supplierId: string) {
+    setDocError(null); setDocMessage(null);
+    try {
+      const set = await api<RuleSet>("GET", `/suppliers/${supplierId}/document-rules`);
+      setDocSet(set);
+      setDocRequired(Object.fromEntries(set.rules.filter((r) => r.is_required).map((r) => [r.doc_code, true])));
+    } catch (err) {
+      setDocError(explain(err));
+    }
+  }
+
+  async function saveDocRules() {
+    if (!docSet || !editing || editing === "new") return;
+    setDocError(null); setDocMessage(null);
+    try {
+      await api("POST", `/suppliers/${editing}/document-rules`, {
+        rules: docSet.codes.map((code) => ({ doc_code: code, is_required: !!docRequired[code] })),
+      });
+      setDocMessage("Required documents saved.");
+      await loadDocRules(editing);
+    } catch (err) {
+      setDocError(explain(err));
+    }
+  }
 
   async function load() {
     setError(null);
@@ -167,8 +198,10 @@ export function Masters() {
   function startEdit(row: Row | null) {
     setError(null);
     setMessage(null);
+    setDocSet(null); setDocError(null); setDocMessage(null);
     setEditing(row ? String(row[res.idField]) : "new");
     setForm(toForm(res, row));
+    if (res.key === "suppliers" && row) void loadDocRules(String(row[res.idField]));
   }
 
   async function save() {
@@ -262,6 +295,24 @@ export function Masters() {
               )}
             </label>
           ))}
+          {res.key === "suppliers" && editing !== "new" && docSet && (
+            <div className="field">
+              <span>Required documents from this supplier (checked when a goods receipt is posted)</span>
+              <div>
+                {docSet.codes.map((code) => (
+                  <label key={code} style={{ display: "inline-block", marginRight: 18 }}>
+                    <input type="checkbox" checked={!!docRequired[code]}
+                      onChange={(e) => setDocRequired({ ...docRequired, [code]: e.target.checked })} /> {DOC_LABELS[code] ?? code}
+                  </label>
+                ))}
+              </div>
+              <div className="row">
+                <button type="button" className="secondary" onClick={() => void saveDocRules()}>Save required documents</button>
+              </div>
+              {docError && <p className="error">{docError}</p>}
+              {docMessage && <p className="ok">{docMessage}</p>}
+            </div>
+          )}
           <div className="row">
             <button type="submit">Save</button>
             <button type="button" className="link" onClick={() => setEditing(null)}>Cancel</button>

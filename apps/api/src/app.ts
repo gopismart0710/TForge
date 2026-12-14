@@ -2,7 +2,7 @@
 // Master data resources share one code path: same validation, permissions, audit trail and idempotency.
 // Every write runs in one transaction that first records the acting user (for the audit trigger).
 
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -1584,6 +1584,194 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
   },
 ];
 routes.push(...salesRoutes);
+
+// Goods receipt (inward) and the supplier document checklist (Stage 2, D1). Stock is posted at the
+// received quantity and the receipt rate. Posted receipts are append-only.
+const SUPPLIER_DOC_CODES = ["INVOICE", "EWAY_BILL", "DELIVERY_CHALLAN", "TEST_CERTIFICATE",
+  "MILL_CERTIFICATE", "COUNTRY_OF_ORIGIN", "PACKING_LIST", "OTHER"];
+
+function parseReceiptLines(raw: unknown): { item_id: string; qty: string; unit_rate: string }[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50) {
+    throw new HttpError(400, "VALIDATION", "a goods receipt needs between 1 and 50 lines");
+  }
+  return raw.map((r, i) => {
+    const l = bodyObject(r);
+    const where = `lines[${i + 1}]`;
+    const item_id = requireUuid(l.item_id, `${where}.item_id`);
+    const qty = requireQty(l.qty, `${where}.qty`);
+    if (typeof l.unit_rate !== "string" || !/^\d{1,12}(\.\d{1,4})?$/.test(l.unit_rate)) {
+      throw new HttpError(400, "VALIDATION", `${where}.unit_rate must be a rate with up to 4 decimals`);
+    }
+    return { item_id, qty, unit_rate: l.unit_rate };
+  });
+}
+
+const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/suppliers\/[0-9a-fA-F-]{36}\/document-rules$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SUPPLIER.VIEW");
+      const supplier = requireUuid(path.split("/")[4], "supplier id");
+      const rows = (await ctx.db.query(
+        `SELECT doc_code, is_required FROM supplier_document_rule WHERE company_id = $1 AND supplier_id = $2 ORDER BY doc_code`,
+        [s.companyId, supplier],
+      )).rows;
+      return { status: 200, body: { supplier_id: supplier, codes: SUPPLIER_DOC_CODES, rules: rows } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/suppliers\/[0-9a-fA-F-]{36}\/document-rules$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SUPPLIER.EDIT");
+      const supplier = requireUuid(path.split("/")[4], "supplier id");
+      const b = bodyObject(ctx.body);
+      if (!Array.isArray(b.rules)) throw new HttpError(400, "VALIDATION", "rules must be a list");
+      const rules = b.rules.map((r) => {
+        const x = bodyObject(r);
+        if (typeof x.doc_code !== "string" || !SUPPLIER_DOC_CODES.includes(x.doc_code)) {
+          throw new HttpError(400, "VALIDATION", "doc_code is not a known document type");
+        }
+        if (typeof x.is_required !== "boolean") throw new HttpError(400, "VALIDATION", "is_required must be true or false");
+        return { doc_code: x.doc_code, is_required: x.is_required };
+      });
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
+        for (const r of rules) {
+          await c.query(
+            `INSERT INTO supplier_document_rule (company_id, supplier_id, doc_code, is_required, set_by)
+             VALUES ($1,$2,$3,$4,$5)
+             ON CONFLICT (supplier_id, doc_code) DO UPDATE SET is_required = EXCLUDED.is_required,
+                                                              set_by = EXCLUDED.set_by, set_at = now()`,
+            [s.companyId, supplier, r.doc_code, r.is_required, s.userId],
+          );
+        }
+        return { status: 200, body: { supplier_id: supplier, saved: rules.length } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/goods-receipts$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "GOODS_RECEIPT.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT g.goods_receipt_id, g.doc_number, g.doc_date, g.total_value, g.supplier_invoice_no, sp.code AS supplier_code
+           FROM goods_receipt g JOIN supplier sp ON sp.supplier_id = g.supplier_id
+          WHERE g.company_id = $1 ORDER BY g.doc_date DESC, g.doc_number DESC LIMIT 200`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/goods-receipts\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "GOODS_RECEIPT.VIEW");
+      const id = requireUuid(path.split("/")[4], "goods receipt id");
+      const head = (await ctx.db.query(
+        `SELECT goods_receipt_id, doc_number, doc_date, supplier_id, warehouse_id, supplier_invoice_no,
+                supplier_invoice_date, total_value::text, posted_at
+           FROM goods_receipt WHERE goods_receipt_id = $1 AND company_id = $2`, [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "goods receipt not found");
+      const lines = (await ctx.db.query(
+        `SELECT line_no, item_id, qty::text, unit_rate::text, line_value::text
+           FROM goods_receipt_line WHERE goods_receipt_id = $1 ORDER BY line_no`, [id],
+      )).rows;
+      const documents = (await ctx.db.query(
+        `SELECT doc_code FROM goods_receipt_document WHERE goods_receipt_id = $1 ORDER BY doc_code`, [id],
+      )).rows.map((r) => r.doc_code);
+      return { status: 200, body: { ...head, lines, documents } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/goods-receipts$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "GOODS_RECEIPT.CREATE");
+      const b = bodyObject(ctx.body);
+      const supplier = requireUuid(b.supplier_id, "supplier_id");
+      const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+      const fy = requireUuid(b.fy_id, "fy_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      const supplierInvoiceDate = b.supplier_invoice_date === undefined || b.supplier_invoice_date === ""
+        ? null : String(b.supplier_invoice_date);
+      if (supplierInvoiceDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(supplierInvoiceDate)) {
+        throw new HttpError(400, "VALIDATION", "supplier_invoice_date must be a date (YYYY-MM-DD)");
+      }
+      const invoiceNo = typeof b.supplier_invoice_no === "string" && b.supplier_invoice_no.trim() !== ""
+        ? b.supplier_invoice_no.trim() : null;
+      const docs = Array.isArray(b.documents) ? b.documents : [];
+      for (const d of docs) {
+        if (typeof d !== "string" || !SUPPLIER_DOC_CODES.includes(d)) {
+          throw new HttpError(400, "VALIDATION", "documents must be known document types");
+        }
+      }
+      const lines = parseReceiptLines(b.lines);
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
+        await requireSameCompany(c, "financial_year", "fy_id", fy, s.companyId, "financial year");
+        const plant = await warehouseFor(c, s.companyId, warehouse, "RAW", "warehouse_id");
+        for (const l of lines) await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
+
+        // Every document the supplier requires must be ticked before the receipt can post.
+        const required = (await c.query(
+          `SELECT doc_code FROM supplier_document_rule WHERE supplier_id = $1 AND company_id = $2 AND is_required ORDER BY doc_code`,
+          [supplier, s.companyId],
+        )).rows.map((r) => r.doc_code as string);
+        const missing = required.filter((code) => !docs.includes(code));
+        if (missing.length) {
+          throw new HttpError(400, "BUSINESS_RULE", `Documents not received from this supplier: ${missing.join(", ")}`);
+        }
+
+        // The receipt and its lines are append-only, so every id and value is settled before they are written.
+        // Stock is posted first at the receipt rate; the stock ledger value is what the receipt stores.
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'GR', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const receiptId = randomUUID();
+        const lineIds = lines.map(() => randomUUID());
+        const values: string[] = [];
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          const ledgerId = (await c.query(
+            `SELECT post_stock_movement($1,$2,$3,$4,'RECEIPT_RM',$5,'GOODS_RECEIPT',$6,$7,gen_random_uuid(),$8,$9,false,NULL)::text AS id`,
+            [s.companyId, plant, warehouse, l.item_id, l.qty, receiptId, lineIds[i], l.unit_rate, s.userId],
+          )).rows[0].id as string;
+          values.push((await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string);
+        }
+        const total = values.reduce((acc, v) => acc.add(Dec.parse(v)), Dec.zero(MONEY_SCALE));
+        await c.query(
+          `INSERT INTO goods_receipt (goods_receipt_id, company_id, plant_id, fy_id, doc_number, doc_date, supplier_id, warehouse_id,
+                                      supplier_invoice_no, supplier_invoice_date, total_value, posted_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [receiptId, s.companyId, plant, fy, docNo, b.doc_date, supplier, warehouse, invoiceNo, supplierInvoiceDate,
+            total.toString(), s.userId],
+        );
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          await c.query(
+            `INSERT INTO goods_receipt_line (goods_receipt_line_id, goods_receipt_id, line_no, item_id, qty, unit_rate, line_value)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [lineIds[i], receiptId, i + 1, l.item_id, l.qty, l.unit_rate, values[i]],
+          );
+        }
+        for (const d of [...new Set(docs as string[])]) {
+          await c.query(`INSERT INTO goods_receipt_document (goods_receipt_id, doc_code) VALUES ($1,$2)`, [receiptId, d]);
+        }
+        // Read back in a separate statement: rows written in this statement are not visible to it.
+        const saved = (await c.query(
+          `SELECT goods_receipt_id, doc_number, total_value::text FROM goods_receipt WHERE goods_receipt_id = $1`, [receiptId],
+        )).rows[0];
+        return { status: 201, body: { ...saved, status: "POSTED" } };
+      });
+    },
+  },
+];
+routes.push(...goodsRoutes);
 
 function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
