@@ -159,3 +159,12 @@ test("revoking a grant stops approval at once; the grant cannot be deleted or ch
   const again = await call("POST", `/approval-grants/${grant.approval_grant_id}/revoke`, managerToken, {});
   assert.equal(again.status, 404, "a revoked grant cannot be revoked again");
 });
+
+test("the approval screen lists the active users of this company and needs a signed-in session", async () => {
+  const res = await call("GET", "/lookups/users", managerToken);
+  assert.equal(res.status, 200);
+  const names = res.body.map((u: { username: string }) => u.username);
+  assert.ok(names.includes("manager") && names.includes("approver"), "the screen sees this company's users");
+  assert.ok(res.body.every((u: { user_id: string }) => /^[0-9a-f-]{36}$/i.test(u.user_id)));
+  assert.equal((await call("GET", "/lookups/users")).status, 401, "no session, no list");
+});

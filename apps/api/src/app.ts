@@ -727,6 +727,19 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       return { status: 200, body: rows };
     },
   },
+  // Active users of the company, for the approval matrix screen. Needs the approval view right.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/lookups\/users$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "APPROVAL.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT user_id, username, display_name FROM app_user WHERE company_id = $1 AND is_active ORDER BY username`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
   {
     method: "GET",
     pattern: /^\/api\/v1\/lookups\/item-categories$/,

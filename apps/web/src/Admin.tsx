@@ -26,6 +26,19 @@ interface ResetRequest {
   attempts: number;
 }
 
+interface AppUser { user_id: string; username: string; display_name: string }
+interface Grant { approval_grant_id: string; user_id: string; approval_type: string }
+
+// The approval types a user can be given rights for. The order is the column order on screen.
+const APPROVAL_LABELS: [string, string][] = [
+  ["PURCHASE_ORDER", "Purchase order"],
+  ["BOM", "BOM"],
+  ["INVOICE", "Invoice"],
+  ["INVOICE_RETURN", "Invoice return"],
+  ["VENDOR_ISSUE", "Vendor material issue"],
+  ["CREDIT_OVERRIDE", "Credit limit override"],
+];
+
 interface IssuedCode {
   code: string;
   username: string;
@@ -43,6 +56,8 @@ export function Admin() {
   const [seq, setSeq] = useState({ plant_id: "", fy_id: "", doc_type: "", prefix: "", next_value: "1" });
   const [requests, setRequests] = useState<ResetRequest[]>([]);
   const [issued, setIssued] = useState<IssuedCode | null>(null);
+  const [users, setUsers] = useState<AppUser[]>([]);
+  const [grants, setGrants] = useState<Grant[]>([]);
 
   async function load() {
     setError(null);
@@ -56,8 +71,36 @@ export function Admin() {
     }
     // Loaded on its own, so a problem with the other lists does not hide the reset requests.
     await loadRequests();
+    await loadApprovals();
   }
   useEffect(() => { void load(); }, []);
+
+  async function loadApprovals() {
+    try {
+      setUsers(await api<AppUser[]>("GET", "/lookups/users"));
+      setGrants(await api<Grant[]>("GET", "/approval-grants"));
+    } catch {
+      // Users without the approval view right do not see the matrix.
+      setUsers([]);
+      setGrants([]);
+    }
+  }
+
+  // Ticking a box grants the right; unticking revokes the grant. The server records who did it.
+  async function setGrant(user: AppUser, type: string, granted: Grant | undefined, on: boolean) {
+    setError(null); setMessage(null);
+    try {
+      if (on) {
+        await api("POST", "/approval-grants", { user_id: user.user_id, approval_type: type });
+      } else if (granted) {
+        await api("POST", `/approval-grants/${granted.approval_grant_id}/revoke`);
+      }
+      await loadApprovals();
+    } catch (err) {
+      setError(explain(err));
+      await loadApprovals();
+    }
+  }
 
   async function loadRequests() {
     try {
@@ -188,6 +231,35 @@ export function Admin() {
           <p>Confirm the person before you give this code. It works once, for {issued.expires_in_minutes} minutes, and only for {issued.username}. It is not shown again.</p>
         </div>
       )}
+
+      <h2>Approval rights</h2>
+      <p>Tick the approvals each user may give. A user cannot approve a document they created. Credit limit override is a separate right.</p>
+      <table>
+        <thead>
+          <tr><th>User name</th><th>Name</th>{APPROVAL_LABELS.map(([code, label]) => <th key={code}>{label}</th>)}</tr>
+        </thead>
+        <tbody>
+          {users.map((u) => (
+            <tr key={u.user_id}>
+              <td>{u.username}</td><td>{u.display_name}</td>
+              {APPROVAL_LABELS.map(([code]) => {
+                const granted = grants.find((g) => g.user_id === u.user_id && g.approval_type === code);
+                return (
+                  <td key={code} style={{ textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      aria-label={`${u.username} ${code}`}
+                      checked={!!granted}
+                      onChange={(e) => void setGrant(u, code, granted, e.target.checked)}
+                    />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+          {users.length === 0 && <tr><td colSpan={2 + APPROVAL_LABELS.length}>No users to show, or you do not have the approval view right.</td></tr>}
+        </tbody>
+      </table>
 
       {error && <p className="error">{error}</p>}
       {message && <p className="ok">{message}</p>}
