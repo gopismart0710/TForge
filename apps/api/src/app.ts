@@ -1227,8 +1227,10 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "PURCHASE_RETURN.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT purchase_return_id, supplier_id, warehouse_id, item_id, qty::text, unit_cost::text, value_amount::text, returned_at
-           FROM purchase_return WHERE company_id=$1 ORDER BY returned_at, purchase_return_id`,
+        `SELECT pr.purchase_return_id, pr.supplier_id, pr.warehouse_id, pr.item_id, pr.qty::text, pr.unit_cost::text,
+                pr.value_amount::text, pr.returned_at, pr.goods_receipt_id, g.doc_number AS receipt_number
+           FROM purchase_return pr LEFT JOIN goods_receipt g ON g.goods_receipt_id = pr.goods_receipt_id
+          WHERE pr.company_id=$1 ORDER BY pr.returned_at, pr.purchase_return_id`,
         [s.companyId],
       )).rows;
       return { status: 200, body: rows };
@@ -1245,13 +1247,39 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
         const item = requireUuid(b.item_id, "item_id");
         const qty = requireQty(b.qty, "qty");
+        const receipt = requireUuid(b.goods_receipt_id, "goods_receipt_id");
         await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
         await requireSameCompany(c, "item", "item_id", item, s.companyId, "item_id");
+        // Lock the receipt so two returns against it cannot both pass the quantity check.
+        const rc = (await c.query(
+          `SELECT supplier_id, doc_number FROM goods_receipt WHERE goods_receipt_id = $1 AND company_id = $2 FOR UPDATE`,
+          [receipt, s.companyId],
+        )).rows[0];
+        if (!rc) throw new HttpError(404, "NOT_FOUND", "goods receipt not found in this company");
+        if (rc.supplier_id !== supplier) {
+          throw new HttpError(400, "BUSINESS_RULE", `receipt ${rc.doc_number} is from a different supplier`);
+        }
+        const reversed = (await c.query(`SELECT 1 FROM goods_receipt_reversal WHERE goods_receipt_id = $1`, [receipt])).rowCount;
+        if (reversed) throw new HttpError(400, "BUSINESS_RULE", `receipt ${rc.doc_number} has been reversed, so nothing can be returned against it`);
+        const left = (await c.query(
+          `SELECT (SELECT COALESCE(SUM(qty), 0) FROM goods_receipt_line WHERE goods_receipt_id = $1 AND item_id = $2)
+                - (SELECT COALESCE(SUM(qty), 0) FROM purchase_return WHERE goods_receipt_id = $1 AND item_id = $2) AS left_qty,
+                  (SELECT COUNT(*) FROM goods_receipt_line WHERE goods_receipt_id = $1 AND item_id = $2) AS on_receipt`,
+          [receipt, item],
+        )).rows[0];
+        if (Number(left.on_receipt) === 0) {
+          throw new HttpError(400, "BUSINESS_RULE", `this item is not on receipt ${rc.doc_number}`);
+        }
+        const leftQty = left.left_qty as string;
+        if (Number(qty) > Number(leftQty)) {
+          throw new HttpError(400, "BUSINESS_RULE", `only ${leftQty} can still be returned from receipt ${rc.doc_number}`);
+        }
         const plant = await warehouseFor(c, s.companyId, warehouse, "REJECTED", "warehouse_id");
         const id = (await c.query(
           `SELECT post_purchase_return($1,$2,$3,$4,$5,$6,$7)::text AS id`,
           [s.companyId, plant, supplier, warehouse, item, qty, s.userId],
         )).rows[0].id as string;
+        await c.query(`UPDATE purchase_return SET goods_receipt_id = $1 WHERE purchase_return_id = $2`, [receipt, id]);
         // Read the row in a second statement: a row written inside the same statement is not visible to it.
         const row = (await c.query(
           `SELECT purchase_return_id, value_amount::text, unit_cost::text, qty::text FROM purchase_return WHERE purchase_return_id=$1`,
@@ -1710,7 +1738,7 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "GOODS_RECEIPT.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT g.goods_receipt_id, g.doc_number, g.doc_date, g.total_value, g.supplier_invoice_no, sp.code AS supplier_code
+        `SELECT g.goods_receipt_id, g.doc_number, g.doc_date, g.total_value, g.supplier_invoice_no, g.supplier_id, sp.code AS supplier_code
            FROM goods_receipt g JOIN supplier sp ON sp.supplier_id = g.supplier_id
           WHERE g.company_id = $1 ORDER BY g.doc_date DESC, g.doc_number DESC LIMIT 200`,
         [s.companyId],

@@ -26,6 +26,7 @@ let otherRaw: string;
 let item: string;
 let supplier: string;
 let buyerId: string;
+let receiptId: string;
 let viewerToken: string;
 
 async function call(method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) {
@@ -75,6 +76,14 @@ before(async () => {
   // Receipt of 15,000 at 26,250 (MIC-17/0671), posted directly through the stock function.
   await db.query(`SELECT post_stock_movement($1,$2,$3,$4,'RECEIPT_RM',15000,'MATERIAL_INWARD',$5,NULL,$6,NULL,$7,false,26250)`,
     [company, plant, raw, item, randomUUID(), randomUUID(), buyerId]);
+
+  // The return must name the goods receipt it comes from (033). This receipt holds 10,000,000 of the item.
+  const fy = (await db.query(`INSERT INTO financial_year (company_id,code,start_date,end_date) VALUES ($1,'2026-27','2026-04-01','2027-03-31') RETURNING fy_id`, [company])).rows[0].fy_id;
+  receiptId = (await db.query(`INSERT INTO goods_receipt (company_id,plant_id,fy_id,doc_number,doc_date,supplier_id,warehouse_id,total_value)
+                               VALUES ($1,$2,$3,'GR/TEST/0001','2026-12-14',$4,$5,0) RETURNING goods_receipt_id`,
+    [company, plant, fy, supplier, raw])).rows[0].goods_receipt_id;
+  await db.query(`INSERT INTO goods_receipt_line (goods_receipt_id,line_no,item_id,qty,unit_rate,line_value) VALUES ($1,1,$2,10000000,0,0)`,
+    [receiptId, item]);
 
   server = createApp(db);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -182,7 +191,7 @@ test("post-rejects: a warehouse in another plant is refused with 400 REFERENCE",
 test("purchase return: 2,000 returned reverses 3,500 (1.75 each); the response shows the value removed", async () => {
   const token = await buyerToken();
   const r = await call("POST", "/purchase-returns", token,
-    { supplier_id: supplier, warehouse_id: rej, item_id: item, qty: "2000" }, { "idempotency-key": randomUUID() });
+    { supplier_id: supplier, goods_receipt_id: receiptId, warehouse_id: rej, item_id: item, qty: "2000" }, { "idempotency-key": randomUUID() });
   assert.equal(r.status, 201);
   assert.equal(r.body.value_amount, "3500.00");
   assert.equal(r.body.unit_cost, "1.7500");
@@ -191,7 +200,7 @@ test("purchase return: 2,000 returned reverses 3,500 (1.75 each); the response s
 test("purchase return: returning more than is in the rejected store is refused (R2_STOCK_SHORT)", async () => {
   const token = await buyerToken();
   const r = await call("POST", "/purchase-returns", token,
-    { supplier_id: supplier, warehouse_id: rej, item_id: item, qty: "999999" });
+    { supplier_id: supplier, goods_receipt_id: receiptId, warehouse_id: rej, item_id: item, qty: "999999" });
   assert.equal(r.status, 400);
   assert.equal(r.body.code, "R2_STOCK_SHORT");
 });
@@ -199,7 +208,7 @@ test("purchase return: returning more than is in the rejected store is refused (
 test("purchase return: a repeated request with the same key returns the same answer, one return only", async () => {
   const token = await buyerToken();
   const key = randomUUID();
-  const body = { supplier_id: supplier, warehouse_id: rej, item_id: item, qty: "100" };
+  const body = { supplier_id: supplier, goods_receipt_id: receiptId, warehouse_id: rej, item_id: item, qty: "100" };
   const first = await call("POST", "/purchase-returns", token, body, { "idempotency-key": key });
   const second = await call("POST", "/purchase-returns", token, body, { "idempotency-key": key });
   assert.equal(first.status, 201);

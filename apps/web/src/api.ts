@@ -103,4 +103,6 @@ export interface PurchaseReturn {
   unit_cost: string;
   value_amount: string;
   returned_at: string;
+  goods_receipt_id?: string | null;
+  receipt_number?: string | null;
 }
