@@ -43,6 +43,8 @@ interface Resource {
   idColumn: string;
   permission: string; // prefix, e.g. CUSTOMER -> CUSTOMER.VIEW and CUSTOMER.CREATE
   fields: FieldSpec[];
+  /** When set, the code is generated on create: this prefix plus a four-digit counter (030). */
+  autoCode?: string;
 }
 
 /** Company settings. Not a list resource: the company is changed through /company only. */
@@ -99,7 +101,7 @@ const resources: Resource[] = [
     ],
   },
   {
-    path: "suppliers", table: "supplier", idColumn: "supplier_id", permission: "SUPPLIER",
+    path: "suppliers", table: "supplier", idColumn: "supplier_id", permission: "SUPPLIER", autoCode: "V",
     fields: [
       { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
@@ -250,6 +252,9 @@ async function validate(
   }
   const input = body as Record<string, unknown>;
   const out: Record<string, string | number | boolean> = {};
+  if (partial && res.autoCode && input.code !== undefined) {
+    throw new HttpError(400, "VALIDATION", "the code is generated automatically and cannot be changed");
+  }
   for (const f of res.fields) {
     const raw = input[f.name];
     const missing = raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "");
@@ -517,10 +522,34 @@ async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): 
   });
 }
 
+/** Next automatic code for a master: prefix plus a four-digit counter, skipping any code already in use. */
+async function nextAutoCode(c: PoolClient, companyId: string, res: Resource): Promise<string> {
+  const prefix = res.autoCode ?? "";
+  for (;;) {
+    const n = (await c.query(
+      `INSERT INTO master_code_counter (company_id, table_name, next_value) VALUES ($1, $2, 2)
+       ON CONFLICT (company_id, table_name) DO UPDATE SET next_value = master_code_counter.next_value + 1
+       RETURNING next_value - 1 AS n`,
+      [companyId, res.table],
+    )).rows[0].n as number;
+    const code = `${prefix}${String(n).padStart(4, "0")}`;
+    const taken = (await c.query(`SELECT 1 FROM ${res.table} WHERE company_id = $1 AND code = $2`, [companyId, code])).rowCount;
+    if (!taken) return code;
+  }
+}
+
 async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Result> {
   const s = await requirePermission(ctx, `${res.permission}.CREATE`);
   return idempotentWrite(ctx, s, path, async (c) => {
-    const values = await validate(c, res, s.companyId, ctx.body);
+    let body = ctx.body;
+    if (res.autoCode) {
+      const input = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+      if (typeof input.code === "string" && input.code.trim() !== "") {
+        throw new HttpError(400, "VALIDATION", "the code is generated automatically and cannot be typed");
+      }
+      body = { ...input, code: await nextAutoCode(c, s.companyId, res) };
+    }
+    const values = await validate(c, res, s.companyId, body);
     const names = ["company_id", ...Object.keys(values)];
     const params = [s.companyId, ...Object.values(values)];
     const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");

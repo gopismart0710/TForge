@@ -209,6 +209,8 @@ export function Masters() {
     setMessage(null);
     try {
       const body = toBody(res, form);
+      // Automatic codes are fixed once given, so an amendment never sends the code.
+      if (res.key === "suppliers") delete body.code;
       if (editing === "new") {
         await api("POST", `/${res.path}`, body, { idempotencyKey: newKey() });
         setMessage("Saved.");
@@ -265,7 +267,9 @@ export function Masters() {
           {res.fields.map((f) => (
             <label key={f.name} className="field">
               <span>{f.label}</span>
-              {f.kind === "bool" ? (
+              {res.key === "suppliers" && f.name === "code" ? (
+                <span className="muted">{editing === "new" ? "Generated on save (V0001, V0002 …)" : String(form.code)}</span>
+              ) : f.kind === "bool" ? (
                 <input type="checkbox" checked={form[f.name] === true}
                   onChange={(e) => setForm({ ...form, [f.name]: e.target.checked })} />
               ) : f.kind === "enum" ? (

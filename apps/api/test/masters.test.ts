@@ -103,13 +103,13 @@ async function adminToken(): Promise<string> {
 
 test("suppliers: create, list and audit", async () => {
   const token = await adminToken();
-  const r = await call("POST", "/suppliers", token, { code: "S-1", name: "Supplier One", credit_days: 60 });
+  const r = await call("POST", "/suppliers", token, { name: "Supplier One", credit_days: 60 });
   assert.equal(r.status, 201);
-  assert.equal(r.body.code, "S-1");
+  assert.match(r.body.code, /^V\d{4}$/, "the server generates the supplier code");
 
   const list = await call("GET", "/suppliers", token);
   assert.equal(list.status, 200);
-  assert.ok(list.body.some((s: { code: string }) => s.code === "S-1"));
+  assert.ok(list.body.some((s: { code: string }) => s.code === r.body.code));
 
   const audit = await db.query(`SELECT action, user_id FROM audit_log WHERE entity_type='supplier' AND entity_id=$1`, [r.body.supplier_id]);
   assert.equal(audit.rows[0].action, "CREATE");
@@ -117,7 +117,7 @@ test("suppliers: create, list and audit", async () => {
 });
 
 test("permission: a viewer can list suppliers but cannot create them (403, logged)", async () => {
-  const r = await call("POST", "/suppliers", viewerToken, { code: "S-DENY", name: "No" });
+  const r = await call("POST", "/suppliers", viewerToken, { name: "No" });
   assert.equal(r.status, 403);
   const denied = await db.query(`SELECT 1 FROM audit_log WHERE action='DENY' AND reason='SUPPLIER.CREATE' AND user_id=(SELECT user_id FROM app_user WHERE username='viewer' AND company_id=(SELECT company_id FROM company WHERE code=$1))`, [companyCode]);
   assert.ok((denied.rowCount ?? 0) >= 1);
@@ -125,8 +125,8 @@ test("permission: a viewer can list suppliers but cannot create them (403, logge
 
 test("validation: unknown field type, wrong type, out of range and bad enum are refused with 400", async () => {
   const token = await adminToken();
-  assert.equal((await call("POST", "/suppliers", token, { code: "S-2", name: "X", credit_days: -5 })).status, 400);
-  assert.equal((await call("POST", "/suppliers", token, { code: "S-3", name: "X", credit_days: "60" })).status, 400);
+  assert.equal((await call("POST", "/suppliers", token, { name: "X", credit_days: -5 })).status, 400);
+  assert.equal((await call("POST", "/suppliers", token, { name: "X", credit_days: "60" })).status, 400);
   assert.equal((await call("POST", "/uoms", token, { code: "KG", decimals: 9 })).status, 400);
   assert.equal((await call("POST", "/uoms", token, { code: "KG", rounding_rule: "SOMETIMES" })).status, 400);
   assert.equal((await call("POST", "/warehouses", token, { code: "W9", name: "W", kind: "BOGUS", plant_id: plant })).status, 400);
@@ -179,21 +179,21 @@ test("items: duplicate code refused with 409", async () => {
 test("idempotency: repeating the same request returns the same answer and creates one record", async () => {
   const token = await adminToken();
   const key = randomUUID();
-  const body = { code: "S-IDEM", name: "Idempotent supplier" };
+  const body = { name: "Idempotent supplier" };
   const first = await call("POST", "/suppliers", token, body, { "idempotency-key": key });
   const second = await call("POST", "/suppliers", token, body, { "idempotency-key": key });
   assert.equal(first.status, 201);
   assert.equal(second.status, 201);
   assert.deepEqual(second.body, first.body);
-  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE code='S-IDEM' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
+  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE name='Idempotent supplier' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
   assert.equal(count.rows[0].n, 1);
 });
 
 test("idempotency: the same key with a different request is refused with 422", async () => {
   const token = await adminToken();
   const key = randomUUID();
-  await call("POST", "/suppliers", token, { code: "S-K1", name: "First" }, { "idempotency-key": key });
-  const r = await call("POST", "/suppliers", token, { code: "S-K2", name: "Second" }, { "idempotency-key": key });
+  await call("POST", "/suppliers", token, { name: "First" }, { "idempotency-key": key });
+  const r = await call("POST", "/suppliers", token, { name: "Second" }, { "idempotency-key": key });
   assert.equal(r.status, 422);
   assert.equal(r.body.code, "IDEMPOTENCY_MISMATCH");
 });
@@ -201,27 +201,27 @@ test("idempotency: the same key with a different request is refused with 422", a
 test("idempotency: simultaneous requests with one key create exactly one record", async () => {
   const token = await adminToken();
   const key = randomUUID();
-  const body = { code: "S-RACE", name: "Race supplier" };
+  const body = { name: "Race supplier" };
   const results = await Promise.all(
     Array.from({ length: 5 }, () => call("POST", "/suppliers", token, body, { "idempotency-key": key })),
   );
   for (const r of results) assert.equal(r.status, 201);
-  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE code='S-RACE' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
+  const count = await db.query(`SELECT count(*)::int AS n FROM supplier WHERE name='Race supplier' AND company_id=(SELECT company_id FROM company WHERE code=$1)`, [companyCode]);
   assert.equal(count.rows[0].n, 1);
 });
 
 test("a failed create does not leave its idempotency key behind, so the corrected request can run", async () => {
   const token = await adminToken();
   const key = randomUUID();
-  const bad = await call("POST", "/suppliers", token, { code: "S-RETRY" }, { "idempotency-key": key });
+  const bad = await call("POST", "/suppliers", token, {}, { "idempotency-key": key });
   assert.equal(bad.status, 400);
-  const good = await call("POST", "/suppliers", token, { code: "S-RETRY", name: "Now complete" }, { "idempotency-key": key });
+  const good = await call("POST", "/suppliers", token, { name: "Now complete" }, { "idempotency-key": key });
   assert.equal(good.status, 201);
 });
 
 test("amend: a supplier can be changed by sending only the changed fields, and the change is audited", async () => {
   const token = await adminToken();
-  const created = await call("POST", "/suppliers", token, { code: "S-AMEND", name: "Before name", credit_days: 30 });
+  const created = await call("POST", "/suppliers", token, { name: "Before name", credit_days: 30 });
   assert.equal(created.status, 201);
   const id = created.body.supplier_id as string;
 
@@ -242,7 +242,7 @@ test("amend: a supplier can be changed by sending only the changed fields, and t
 
 test("amend: an empty change, a bad value, and a record from another company are refused", async () => {
   const token = await adminToken();
-  const created = await call("POST", "/suppliers", token, { code: "S-AMEND2", name: "Keep", credit_days: 10 });
+  const created = await call("POST", "/suppliers", token, { name: "Keep", credit_days: 10 });
   const id = created.body.supplier_id as string;
 
   const none = await call("PATCH", `/suppliers/${id}`, token, {});
