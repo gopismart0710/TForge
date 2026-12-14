@@ -7,8 +7,9 @@ import { Modal } from "./Modal";
 interface Plant { plant_id: string; code: string; name: string }
 interface Uom { uom_id: string; code: string }
 interface PoRow { purchase_order_id: string; doc_number: string; doc_date: string; status: string; total_value: string; supplier_code: string; next_step: string }
-interface PoLine { line_no: number; item_id: string; uom_id: string; qty: string; rate: string; line_value: string }
-interface PoDetail extends PoRow { supplier_id: string; plant_id: string; last_note: string | null; lines: PoLine[] }
+interface PoReceipt { goods_receipt_id: string; doc_number: string; doc_date: string; total_value: string }
+interface PoLine { line_no: number; item_id: string; uom_id: string; qty: string; rate: string; line_value: string; received_qty: string }
+interface PoDetail extends PoRow { supplier_id: string; plant_id: string; last_note: string | null; lines: PoLine[]; receipts: PoReceipt[] }
 interface Draft { item_id: string; uom_id: string; qty: string; rate: string }
 
 const QTY = /^\d+(\.\d{1,3})?$/;
@@ -139,16 +140,20 @@ export function PurchaseOrders() {
           <p className="muted">{detail.next_step}</p>
           {detail.last_note && <p className="warn">Sent back: {detail.last_note}</p>}
           <table>
-            <thead><tr><th>Item</th><th>Unit</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Value</th></tr></thead>
+            <thead><tr><th>Item</th><th>Unit</th><th className="num">Qty</th><th className="num">Received</th><th className="num">Open</th><th className="num">Rate</th><th className="num">Value</th></tr></thead>
             <tbody>
               {detail.lines.map((l) => (
                 <tr key={l.line_no}>
                   <td>{itemCode(l.item_id)}</td><td>{uomCode(l.uom_id)}</td>
-                  <td className="num">{l.qty}</td><td className="num">{money(l.rate)}</td><td className="num">{money(l.line_value)}</td>
+                  <td className="num">{l.qty}</td><td className="num">{l.received_qty}</td><td className="num">{(Number(l.qty) - Number(l.received_qty)).toFixed(3)}</td>
+                  <td className="num">{money(l.rate)}</td><td className="num">{money(l.line_value)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {detail.receipts.length > 0 && (
+            <p className="muted">Received on: {detail.receipts.map((r) => `${r.doc_number} (${new Date(r.doc_date).toLocaleDateString("en-IN")})`).join(", ")}</p>
+          )}
           <div className="row">
             {detail.status === "DRAFT" && <button disabled={busy} onClick={() => void act("submit", undefined, "Submitted for approval.")}>Submit for approval</button>}
             {detail.status === "SUBMITTED" && <button disabled={busy} onClick={() => void act("approve", undefined, "Approved.")}>Approve</button>}

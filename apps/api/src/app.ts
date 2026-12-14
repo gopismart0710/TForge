@@ -1679,8 +1679,486 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
       };
     },
   },
+  // Stage 2B: one order with its lines and status, for the order screen.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "sales order id");
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const head = (await ctx.db.query(
+        `SELECT so.sales_order_id, so.doc_number, so.doc_date, so.status, so.order_type, so.customer_po_no,
+                so.total_value::text, so.delivery_state_code, so.plant_id, so.fy_id,
+                so.approved_by, so.approved_at, so.credit_override_by, so.created_by,
+                so.short_close_reason, so.short_closed_at,
+                c.code AS customer_code, c.name AS customer_name
+           FROM sales_order so JOIN customer c ON c.customer_id = so.customer_id
+          WHERE so.sales_order_id = $1 AND so.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "no sales order with that number");
+      const lines = (await ctx.db.query(
+        `SELECT sol.sales_order_line_id, sol.line_no, sol.item_id, i.code AS item_code, sol.uom_id, sol.ordered_qty::text, sol.dispatched_qty::text,
+                sol.invoiced_qty::text, sol.rate::text, sol.discount_pct::text, sol.tax_rate_pct::text, sol.line_value::text
+           FROM sales_order_line sol JOIN item i ON i.item_id = sol.item_id
+          WHERE sol.sales_order_id = $1 ORDER BY sol.line_no`,
+        [id],
+      )).rows;
+      return { status: 200, body: { ...head, next_step: salesNextStep(head.status), lines } };
+    },
+  },
+  // Stage 2B: short-close an approved order before it is complete. A reason is required and is kept on the order.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}\/short-close$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "sales order id");
+      const s = await requirePermission(ctx, "SALES_ORDER.APPROVE");
+      const b = bodyObject(ctx.body);
+      const reason = typeof b.reason === "string" ? b.reason.trim() : "";
+      if (reason.length < 3) throw new HttpError(400, "VALIDATION", "a reason is needed to short-close an order");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const row = (await c.query(
+          `SELECT status FROM sales_order WHERE sales_order_id = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId],
+        )).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "no sales order with that number");
+        if (!["APPROVED", "PARTIALLY_COMPLETED"].includes(row.status as string)) {
+          throw new HttpError(400, "BUSINESS_RULE", `only an approved order can be short-closed; this order is ${row.status}`);
+        }
+        await c.query(
+          `UPDATE sales_order SET status = 'CLOSED', short_close_reason = $2, short_closed_by = $3, short_closed_at = now(),
+                                  updated_by = $3, updated_at = now()
+            WHERE sales_order_id = $1`,
+          [id, reason, s.userId],
+        );
+        const saved = (await c.query(
+          `SELECT sales_order_id, doc_number, status, short_close_reason, short_closed_at FROM sales_order WHERE sales_order_id = $1`,
+          [id],
+        )).rows[0];
+        return { status: 200, body: saved };
+      });
+    },
+  },
+  // Stage 2B: customer receipts, newest first.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-receipts$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "RECEIPT.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT r.sales_receipt_id, r.doc_number, r.doc_date, r.amount::text, c.code AS customer_code, c.name AS customer_name
+           FROM sales_receipt r JOIN customer c ON c.customer_id = r.customer_id
+          WHERE r.company_id = $1 ORDER BY r.doc_date DESC, r.doc_number DESC LIMIT 200`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  // Stage 2B: outstanding per customer. Balance = posted invoices minus receipts. A negative balance is an
+  // advance that is not yet matched to an invoice (invoices post in Stage 3).
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/customers\/outstanding$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "RECEIPT.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT c.customer_id, c.code, c.name, c.credit_limit::text,
+                COALESCE((SELECT SUM(si.net_value) FROM sales_invoice si
+                           WHERE si.company_id = c.company_id AND si.customer_id = c.customer_id AND si.status = 'POSTED'), 0)::numeric(18,2)::text AS invoiced,
+                COALESCE((SELECT SUM(r.amount) FROM sales_receipt r
+                           WHERE r.company_id = c.company_id AND r.customer_id = c.customer_id), 0)::numeric(18,2)::text AS received,
+                COALESCE((SELECT SUM(sr.net_value) FROM sales_return sr
+                           WHERE sr.company_id = c.company_id AND sr.customer_id = c.customer_id), 0)::numeric(18,2)::text AS returned
+           FROM customer c WHERE c.company_id = $1 ORDER BY c.code`,
+        [s.companyId],
+      )).rows;
+      return {
+        status: 200,
+        body: rows.map((r) => {
+          const balance = Dec.parse(r.invoiced as string).sub(Dec.parse(r.received as string)).sub(Dec.parse(r.returned as string));
+          return {
+            customer_id: r.customer_id, code: r.code, name: r.name, credit_limit: r.credit_limit,
+            invoiced: r.invoiced, received: r.received, returned: r.returned, balance: balance.toString(),
+            is_advance: balance.cmp(Dec.zero(2)) < 0,
+          };
+        }),
+      };
+    },
+  },
 ];
 routes.push(...salesRoutes);
+
+// Stage 3: dispatch, invoice posting on dispatch, invoice views and sales returns with credit notes.
+// One dispatch posts the delivery challan, the stock issue and the invoice together, so they always agree.
+const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}\/dispatch$/,
+    handler: async (ctx, path) => {
+      const orderId = requireUuid(path.split("/")[4], "sales order id");
+      const s = await requirePermission(ctx, "DISPATCH.CREATE");
+      const b = bodyObject(ctx.body);
+      const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      if (!Array.isArray(b.lines) || b.lines.length === 0 || b.lines.length > 50) {
+        throw new HttpError(400, "VALIDATION", "a dispatch needs between 1 and 50 lines");
+      }
+      const lines = b.lines.map((r, i) => {
+        const l = bodyObject(r);
+        return {
+          sol: requireUuid(l.sales_order_line_id, `lines[${i + 1}].sales_order_line_id`),
+          qty: requireQty(l.qty, `lines[${i + 1}].qty`),
+        };
+      });
+      if (new Set(lines.map((l) => l.sol)).size !== lines.length) {
+        throw new HttpError(400, "VALIDATION", "the same order line appears twice in this dispatch");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const order = (await c.query(
+          `SELECT doc_number, status, plant_id, delivery_state_code, customer_id
+             FROM sales_order WHERE sales_order_id = $1 AND company_id = $2 FOR UPDATE`,
+          [orderId, s.companyId],
+        )).rows[0];
+        if (!order) throw new HttpError(404, "NOT_FOUND", "no sales order with that number");
+        if (!["APPROVED", "PARTIALLY_COMPLETED"].includes(order.status as string)) {
+          throw new HttpError(400, "BUSINESS_RULE", `only an approved order can be dispatched; this order is ${order.status}`);
+        }
+        const plant = await warehouseFor(c, s.companyId, warehouse, "FINISHED", "warehouse_id");
+        if (plant !== order.plant_id) throw new HttpError(400, "BUSINESS_RULE", "the store is in a different plant from the order");
+        const today = (await c.query(`SELECT CURRENT_DATE::text AS d`)).rows[0].d as string;
+        if (b.doc_date > today) throw new HttpError(400, "VALIDATION", "the dispatch date cannot be in the future");
+        const fyRow = (await c.query(
+          `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
+          [s.companyId, b.doc_date],
+        )).rows[0];
+        if (!fyRow) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        const fy = fyRow.fy_id as string;
+        const co = (await c.query(`SELECT state_code, rounding_mode FROM company WHERE company_id = $1`, [s.companyId])).rows[0];
+
+        // Each line must still have that quantity open on the order. Rows are locked so two dispatches cannot both pass.
+        const planned: {
+          sales_order_line_id: string; item_id: string; qty: string; rate: string; discount_pct: string;
+          tax_rate_pct: string; item_code: string; hsn_code: string | null;
+        }[] = [];
+        for (const [i, l] of lines.entries()) {
+          const sol = (await c.query(
+            `SELECT sol.sales_order_line_id, sol.item_id, sol.ordered_qty::text, sol.dispatched_qty::text, sol.rate::text,
+                    sol.discount_pct::text, sol.tax_rate_pct::text, i.code AS item_code, i.hsn_code
+               FROM sales_order_line sol JOIN item i ON i.item_id = sol.item_id
+              WHERE sol.sales_order_line_id = $1 AND sol.sales_order_id = $2 FOR UPDATE OF sol`,
+            [l.sol, orderId],
+          )).rows[0];
+          if (!sol) throw new HttpError(400, "REFERENCE", `line ${i + 1} is not on this order`);
+          const open = Dec.parse(sol.ordered_qty as string).sub(Dec.parse(sol.dispatched_qty as string));
+          if (Dec.parse(l.qty).cmp(open) > 0) {
+            throw new HttpError(400, "BUSINESS_RULE", `only ${open.toString()} of ${sol.item_code} can still be dispatched on ${order.doc_number}`);
+          }
+          planned.push({ ...(sol as object), qty: l.qty } as (typeof planned)[number]);
+        }
+
+        // Stock leaves the finished store first; each line's cost comes from the stock ledger.
+        const challanNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'DC', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const challanId = randomUUID();
+        const challanLineIds = planned.map(() => randomUUID());
+        const costs: { value: string; unit: string }[] = [];
+        for (let i = 0; i < planned.length; i++) {
+          const p = planned[i];
+          const ledgerId = (await c.query(
+            `SELECT post_stock_movement($1,$2,$3,$4,'ISSUE_DISPATCH',$5,'DELIVERY_CHALLAN',$6,$7,gen_random_uuid(),NULL,$8,false,NULL)::text AS id`,
+            [s.companyId, plant, warehouse, p.item_id, p.qty, challanId, challanLineIds[i], s.userId],
+          )).rows[0].id as string;
+          const value = (await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string;
+          costs.push({ value, unit: Dec.parse(value).div(Dec.parse(p.qty), 4, "HALF_UP").toString() });
+        }
+        const totalCost = costs.reduce((acc, x) => acc.add(Dec.parse(x.value)), Dec.zero(MONEY_SCALE));
+        await c.query(
+          `INSERT INTO delivery_challan (delivery_challan_id, company_id, plant_id, fy_id, doc_number, doc_date, sales_order_id,
+                                         customer_id, warehouse_id, total_cost, posted_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [challanId, s.companyId, plant, fy, challanNo, b.doc_date, orderId, order.customer_id, warehouse, totalCost.toString(), s.userId],
+        );
+        for (let i = 0; i < planned.length; i++) {
+          await c.query(
+            `INSERT INTO delivery_challan_line (delivery_challan_line_id, company_id, delivery_challan_id, line_no, sales_order_line_id,
+                                                item_id, qty, unit_cost, cost_value)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [challanLineIds[i], s.companyId, challanId, i + 1, planned[i].sales_order_line_id, planned[i].item_id,
+              planned[i].qty, costs[i].unit, costs[i].value],
+          );
+        }
+
+        // The invoice is posted with the dispatch. Its figures come from the same calc rules as the order preview.
+        const sameState = order.delivery_state_code === co.state_code;
+        const totals = invoiceTotals(
+          planned.map((p) => ({ qty: Dec.parse(p.qty), rate: Dec.parse(p.rate), discountPct: Dec.parse(p.discount_pct), taxRatePct: Dec.parse(p.tax_rate_pct) })),
+          Dec.zero(MONEY_SCALE),
+          co.rounding_mode as RoundingPolicy,
+        );
+        const splits = totals.lines.map((l, i) => gstSplit(l.taxable, Dec.parse(planned[i].tax_rate_pct), sameState));
+        const cgst = splits.reduce((acc, x) => acc.add(x.cgst), Dec.zero(MONEY_SCALE));
+        const sgst = splits.reduce((acc, x) => acc.add(x.sgst), Dec.zero(MONEY_SCALE));
+        const igst = splits.reduce((acc, x) => acc.add(x.igst), Dec.zero(MONEY_SCALE));
+        const invoiceNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'SI', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const invoiceId = randomUUID();
+        const placeOfSupply = order.delivery_state_code as string;
+        await c.query(
+          `INSERT INTO sales_invoice (sales_invoice_id, company_id, plant_id, fy_id, doc_number, doc_date, customer_id, status,
+                                      taxable_value, tax_value, other_charges, rounding_off, net_value, posted_at, sales_order_id,
+                                      delivery_challan_id, cgst, sgst, igst, place_of_supply, created_by, updated_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'POSTED',$8,$9,0,$10,$11,now(),$12,$13,$14,$15,$16,$17,$18,$18)`,
+          [invoiceId, s.companyId, plant, fy, invoiceNo, b.doc_date, order.customer_id,
+            totals.taxable.toString(), totals.tax.toString(), totals.roundingOff.toString(), totals.net.toString(),
+            orderId, challanId, cgst.toString(), sgst.toString(), igst.toString(), placeOfSupply, s.userId],
+        );
+        for (let i = 0; i < planned.length; i++) {
+          const t = totals.lines[i];
+          const sp = splits[i];
+          await c.query(
+            `INSERT INTO sales_invoice_line (company_id, sales_invoice_id, line_no, sales_order_line_id, item_id, hsn_code, qty, rate,
+                                             taxable_value, tax_rate_pct, tax_value, line_total, cgst, sgst, igst)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+            [s.companyId, invoiceId, i + 1, planned[i].sales_order_line_id, planned[i].item_id, planned[i].hsn_code,
+              planned[i].qty, planned[i].rate, t.taxable.toString(), planned[i].tax_rate_pct, t.tax.toString(), t.total.toString(),
+              sp.cgst.toString(), sp.sgst.toString(), sp.igst.toString()],
+          );
+          await c.query(
+            `UPDATE sales_order_line SET dispatched_qty = dispatched_qty + $2, invoiced_qty = invoiced_qty + $2 WHERE sales_order_line_id = $1`,
+            [planned[i].sales_order_line_id, planned[i].qty],
+          );
+        }
+
+        // The order is completed when every line is dispatched in full, otherwise it stays partly complete.
+        const open = (await c.query(
+          `SELECT COUNT(*)::int AS n FROM sales_order_line WHERE sales_order_id = $1 AND dispatched_qty < ordered_qty`, [orderId],
+        )).rows[0].n as number;
+        const orderStatus = open === 0 ? "COMPLETED" : "PARTIALLY_COMPLETED";
+        await c.query(`UPDATE sales_order SET status = $2, updated_by = $3, updated_at = now() WHERE sales_order_id = $1`,
+          [orderId, orderStatus, s.userId]);
+
+        return {
+          status: 201,
+          body: {
+            delivery_challan_id: challanId, challan_number: challanNo,
+            sales_invoice_id: invoiceId, invoice_number: invoiceNo,
+            taxable_value: totals.taxable.toString(), tax_value: totals.tax.toString(),
+            rounding_off: totals.roundingOff.toString(), net_value: totals.net.toString(),
+            order_status: orderStatus,
+          },
+        };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-invoices$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "INVOICE.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT si.sales_invoice_id, si.doc_number, si.doc_date, si.status, si.net_value::text, c.code AS customer_code,
+                so.doc_number AS order_number
+           FROM sales_invoice si
+           JOIN customer c ON c.customer_id = si.customer_id
+           LEFT JOIN sales_order so ON so.sales_order_id = si.sales_order_id
+          WHERE si.company_id = $1 ORDER BY si.doc_date DESC, si.doc_number DESC LIMIT 200`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-invoices\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "sales invoice id");
+      const s = await requirePermission(ctx, "INVOICE.VIEW");
+      const head = (await ctx.db.query(
+        `SELECT si.sales_invoice_id, si.plant_id, si.doc_number, si.doc_date, si.status, si.place_of_supply, si.taxable_value::text,
+                si.cgst::text, si.sgst::text, si.igst::text, si.tax_value::text, si.rounding_off::text, si.net_value::text,
+                si.posted_at, c.code AS customer_code, c.name AS customer_name, so.doc_number AS order_number,
+                dc.doc_number AS challan_number
+           FROM sales_invoice si
+           JOIN customer c ON c.customer_id = si.customer_id
+           LEFT JOIN sales_order so ON so.sales_order_id = si.sales_order_id
+           LEFT JOIN delivery_challan dc ON dc.delivery_challan_id = si.delivery_challan_id
+          WHERE si.sales_invoice_id = $1 AND si.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "no invoice with that number");
+      const lines = (await ctx.db.query(
+        `SELECT sil.sales_invoice_line_id, sil.line_no, i.code AS item_code, sil.hsn_code, sil.qty::text, sil.rate::text,
+                sil.taxable_value::text, sil.tax_rate_pct::text, sil.tax_value::text, sil.cgst::text, sil.sgst::text,
+                sil.igst::text, sil.line_total::text,
+                COALESCE((SELECT SUM(srl.qty) FROM sales_return_line srl WHERE srl.sales_invoice_line_id = sil.sales_invoice_line_id), 0)::text AS returned_qty
+           FROM sales_invoice_line sil JOIN item i ON i.item_id = sil.item_id
+          WHERE sil.sales_invoice_id = $1 ORDER BY sil.line_no`,
+        [id],
+      )).rows;
+      const returns = (await ctx.db.query(
+        `SELECT sales_return_id, doc_number, doc_date, net_value::text FROM sales_return WHERE sales_invoice_id = $1 ORDER BY doc_date, doc_number`,
+        [id],
+      )).rows;
+      return { status: 200, body: { ...head, lines, returns } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-invoices\/[0-9a-fA-F-]{36}\/returns$/,
+    handler: async (ctx, path) => {
+      const invoiceId = requireUuid(path.split("/")[4], "sales invoice id");
+      const s = await requirePermission(ctx, "SALES_RETURN.CREATE");
+      const b = bodyObject(ctx.body);
+      const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      if (!Array.isArray(b.lines) || b.lines.length === 0 || b.lines.length > 50) {
+        throw new HttpError(400, "VALIDATION", "a return needs between 1 and 50 lines");
+      }
+      const lines = b.lines.map((r, i) => {
+        const l = bodyObject(r);
+        return {
+          sil: requireUuid(l.sales_invoice_line_id, `lines[${i + 1}].sales_invoice_line_id`),
+          qty: requireQty(l.qty, `lines[${i + 1}].qty`),
+        };
+      });
+      if (new Set(lines.map((l) => l.sil)).size !== lines.length) {
+        throw new HttpError(400, "VALIDATION", "the same invoice line appears twice in this return");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const inv = (await c.query(
+          `SELECT doc_number, status, plant_id, fy_id, customer_id, place_of_supply, taxable_value::text, rounding_off::text
+             FROM sales_invoice WHERE sales_invoice_id = $1 AND company_id = $2 FOR UPDATE`,
+          [invoiceId, s.companyId],
+        )).rows[0];
+        if (!inv) throw new HttpError(404, "NOT_FOUND", "no invoice with that number");
+        if (inv.status !== "POSTED") throw new HttpError(400, "BUSINESS_RULE", `only a posted invoice can be returned; this one is ${inv.status}`);
+        const plant = await warehouseFor(c, s.companyId, warehouse, "FINISHED", "warehouse_id");
+        if (plant !== inv.plant_id) throw new HttpError(400, "BUSINESS_RULE", "the store is in a different plant from the invoice");
+        const today = (await c.query(`SELECT CURRENT_DATE::text AS d`)).rows[0].d as string;
+        if (b.doc_date > today) throw new HttpError(400, "VALIDATION", "the return date cannot be in the future");
+        const fyRow = (await c.query(
+          `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
+          [s.companyId, b.doc_date],
+        )).rows[0];
+        if (!fyRow) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        const fy = fyRow.fy_id as string;
+        const co = (await c.query(`SELECT state_code, rounding_mode FROM company WHERE company_id = $1`, [s.companyId])).rows[0];
+        const sameState = inv.place_of_supply === co.state_code;
+
+        // Work out each returned line: quantity still returnable, value, GST and the stock cost it goes back in at.
+        const planned: {
+          sil: string; item_id: string; qty: string; taxable: Dec; tax: Dec; split: ReturnType<typeof gstSplit>;
+          unit: string; sol: string;
+        }[] = [];
+        for (const [i, l] of lines.entries()) {
+          const sil = (await c.query(
+            `SELECT sil.sales_invoice_line_id, sil.sales_order_line_id, sil.item_id, sil.qty::text, sil.rate::text,
+                    sil.tax_rate_pct::text, i.code AS item_code
+               FROM sales_invoice_line sil JOIN item i ON i.item_id = sil.item_id
+              WHERE sil.sales_invoice_line_id = $1 AND sil.sales_invoice_id = $2 FOR UPDATE OF sil`,
+            [l.sil, invoiceId],
+          )).rows[0];
+          if (!sil) throw new HttpError(400, "REFERENCE", `line ${i + 1} is not on this invoice`);
+          const returned = (await c.query(
+            `SELECT COALESCE(SUM(qty), 0)::text AS q FROM sales_return_line WHERE sales_invoice_line_id = $1`, [l.sil],
+          )).rows[0].q as string;
+          const left = Dec.parse(sil.qty as string).sub(Dec.parse(returned));
+          if (Dec.parse(l.qty).cmp(left) > 0) {
+            throw new HttpError(400, "BUSINESS_RULE", `only ${left.toString()} of ${sil.item_code} can still be returned from invoice ${inv.doc_number}`);
+          }
+          const disc = (await c.query(`SELECT discount_pct::text AS d FROM sales_order_line WHERE sales_order_line_id = $1`,
+            [sil.sales_order_line_id])).rows[0].d as string;
+          const taxable = lineValue(Dec.parse(l.qty), Dec.parse(sil.rate as string), Dec.parse(disc));
+          const tax = taxValue(taxable, Dec.parse(sil.tax_rate_pct as string));
+          // Stock goes back at the average cost the goods left at on the order's challans.
+          const cost = (await c.query(
+            `SELECT COALESCE(SUM(cost_value), 0)::text AS v, COALESCE(SUM(qty), 0)::text AS q
+               FROM delivery_challan_line WHERE sales_order_line_id = $1`, [sil.sales_order_line_id],
+          )).rows[0];
+          const unit = Dec.parse(cost.q as string).cmp(Dec.zero(0)) === 0 ? "0" : Dec.parse(cost.v as string).div(Dec.parse(cost.q as string), 4, "HALF_UP").toString();
+          planned.push({
+            sil: sil.sales_invoice_line_id as string, item_id: sil.item_id as string, qty: l.qty,
+            taxable, tax, split: gstSplit(taxable, Dec.parse(sil.tax_rate_pct as string), sameState), unit,
+            sol: sil.sales_order_line_id as string,
+          });
+        }
+
+        // Rounding follows the invoice: the returns together reverse the invoice's round-off exactly.
+        const taxableNow = planned.reduce((acc, p) => acc.add(p.taxable), Dec.zero(MONEY_SCALE));
+        const prior = (await c.query(
+          `SELECT COALESCE(SUM(taxable_value), 0)::text AS t, COALESCE(SUM(rounding_off), 0)::text AS r
+             FROM sales_return WHERE sales_invoice_id = $1`, [invoiceId],
+        )).rows[0];
+        const invTaxable = Dec.parse(inv.taxable_value as string);
+        const invRounding = Dec.parse(inv.rounding_off as string);
+        const cumulativeTaxable = Dec.parse(prior.t as string).add(taxableNow);
+        const roundingTarget = invTaxable.cmp(Dec.zero(0)) === 0
+          ? Dec.zero(MONEY_SCALE)
+          : invRounding.mul(cumulativeTaxable).div(invTaxable, MONEY_SCALE, "HALF_UP");
+        const roundingOff = roundingTarget.sub(Dec.parse(prior.r as string)).roundTo(MONEY_SCALE);
+
+        const taxTotal = planned.reduce((acc, p) => acc.add(p.tax), Dec.zero(MONEY_SCALE));
+        const cgst = planned.reduce((acc, p) => acc.add(p.split.cgst), Dec.zero(MONEY_SCALE));
+        const sgst = planned.reduce((acc, p) => acc.add(p.split.sgst), Dec.zero(MONEY_SCALE));
+        const igst = planned.reduce((acc, p) => acc.add(p.split.igst), Dec.zero(MONEY_SCALE));
+        const net = taxableNow.add(taxTotal).add(roundingOff);
+
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'CN', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const returnId = randomUUID();
+        const lineIds = planned.map(() => randomUUID());
+        const costValues: string[] = [];
+        for (let i = 0; i < planned.length; i++) {
+          const p = planned[i];
+          const ledgerId = (await c.query(
+            `SELECT post_stock_movement($1,$2,$3,$4,'RECEIPT_RETURN_IN',$5,'SALES_RETURN',$6,$7,gen_random_uuid(),$8,$9,false,NULL)::text AS id`,
+            [s.companyId, plant, warehouse, p.item_id, p.qty, returnId, lineIds[i], p.unit, s.userId],
+          )).rows[0].id as string;
+          costValues.push((await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string);
+        }
+        await c.query(
+          `INSERT INTO sales_return (sales_return_id, company_id, plant_id, fy_id, doc_number, doc_date, sales_invoice_id, customer_id,
+                                     warehouse_id, taxable_value, tax_value, cgst, sgst, igst, rounding_off, net_value, posted_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+          [returnId, s.companyId, plant, fy, docNo, b.doc_date, invoiceId, inv.customer_id, warehouse,
+            taxableNow.toString(), taxTotal.toString(), cgst.toString(), sgst.toString(), igst.toString(),
+            roundingOff.toString(), net.toString(), s.userId],
+        );
+        for (let i = 0; i < planned.length; i++) {
+          const p = planned[i];
+          await c.query(
+            `INSERT INTO sales_return_line (company_id, sales_return_id, line_no, sales_invoice_line_id, item_id, qty,
+                                            taxable_value, tax_value, cgst, sgst, igst, unit_cost, cost_value)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+            [s.companyId, returnId, i + 1, p.sil, p.item_id, p.qty, p.taxable.toString(), p.tax.toString(),
+              p.split.cgst.toString(), p.split.sgst.toString(), p.split.igst.toString(), p.unit, costValues[i]],
+          );
+        }
+        return {
+          status: 201,
+          body: {
+            sales_return_id: returnId, doc_number: docNo, sales_invoice_id: invoiceId,
+            taxable_value: taxableNow.toString(), tax_value: taxTotal.toString(),
+            rounding_off: roundingOff.toString(), net_value: net.toString(),
+          },
+        };
+      });
+    },
+  },
+];
+routes.push(...invoiceRoutes);
+
+function salesNextStep(status: string): string {
+  switch (status) {
+    case "DRAFT": return "Approve (a different user from the creator)";
+    case "APPROVED": return "Dispatch against this order (Stage 3)";
+    case "PARTIALLY_COMPLETED": return "Balance to be dispatched";
+    case "CLOSED": return "Closed";
+    case "CANCELLED": return "Cancelled";
+    default: return status;
+  }
+}
 
 // Goods receipt (inward) and the supplier document checklist (Stage 2, D1). Stock is posted at the
 // received quantity and the receipt rate. Posted receipts are append-only.
@@ -1809,6 +2287,8 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         }
       }
       const lines = parseReceiptLines(b.lines);
+      const poId = b.purchase_order_id === undefined || b.purchase_order_id === null || b.purchase_order_id === ""
+        ? null : requireUuid(b.purchase_order_id, "purchase_order_id");
       return idempotentWrite(ctx, s, path, async (c) => {
         await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier_id");
         // The financial year comes from the receipt date, so the year and the document number always agree.
@@ -1866,6 +2346,43 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         // The receipt and its lines are append-only, so every id and value is settled before they are written.
         // Stock is posted first at the receipt rate; the stock ledger value is what the receipt stores.
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'GR', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        // Receipt against an approved purchase order (Stage 2): same supplier and plant, and no more than is still open.
+        const poLineIds: (string | null)[] = lines.map(() => null);
+        if (poId !== null) {
+          const po = (await c.query(
+            `SELECT doc_number, supplier_id, plant_id, status FROM purchase_order WHERE purchase_order_id = $1 AND company_id = $2 FOR UPDATE`,
+            [poId, s.companyId],
+          )).rows[0];
+          if (!po) throw new HttpError(404, "NOT_FOUND", "purchase order not found in this company");
+          if (po.supplier_id !== supplier) throw new HttpError(400, "BUSINESS_RULE", `purchase order ${po.doc_number} is for a different supplier`);
+          if (po.plant_id !== plant) throw new HttpError(400, "BUSINESS_RULE", `purchase order ${po.doc_number} is for a different plant`);
+          if (po.status !== "APPROVED") {
+            throw new HttpError(400, "BUSINESS_RULE", `purchase order ${po.doc_number} is ${po.status}; only an approved order can be received against`);
+          }
+          for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            const open = (await c.query(
+              `SELECT pol.purchase_order_line_id, pol.qty::text AS ordered,
+                      COALESCE((SELECT SUM(gl.qty) FROM goods_receipt_line gl WHERE gl.purchase_order_line_id = pol.purchase_order_line_id), 0)::text AS received
+                 FROM purchase_order_line pol WHERE pol.purchase_order_id = $1 AND pol.item_id = $2 ORDER BY pol.line_no`,
+              [poId, l.item_id],
+            )).rows;
+            if (open.length === 0) throw new HttpError(400, "BUSINESS_RULE", `this item is not on purchase order ${po.doc_number}`);
+            const remaining = open.map((r) => ({
+              id: r.purchase_order_line_id as string,
+              left: Dec.parse(r.ordered as string).sub(Dec.parse(r.received as string)),
+            }));
+            const totalLeft = remaining.reduce((acc, r) => acc.add(r.left), Dec.zero(3));
+            if (Dec.parse(l.qty).cmp(totalLeft) > 0) {
+              const code = (await c.query(`SELECT code FROM item WHERE item_id = $1`, [l.item_id])).rows[0].code as string;
+              throw new HttpError(400, "BUSINESS_RULE",
+                `only ${totalLeft.toString()} of ${code} can still be received against purchase order ${po.doc_number}`);
+            }
+            const target = remaining.find((r) => r.left.cmp(Dec.parse(l.qty)) >= 0)
+              ?? remaining.find((r) => r.left.cmp(Dec.zero(3)) > 0);
+            poLineIds[i] = target!.id;
+          }
+        }
         const receiptId = randomUUID();
         const lineIds = lines.map(() => randomUUID());
         const values: string[] = [];
@@ -1880,17 +2397,17 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         const total = values.reduce((acc, v) => acc.add(Dec.parse(v)), Dec.zero(MONEY_SCALE));
         await c.query(
           `INSERT INTO goods_receipt (goods_receipt_id, company_id, plant_id, fy_id, doc_number, doc_date, supplier_id, warehouse_id,
-                                      supplier_invoice_no, supplier_invoice_date, total_value, posted_by, rate_alert_acknowledged)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+                                      supplier_invoice_no, supplier_invoice_date, total_value, posted_by, rate_alert_acknowledged, purchase_order_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
           [receiptId, s.companyId, plant, fy, docNo, b.doc_date, supplier, warehouse, invoiceNo, supplierInvoiceDate,
-            total.toString(), s.userId, changed.length > 0],
+            total.toString(), s.userId, changed.length > 0, poId],
         );
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           await c.query(
-            `INSERT INTO goods_receipt_line (goods_receipt_line_id, goods_receipt_id, line_no, item_id, qty, unit_rate, line_value)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [lineIds[i], receiptId, i + 1, l.item_id, l.qty, l.unit_rate, values[i]],
+            `INSERT INTO goods_receipt_line (goods_receipt_line_id, goods_receipt_id, line_no, item_id, qty, unit_rate, line_value, purchase_order_line_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [lineIds[i], receiptId, i + 1, l.item_id, l.qty, l.unit_rate, values[i], poLineIds[i]],
           );
         }
         for (const d of [...new Set(docs as string[])]) {
@@ -2089,10 +2606,15 @@ async function poDetail(c: PoolClient, id: string) {
        FROM purchase_order po JOIN supplier sp ON sp.supplier_id = po.supplier_id WHERE po.purchase_order_id = $1`, [id],
   )).rows[0];
   const lines = (await c.query(
-    `SELECT line_no, item_id, uom_id, qty::text, rate::text, line_value::text FROM purchase_order_line
-      WHERE purchase_order_id = $1 ORDER BY line_no`, [id],
+    `SELECT pol.line_no, pol.item_id, pol.uom_id, pol.qty::text, pol.rate::text, pol.line_value::text,
+            COALESCE((SELECT SUM(gl.qty) FROM goods_receipt_line gl WHERE gl.purchase_order_line_id = pol.purchase_order_line_id), 0)::text AS received_qty
+       FROM purchase_order_line pol WHERE pol.purchase_order_id = $1 ORDER BY pol.line_no`, [id],
   )).rows;
-  return { ...head, next_step: poNextStep(head.status), lines };
+  const receipts = (await c.query(
+    `SELECT goods_receipt_id, doc_number, doc_date, total_value::text FROM goods_receipt
+      WHERE purchase_order_id = $1 ORDER BY doc_date, doc_number`, [id],
+  )).rows;
+  return { ...head, next_step: poNextStep(head.status), lines, receipts };
 }
 
 const purchaseOrderRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
@@ -2102,7 +2624,7 @@ const purchaseOrderRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "PURCHASE_ORDER.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT po.purchase_order_id, po.doc_number, po.doc_date, po.status, po.total_value::text, sp.code AS supplier_code
+        `SELECT po.purchase_order_id, po.doc_number, po.doc_date, po.status, po.total_value::text, po.supplier_id, sp.code AS supplier_code
            FROM purchase_order po JOIN supplier sp ON sp.supplier_id = po.supplier_id
           WHERE po.company_id = $1 ORDER BY po.doc_date DESC, po.doc_number DESC LIMIT 200`, [s.companyId],
       )).rows;

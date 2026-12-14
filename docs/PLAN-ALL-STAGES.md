@@ -27,29 +27,33 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - The 15 real approval roles. Mock roles are in place (DEV-ROLE-01 to 15); the client's list replaces them.
 - Browser checks of masters and approval screens on the server.
 
-## Stage 2: Sales and purchase core — In progress
+## Stage 2: Sales and purchase core — Built, awaiting client test
 
-### 2A. Approvals and entry controls (Next)
+### 2A. Approvals and entry controls (Done)
 - Purchase orders: create, approve, amend (approval per the matrix).
 - Checkpoint display on each document: draft, waiting approval, approved, posted, closed; with "next step" text.
 - Controls: duplicate supplier invoice number refused for the same supplier; receipt and invoice dates must fall in an open financial year and not be in the future; a person cannot approve a document they created; rate change beyond the agreed threshold raises a warning and needs approval (threshold: Decision D1).
 
-### 2B. Sales order and receipts screens (Planned)
+### 2B. Sales order and receipts screens (Built)
+- Built: order detail, short-close with reason, invoice preview from the order, receipts list and entry, customer outstanding view. Goods receipts can be made against an approved purchase order, with open quantities checked.
+- Still to come: receipts matched to invoices (Stage 3); receipts against orders.
 - Sales orders: list, create, approve (credit check and override), short-close.
 - Customer receipts: record against orders and invoices.
 - Customer outstanding view.
 
-### 2C. Invoice preview (Planned, screen only)
+### 2C. Invoice preview (Built, screen only)
 - Invoice preview with GST split, place of supply by delivery address, rupee rounding. No posting yet (posting waits for Stage 3, as agreed).
 
 **Exit:** a purchase order is approved and received, a sales order is approved and checked for credit, a receipt is recorded and the outstanding balance is right, and the invoice preview matches the order, on test data.
 
-## Stage 3: Dispatch and invoice posting — Planned
+## Stage 3: Dispatch and invoice posting — Built, awaiting client test
 
 - Delivery challan and packing list, linked to the sales order.
 - Dispatch: stock leaves the finished store; the order balance updates.
 - Invoice posting on dispatch (agreed: posting waits for dispatch). Posted invoices are locked; changes go through a credit note.
 - Sales return against an invoice.
+- Built: dispatch from the finished store posts the delivery challan, the stock issue and the invoice together; a dispatch never exceeds what is open on the order, and stock never goes negative; posted invoices are locked in the database; sales return against an invoice posts a credit note and puts stock back; the outstanding view deducts credit notes.
+- Not yet: the printable challan and packing list (Stage 8 print layouts); e-invoice and e-way bill (decision D2, still open).
 - Decision D2: e-invoice and e-way bill through the GSP tool (TGateway) in this stage, or in Stage 6.
 
 **Exit:** order to dispatch to invoice to receipt works end to end, with stock and ledger figures agreeing.

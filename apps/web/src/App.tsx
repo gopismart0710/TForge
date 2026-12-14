@@ -9,8 +9,9 @@ import { Admin } from "./Admin";
 import { Boms } from "./Boms";
 import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
+import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "inspections" | "inward" | "orders" | "returns" | "jobs" | "masters" | "admin" | "boms";
+type Screen = "inspections" | "inward" | "orders" | "returns" | "jobs" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -44,9 +45,10 @@ export function App() {
       { label: "Stock reports", soon: true },
     ] },
     { name: "Sales", items: [
-      { label: "Sales orders", soon: true },
-      { label: "Receipts", soon: true },
-      { label: "Invoices and dispatch", soon: true },
+      { label: "Sales orders", screen: "sales-orders" },
+      { label: "Receipts", screen: "receipts" },
+      { label: "Outstanding", screen: "outstanding" },
+      { label: "Invoices and returns", screen: "invoices" },
     ] },
     { name: "Production", items: [
       { label: "Shop floor", screen: "jobs" },
@@ -111,7 +113,9 @@ export function App() {
       </aside>
       <main>
         {screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin /> : <Boms />}
+          : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
+          : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
+          : <Boms />}
       </main>
     </div>
   );

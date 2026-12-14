@@ -5,6 +5,8 @@ import { DOC_LABELS, type RuleSet } from "./documents";
 import { Modal } from "./Modal";
 
 interface Fy { fy_id: string; code: string; start_date: string; end_date: string }
+interface PoOption { purchase_order_id: string; doc_number: string; status: string; supplier_id: string }
+interface PoLineFill { item_id: string; qty: string; rate: string; received_qty: string }
 interface ReceiptRow { goods_receipt_id: string; doc_number: string; doc_date: string; total_value: string; supplier_code: string; supplier_invoice_no: string | null }
 interface Saved { goods_receipt_id: string; doc_number: string; total_value: string }
 interface Line { item_id: string; qty: string; unit_rate: string }
@@ -34,6 +36,8 @@ export function Inward() {
   const [invoiceDate, setInvoiceDate] = useState("");
   const [ticked, setTicked] = useState<Record<string, boolean>>({});
   const [lines, setLines] = useState<Line[]>([emptyLine()]);
+  const [orders, setOrders] = useState<PoOption[]>([]);
+  const [poId, setPoId] = useState("");
   const [error, setError] = useState<string | null>(null);
   // A rate that moved too far needs the person to confirm it before the receipt posts.
   const [rateAlert, setRateAlert] = useState<string | null>(null);
@@ -91,6 +95,28 @@ export function Inward() {
     setTicked({});
   }, [supplier]);
 
+  // Approved purchase orders, refreshed after each receipt so a fully received order drops out of the list.
+  useEffect(() => {
+    api<PoOption[]>("GET", "/purchase-orders")
+      .then((rows) => setOrders(rows.filter((r) => r.status === "APPROVED")))
+      .catch(() => setOrders([]));
+  }, [saved]);
+
+  // Choosing an order fills the lines with what is still open on it. The server still checks every quantity.
+  async function pickOrder(id: string) {
+    setPoId(id);
+    if (!id) { setLines([emptyLine()]); return; }
+    try {
+      const po = await api<{ lines: PoLineFill[] }>("GET", `/purchase-orders/${id}`);
+      const open = po.lines.filter((l) => Number(l.qty) - Number(l.received_qty) > 0);
+      setLines(open.length
+        ? open.map((l) => ({ item_id: l.item_id, qty: String(Number(l.qty) - Number(l.received_qty)), unit_rate: l.rate }))
+        : [emptyLine()]);
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
   function updateLine(i: number, patch: Partial<Line>) {
     setLines(lines.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
   }
@@ -124,12 +150,14 @@ export function Inward() {
           documents: Object.keys(ticked).filter((c) => ticked[c]),
           lines,
           rate_alert_acknowledged: rateConfirmed,
+          purchase_order_id: poId || undefined,
         },
         { idempotencyKey: key.current },
       );
       key.current = null;
       setSaved(r);
       setLines([emptyLine()]);
+      setPoId("");
       setInvoiceNo(""); setInvoiceDate(""); setTicked({});
       setRateAlert(null); setRateConfirmed(false);
       await loadReceipts();
@@ -154,10 +182,17 @@ export function Inward() {
         <Modal title="New goods receipt" onClose={() => setNewOpen(false)}>
           <form className="card grid" onSubmit={submit}>
         <label>Supplier
-          <select value={supplier} onChange={(e) => setSupplier(e.target.value)} required>
+          <select value={supplier} onChange={(e) => { setSupplier(e.target.value); setPoId(""); }} required>
             <option value="">Choose a supplier</option>
             {suppliers.map((s) => <option key={s.supplier_id} value={s.supplier_id}>{s.code} – {s.name}</option>)}
           </select>
+        </label>
+        <label>Against purchase order (optional)
+          <select value={poId} onChange={(e) => void pickOrder(e.target.value)} disabled={!supplier}>
+            <option value="">No purchase order</option>
+            {orders.filter((o) => o.supplier_id === supplier).map((o) => <option key={o.purchase_order_id} value={o.purchase_order_id}>{o.doc_number}</option>)}
+          </select>
+          <small className="muted">Only approved orders from this supplier. Lines fill with what is still open.</small>
         </label>
         <label>Raw material store
           <select value={store} onChange={(e) => setStore(e.target.value)} required>
