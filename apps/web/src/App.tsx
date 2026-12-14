@@ -15,7 +15,7 @@ type Screen = "inspections" | "inward" | "orders" | "returns" | "jobs" | "master
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
   const [screen, setScreen] = useState<Screen>("inspections");
-  const [mastersOpen, setMastersOpen] = useState(false);
+  const [open, setOpen] = useState<Record<string, boolean>>({});
   const [masterKey, setMasterKey] = useState(MASTER_TABS[0].key);
 
   if (!signedIn) {
@@ -31,16 +31,31 @@ export function App() {
     }
   }
 
-  const items: { key: Screen; label: string }[] = [
-    { key: "inspections", label: "Inspections" },
-    { key: "inward", label: "Inward" },
-    { key: "orders", label: "Purchase orders" },
-    { key: "returns", label: "Purchase returns" },
-    { key: "jobs", label: "Shop floor" },
-  ];
-  const after: { key: Screen; label: string }[] = [
-    { key: "admin", label: "Admin" },
-    { key: "boms", label: "BOMs" },
+  // The menu follows the module groups of the plan. A group opens and closes; "coming soon" items are shown but cannot be opened.
+  const groups: { name: string; items: { label: string; screen?: Screen; soon?: boolean }[]; masters?: boolean }[] = [
+    { name: "Masters", items: [], masters: true },
+    { name: "Purchase", items: [
+      { label: "Inward (goods receipt)", screen: "inward" },
+      { label: "Purchase orders", screen: "orders" },
+      { label: "Purchase returns", screen: "returns" },
+    ] },
+    { name: "Inventory", items: [
+      { label: "Inspections", screen: "inspections" },
+      { label: "Stock reports", soon: true },
+    ] },
+    { name: "Sales", items: [
+      { label: "Sales orders", soon: true },
+      { label: "Receipts", soon: true },
+      { label: "Invoices and dispatch", soon: true },
+    ] },
+    { name: "Production", items: [
+      { label: "Shop floor", screen: "jobs" },
+      { label: "BOMs", screen: "boms" },
+    ] },
+    { name: "HR and payroll", items: [{ label: "Coming soon", soon: true }] },
+    { name: "Accounts", items: [{ label: "Coming soon", soon: true }] },
+    { name: "Reports", items: [{ label: "Coming soon", soon: true }] },
+    { name: "Utilities", items: [{ label: "Admin", screen: "admin" }] },
   ];
 
   return (
@@ -48,34 +63,40 @@ export function App() {
       <aside className="side">
         <strong className="brand">TForge</strong>
         <nav>
-          {items.map((it) => (
-            <button key={it.key} className={screen === it.key ? "side-item active" : "side-item"} onClick={() => setScreen(it.key)}>
-              {it.label}
-            </button>
-          ))}
-          <button
-            className={screen === "masters" ? "side-item active" : "side-item"}
-            onClick={() => {
-              if (screen === "masters") setMastersOpen(!mastersOpen);
-              else { setScreen("masters"); setMastersOpen(true); }
-            }}
-          >
-            Masters {mastersOpen ? "▾" : "▸"}
-          </button>
-          {mastersOpen && MASTER_TABS.map((t) => (
-            <button
-              key={t.key}
-              className={screen === "masters" && masterKey === t.key ? "side-sub active" : "side-sub"}
-              onClick={() => { setScreen("masters"); setMasterKey(t.key); }}
-            >
-              {t.title}
-            </button>
-          ))}
-          {after.map((it) => (
-            <button key={it.key} className={screen === it.key ? "side-item active" : "side-item"} onClick={() => setScreen(it.key)}>
-              {it.label}
-            </button>
-          ))}
+          {groups.map((g) => {
+            const isOpen = open[g.name] === true;
+            return (
+              <div key={g.name} className="side-group">
+                <button className="side-item side-head" onClick={() => setOpen({ ...open, [g.name]: !isOpen })}>
+                  {g.name} {isOpen ? "▾" : "▸"}
+                </button>
+                {isOpen && g.masters && MASTER_TABS.map((t) => (
+                  <button
+                    key={t.key}
+                    className={screen === "masters" && masterKey === t.key ? "side-sub active" : "side-sub"}
+                    onClick={() => { setScreen("masters"); setMasterKey(t.key); }}
+                  >
+                    {t.title}
+                  </button>
+                ))}
+                {isOpen && !g.masters && g.items.map((it) => (
+                  it.soon ? (
+                    <button key={it.label} className="side-sub soon" disabled>
+                      {it.label}
+                    </button>
+                  ) : (
+                    <button
+                      key={it.label}
+                      className={screen === it.screen ? "side-sub active" : "side-sub"}
+                      onClick={() => setScreen(it.screen as Screen)}
+                    >
+                      {it.label}
+                    </button>
+                  )
+                ))}
+              </div>
+            );
+          })}
         </nav>
         <button className="link side-out" onClick={signOut}>Sign out</button>
       </aside>

@@ -83,3 +83,8 @@ button.secondary { background: #5b6b7a; }
 .side-sub { text-align: left; background: transparent; color: #c9d8f5; border: 0; padding: 7px 10px 7px 26px; border-radius: 6px; cursor: pointer; font-size: 14px; }
 .side-sub.active { background: #1f4fa3; color: #fff; }
 .shell { align-items: flex-start; }
+
+.side-group { display: flex; flex-direction: column; gap: 2px; }
+.side-head { font-weight: 600; }
+.side-sub.soon { opacity: .5; cursor: default; }
+.side-sub.soon:disabled { background: transparent; }
