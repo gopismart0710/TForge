@@ -98,7 +98,7 @@ test("a supplier with a goods receipt cannot be deleted; it must be deactivated 
   const uom = (await db.query(`INSERT INTO uom (company_id, code) VALUES ($1,'NOS') ON CONFLICT (company_id, code) DO UPDATE SET code = EXCLUDED.code RETURNING uom_id`, [companyId])).rows[0].uom_id as string;
   const itemId = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'RM-BUSY','Busy item',$2,$3) RETURNING item_id`, [companyId, cat, uom])).rows[0].item_id as string;
   const rc = await call("POST", "/goods-receipts", adminToken, {
-    supplier_id: s.body.supplier_id, warehouse_id: rawId, fy_id: fyId, doc_date: "2026-12-14", documents: [],
+    supplier_id: s.body.supplier_id, warehouse_id: rawId, fy_id: fyId, doc_date: "2026-12-14", documents: [], rate_alert_acknowledged: true,
     lines: [{ item_id: itemId, qty: "5", unit_rate: "2" }],
   });
   assert.equal(rc.status, 201, JSON.stringify(rc.body));

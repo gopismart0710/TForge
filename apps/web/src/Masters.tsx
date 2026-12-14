@@ -143,8 +143,10 @@ function toBody(res: Resource, form: Form): Record<string, unknown> {
   return body;
 }
 
-export function Masters() {
-  const [resKey, setResKey] = useState(RESOURCES[0].key);
+export const MASTER_TABS: { key: string; title: string }[] = RESOURCES.map((r) => ({ key: r.key, title: r.title }));
+
+// The sub-screen is chosen in the sidebar, under Masters.
+export function Masters({ resKey }: { resKey: string }) {
   const res = RESOURCES.find((r) => r.key === resKey) ?? RESOURCES[0];
   const [rows, setRows] = useState<Row[]>([]);
   const [refs, setRefs] = useState<Record<string, Row[]>>({});
@@ -268,13 +270,6 @@ export function Masters() {
 
   return (
     <section>
-      <div className="row">
-        {RESOURCES.map((r) => (
-          <button key={r.key} className={r.key === resKey ? "tab active" : "tab"} onClick={() => setResKey(r.key)}>
-            {r.title}
-          </button>
-        ))}
-      </div>
 
       <div className="row">
         <h2>{res.title}</h2>

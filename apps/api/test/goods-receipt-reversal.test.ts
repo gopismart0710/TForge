@@ -38,7 +38,7 @@ async function call(method: string, path: string, tok?: string, body?: unknown) 
 async function receive(qty: string, rate: string): Promise<string> {
   const r = await call("POST", "/goods-receipts", token, {
     supplier_id: supplierId, warehouse_id: rawId, fy_id: fyId, doc_date: "2026-12-14",
-    documents: [], lines: [{ item_id: itemId, qty, unit_rate: rate }],
+    documents: [], rate_alert_acknowledged: true, lines: [{ item_id: itemId, qty, unit_rate: rate }],
   });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   return r.body.goods_receipt_id as string;

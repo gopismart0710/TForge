@@ -1819,6 +1819,38 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         if (!fyRow) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
         const fy = fyRow.fy_id as string;
         const plant = await warehouseFor(c, s.companyId, warehouse, "RAW", "warehouse_id");
+        // Controls at entry (Stage 2A): no future dates, no repeated supplier invoice, and a confirmation for a large rate change.
+        const today = (await c.query(`SELECT CURRENT_DATE::text AS d`)).rows[0].d as string;
+        if (b.doc_date > today) throw new HttpError(400, "VALIDATION", "the receipt date cannot be in the future");
+        if (supplierInvoiceDate !== null && supplierInvoiceDate > today) {
+          throw new HttpError(400, "VALIDATION", "the supplier invoice date cannot be in the future");
+        }
+        if (invoiceNo !== null) {
+          const dup = (await c.query(
+            `SELECT doc_number FROM goods_receipt WHERE company_id = $1 AND supplier_id = $2 AND lower(btrim(supplier_invoice_no)) = lower(btrim($3)) LIMIT 1`,
+            [s.companyId, supplier, invoiceNo],
+          )).rows[0];
+          if (dup) throw new HttpError(409, "DUPLICATE", `supplier invoice ${invoiceNo} was already received on ${dup.doc_number}`);
+        }
+        const alertPct = Number((await c.query(`SELECT rate_alert_pct::text AS p FROM company WHERE company_id = $1`, [s.companyId])).rows[0].p);
+        const changed: string[] = [];
+        for (const l of lines) {
+          const last = (await c.query(
+            `SELECT gl.unit_rate::text AS r FROM goods_receipt_line gl JOIN goods_receipt g ON g.goods_receipt_id = gl.goods_receipt_id
+              WHERE g.company_id = $1 AND g.supplier_id = $2 AND gl.item_id = $3 ORDER BY g.posted_at DESC, gl.line_no DESC LIMIT 1`,
+            [s.companyId, supplier, l.item_id],
+          )).rows[0];
+          const prev = last ? Number(last.r) : 0;
+          const now = Number(l.unit_rate);
+          if (prev > 0 && Math.abs(now - prev) / prev * 100 > alertPct) {
+            const code = (await c.query(`SELECT code FROM item WHERE item_id = $1`, [l.item_id])).rows[0].code as string;
+            changed.push(`${code} ${prev} → ${now}`);
+          }
+        }
+        if (changed.length > 0 && b.rate_alert_acknowledged !== true) {
+          throw new HttpError(409, "RATE_ALERT",
+            `the rate has moved more than ${alertPct}% from the last receipt from this supplier (${changed.join("; ")}). Confirm the new rate to post.`);
+        }
         for (const l of lines) await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
 
         // Every document the supplier requires must be ticked before the receipt can post.
@@ -1848,10 +1880,10 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         const total = values.reduce((acc, v) => acc.add(Dec.parse(v)), Dec.zero(MONEY_SCALE));
         await c.query(
           `INSERT INTO goods_receipt (goods_receipt_id, company_id, plant_id, fy_id, doc_number, doc_date, supplier_id, warehouse_id,
-                                      supplier_invoice_no, supplier_invoice_date, total_value, posted_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                                      supplier_invoice_no, supplier_invoice_date, total_value, posted_by, rate_alert_acknowledged)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
           [receiptId, s.companyId, plant, fy, docNo, b.doc_date, supplier, warehouse, invoiceNo, supplierInvoiceDate,
-            total.toString(), s.userId],
+            total.toString(), s.userId, changed.length > 0],
         );
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
@@ -2005,6 +2037,242 @@ const supplierDeleteRoutes: { method: string; pattern: RegExp; handler: (ctx: Ct
   },
 ];
 routes.push(...supplierDeleteRoutes);
+
+// Purchase orders (Stage 2A): draft, submit, approve by a different person with the approval matrix right, send back, cancel.
+const PO_QTY = /^\d{1,12}(\.\d{1,3})?$/;
+const PO_RATE = /^\d{1,12}(\.\d{1,4})?$/;
+const PO_ID = /^[0-9a-fA-F-]{36}$/;
+
+interface PoLine { item_id: string; uom_id: string; qty: string; rate: string }
+
+function parsePoLines(raw: unknown): PoLine[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new HttpError(400, "VALIDATION", "lines must be a non-empty list");
+  return raw.map((r, i) => {
+    const row = (typeof r === "object" && r !== null ? r : {}) as Record<string, unknown>;
+    const qty = String(row.qty ?? "");
+    const rate = String(row.rate ?? "");
+    if (!PO_QTY.test(qty) || Number(qty) <= 0) throw new HttpError(400, "VALIDATION", `line ${i + 1}: qty must be a positive number with up to 3 decimals`);
+    if (!PO_RATE.test(rate)) throw new HttpError(400, "VALIDATION", `line ${i + 1}: rate must be a number with up to 4 decimals`);
+    return { item_id: requireUuid(row.item_id, `lines[${i}].item_id`), uom_id: requireUuid(row.uom_id, `lines[${i}].uom_id`), qty, rate };
+  });
+}
+
+function poNextStep(status: string): string {
+  switch (status) {
+    case "DRAFT": return "Submit for approval";
+    case "SUBMITTED": return "Waiting for approval by a different user";
+    case "APPROVED": return "Approved. Ready to receive goods against it";
+    case "CANCELLED": return "Cancelled";
+    default: return "";
+  }
+}
+
+/** Loads a purchase order in this company, locked for the change that follows. */
+async function lockPo(c: PoolClient, companyId: string, id: string) {
+  const po = (await c.query(
+    `SELECT purchase_order_id, status, created_by, doc_number FROM purchase_order WHERE purchase_order_id = $1 AND company_id = $2 FOR UPDATE`,
+    [id, companyId],
+  )).rows[0];
+  if (!po) throw new HttpError(404, "NOT_FOUND", "purchase order not found in this company");
+  return po as { purchase_order_id: string; status: string; created_by: string | null; doc_number: string };
+}
+
+async function requireApprovalRight(c: PoolClient, userId: string, companyId: string): Promise<void> {
+  const ok = (await c.query(`SELECT approval_granted($1, $2, 'PURCHASE_ORDER') AS ok`, [userId, companyId])).rows[0].ok as boolean;
+  if (!ok) throw new HttpError(403, "APPROVAL_NOT_GRANTED", "this user has no purchase order approval right in the approval matrix");
+}
+
+async function poDetail(c: PoolClient, id: string) {
+  const head = (await c.query(
+    `SELECT po.purchase_order_id, po.doc_number, po.doc_date, po.status, po.total_value::text, po.supplier_id, po.plant_id,
+            po.fy_id, po.last_note, po.approved_at, po.submitted_at, sp.code AS supplier_code, sp.name AS supplier_name
+       FROM purchase_order po JOIN supplier sp ON sp.supplier_id = po.supplier_id WHERE po.purchase_order_id = $1`, [id],
+  )).rows[0];
+  const lines = (await c.query(
+    `SELECT line_no, item_id, uom_id, qty::text, rate::text, line_value::text FROM purchase_order_line
+      WHERE purchase_order_id = $1 ORDER BY line_no`, [id],
+  )).rows;
+  return { ...head, next_step: poNextStep(head.status), lines };
+}
+
+const purchaseOrderRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/purchase-orders$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT po.purchase_order_id, po.doc_number, po.doc_date, po.status, po.total_value::text, sp.code AS supplier_code
+           FROM purchase_order po JOIN supplier sp ON sp.supplier_id = po.supplier_id
+          WHERE po.company_id = $1 ORDER BY po.doc_date DESC, po.doc_number DESC LIMIT 200`, [s.companyId],
+      )).rows;
+      return { status: 200, body: rows.map((r) => ({ ...r, next_step: poNextStep(r.status) })) };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.VIEW");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      const owned = (await ctx.db.query(`SELECT 1 FROM purchase_order WHERE purchase_order_id = $1 AND company_id = $2`, [id, s.companyId])).rowCount;
+      if (!owned) throw new HttpError(404, "NOT_FOUND", "purchase order not found in this company");
+      const c = await ctx.db.connect();
+      try {
+        return { status: 200, body: await poDetail(c, id) };
+      } finally {
+        c.release();
+      }
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-orders$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.CREATE");
+      const b = bodyObject(ctx.body);
+      const supplier = requireUuid(b.supplier_id, "supplier_id");
+      const plant = requireUuid(b.plant_id, "plant_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      const lines = parsePoLines(b.lines);
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "supplier", "supplier_id", supplier, s.companyId, "supplier");
+        await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+        for (const l of lines) {
+          await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
+          await requireSameCompany(c, "uom", "uom_id", l.uom_id, s.companyId, "unit");
+        }
+        const fy = (await c.query(
+          `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
+          [s.companyId, b.doc_date],
+        )).rows[0];
+        if (!fy) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        let total = Dec.zero(MONEY_SCALE);
+        const values = lines.map((l) => {
+          const v = lineValue(Dec.parse(l.qty), Dec.parse(l.rate), Dec.parse("0"));
+          total = total.add(v);
+          return v;
+        });
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'PO', NULL) AS n`, [s.companyId, plant, fy.fy_id])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO purchase_order (company_id, plant_id, fy_id, doc_number, doc_date, supplier_id, status, total_value, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,'DRAFT',$7,$8) RETURNING purchase_order_id`,
+          [s.companyId, plant, fy.fy_id, docNo, b.doc_date, supplier, total.toString(), s.userId],
+        )).rows[0].purchase_order_id as string;
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          await c.query(
+            `INSERT INTO purchase_order_line (company_id, purchase_order_id, line_no, item_id, uom_id, qty, rate, line_value)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [s.companyId, id, i + 1, l.item_id, l.uom_id, l.qty, l.rate, values[i].toString()],
+          );
+        }
+        return { status: 201, body: { purchase_order_id: id, doc_number: docNo, status: "DRAFT", total_value: total.toString() } };
+      });
+    },
+  },
+  {
+    method: "PATCH",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.EDIT");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      const b = bodyObject(ctx.body);
+      const lines = parsePoLines(b.lines);
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const po = await lockPo(c, s.companyId, id);
+        if (po.status !== "DRAFT") throw new HttpError(400, "BUSINESS_RULE", `a purchase order that is ${po.status} cannot be changed; only a draft can`);
+        for (const l of lines) {
+          await requireSameCompany(c, "item", "item_id", l.item_id, s.companyId, "item");
+          await requireSameCompany(c, "uom", "uom_id", l.uom_id, s.companyId, "unit");
+        }
+        let total = Dec.zero(MONEY_SCALE);
+        const values = lines.map((l) => {
+          const v = lineValue(Dec.parse(l.qty), Dec.parse(l.rate), Dec.parse("0"));
+          total = total.add(v);
+          return v;
+        });
+        await c.query(`DELETE FROM purchase_order_line WHERE purchase_order_id = $1`, [id]);
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          await c.query(
+            `INSERT INTO purchase_order_line (company_id, purchase_order_id, line_no, item_id, uom_id, qty, rate, line_value)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [s.companyId, id, i + 1, l.item_id, l.uom_id, l.qty, l.rate, values[i].toString()],
+          );
+        }
+        await c.query(`UPDATE purchase_order SET total_value = $1, last_note = NULL WHERE purchase_order_id = $2`, [total.toString(), id]);
+        return { status: 200, body: { purchase_order_id: id, total_value: total.toString() } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}\/submit$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.CREATE");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const po = await lockPo(c, s.companyId, id);
+        if (po.status !== "DRAFT") throw new HttpError(400, "BUSINESS_RULE", `only a draft can be submitted; this one is ${po.status}`);
+        await c.query(`UPDATE purchase_order SET status = 'SUBMITTED', submitted_by = $1, submitted_at = now() WHERE purchase_order_id = $2`, [s.userId, id]);
+        return { status: 200, body: await poDetail(c, id) };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.APPROVE");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const po = await lockPo(c, s.companyId, id);
+        if (po.status !== "SUBMITTED") throw new HttpError(400, "BUSINESS_RULE", `only a submitted order can be approved; this one is ${po.status}`);
+        if (po.created_by === s.userId) throw new HttpError(400, "SAME_USER_APPROVAL", "the person who created a purchase order cannot approve it");
+        await requireApprovalRight(c, s.userId, s.companyId);
+        await c.query(`UPDATE purchase_order SET status = 'APPROVED', approved_by = $1, approved_at = now() WHERE purchase_order_id = $2`, [s.userId, id]);
+        return { status: 200, body: await poDetail(c, id) };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}\/send-back$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.APPROVE");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      const note = typeof bodyObject(ctx.body).note === "string" ? String(bodyObject(ctx.body).note).trim() : "";
+      if (note === "") throw new HttpError(400, "VALIDATION", "give the reason for sending the order back");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const po = await lockPo(c, s.companyId, id);
+        if (po.status !== "SUBMITTED") throw new HttpError(400, "BUSINESS_RULE", `only a submitted order can be sent back; this one is ${po.status}`);
+        await requireApprovalRight(c, s.userId, s.companyId);
+        await c.query(`UPDATE purchase_order SET status = 'DRAFT', last_note = $1, submitted_by = NULL, submitted_at = NULL WHERE purchase_order_id = $2`, [note, id]);
+        return { status: 200, body: await poDetail(c, id) };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/purchase-orders\/[0-9a-fA-F-]{36}\/cancel$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PURCHASE_ORDER.CREATE");
+      const id = requireUuid(path.split("/")[4], "purchase order id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const po = await lockPo(c, s.companyId, id);
+        if (po.status !== "DRAFT" && po.status !== "SUBMITTED") {
+          throw new HttpError(400, "BUSINESS_RULE", `an approved order cannot be cancelled here; this one is ${po.status}`);
+        }
+        await c.query(`UPDATE purchase_order SET status = 'CANCELLED' WHERE purchase_order_id = $1`, [id]);
+        return { status: 200, body: await poDetail(c, id) };
+      });
+    },
+  },
+];
+routes.push(...purchaseOrderRoutes);
 
 // Rename a user: display name and sign-in name (029). Changes are audited by the app_user trigger.
 const userEditRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [

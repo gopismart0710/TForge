@@ -1,6 +1,6 @@
 // Goods receipt (inward): supplier document checklist, then the receipt itself. Posting stock happens on save.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, explain, money, newKey, type Item, type Supplier, type Warehouse } from "./api";
+import { ApiError, api, explain, money, newKey, type Item, type Supplier, type Warehouse } from "./api";
 import { DOC_LABELS, type RuleSet } from "./documents";
 import { Modal } from "./Modal";
 
@@ -35,6 +35,9 @@ export function Inward() {
   const [ticked, setTicked] = useState<Record<string, boolean>>({});
   const [lines, setLines] = useState<Line[]>([emptyLine()]);
   const [error, setError] = useState<string | null>(null);
+  // A rate that moved too far needs the person to confirm it before the receipt posts.
+  const [rateAlert, setRateAlert] = useState<string | null>(null);
+  const [rateConfirmed, setRateConfirmed] = useState(false);
   const [saved, setSaved] = useState<Saved | null>(null);
   const [busy, setBusy] = useState(false);
   const key = useRef<string | null>(null);
@@ -120,6 +123,7 @@ export function Inward() {
           supplier_invoice_date: invoiceDate || undefined,
           documents: Object.keys(ticked).filter((c) => ticked[c]),
           lines,
+          rate_alert_acknowledged: rateConfirmed,
         },
         { idempotencyKey: key.current },
       );
@@ -127,9 +131,15 @@ export function Inward() {
       setSaved(r);
       setLines([emptyLine()]);
       setInvoiceNo(""); setInvoiceDate(""); setTicked({});
+      setRateAlert(null); setRateConfirmed(false);
       await loadReceipts();
     } catch (err) {
-      setError(explain(err));
+      if (err instanceof ApiError && err.code === "RATE_ALERT") {
+        setRateAlert(explain(err));
+        setRateConfirmed(false);
+      } else {
+        setError(explain(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -204,6 +214,12 @@ export function Inward() {
         </div>
 
         {error && <p className="error full" role="alert">{error}</p>}
+        {rateAlert && (
+          <div className="full warn-box" role="alert">
+            <p className="warn">{rateAlert}</p>
+            <label><input type="checkbox" checked={rateConfirmed} onChange={(e) => setRateConfirmed(e.target.checked)} /> I have checked the changed rate(s) and confirm them</label>
+          </div>
+        )}
         {saved && (
           <p className="ok full" role="status">
             Receipt {saved.doc_number} posted: value {money(saved.total_value)} taken into stock.

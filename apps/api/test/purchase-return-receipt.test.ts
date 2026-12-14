@@ -40,7 +40,7 @@ async function call(method: string, path: string, tok?: string, body?: unknown) 
 async function receive(supplier: string, item: string, qty: string, rate: string): Promise<string> {
   const r = await call("POST", "/goods-receipts", token, {
     supplier_id: supplier, warehouse_id: rawId, fy_id: fyId, doc_date: "2026-12-14",
-    documents: [], lines: [{ item_id: item, qty, unit_rate: rate }],
+    documents: [], rate_alert_acknowledged: true, lines: [{ item_id: item, qty, unit_rate: rate }],
   });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   return r.body.goods_receipt_id as string;
@@ -132,13 +132,13 @@ test("a reversed receipt takes no returns", async () => {
 test("a receipt takes its financial year from its date; a date outside every year is refused", async () => {
   const r = await call("POST", "/goods-receipts", token, {
     supplier_id: supplierId, warehouse_id: rawId, doc_date: "2030-01-01",
-    documents: [], lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
+    documents: [], rate_alert_acknowledged: true, lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
   });
   assert.equal(r.status, 400);
   assert.match(r.body.message, /no financial year covers 2030-01-01/);
   const ok = await call("POST", "/goods-receipts", token, {
     supplier_id: supplierId, warehouse_id: rawId, doc_date: "2026-12-14",
-    documents: [], lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
+    documents: [], rate_alert_acknowledged: true, lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
   });
   assert.equal(ok.status, 201, JSON.stringify(ok.body));
   assert.match(ok.body.doc_number, /^GR\/2026-27\//);
