@@ -237,6 +237,20 @@ export function Masters() {
     }
   }
 
+  // Only suppliers without transactions can be deleted; the server refuses the others.
+  async function removeRecord(row: Row) {
+    setError(null);
+    setMessage(null);
+    if (!window.confirm(`Delete ${String(row.name)}? This cannot be undone.`)) return;
+    try {
+      await api("DELETE", `/${res.path}/${String(row[res.idField])}`);
+      setMessage(`Deleted ${String(row.name)}.`);
+      await load();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
   function labelFor(f: Field, value: unknown): string {
     if (f.kind !== "ref") return String(value ?? "");
     const hit = (refs[f.source] ?? []).find((r) => r[f.idField] === value);
@@ -345,6 +359,9 @@ export function Masters() {
                   <button className="link" onClick={() => void toggleActive(row)}>
                     {row.is_active ? "Deactivate" : "Reactivate"}
                   </button>
+                )}
+                {res.key === "suppliers" && (
+                  <button className="link" onClick={() => void removeRecord(row)}>Delete</button>
                 )}
               </td>
             </tr>

@@ -45,6 +45,8 @@ interface Resource {
   fields: FieldSpec[];
   /** When set, the code is generated on create: this prefix plus a four-digit counter (030). */
   autoCode?: string;
+  /** When set, two records in the same company cannot have the same name (ignoring case and extra spaces). */
+  uniqueName?: boolean;
 }
 
 /** Company settings. Not a list resource: the company is changed through /company only. */
@@ -89,7 +91,7 @@ const resources: Resource[] = [
     ],
   },
   {
-    path: "customers", table: "customer", idColumn: "customer_id", permission: "CUSTOMER",
+    path: "customers", table: "customer", idColumn: "customer_id", permission: "CUSTOMER", uniqueName: true,
     fields: [
       { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
@@ -101,7 +103,7 @@ const resources: Resource[] = [
     ],
   },
   {
-    path: "suppliers", table: "supplier", idColumn: "supplier_id", permission: "SUPPLIER", autoCode: "V",
+    path: "suppliers", table: "supplier", idColumn: "supplier_id", permission: "SUPPLIER", autoCode: "V", uniqueName: true,
     fields: [
       { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
@@ -507,12 +509,28 @@ async function idempotentWrite(ctx: Ctx, s: Session, path: string, run: (c: Pool
   }
 }
 
+/** Refuses a name already used by another record of the same master in this company. */
+async function requireUniqueName(c: PoolClient, res: Resource, companyId: string, name: string, exceptId: string | null): Promise<void> {
+  const hit = (await c.query(
+    `SELECT code FROM ${res.table}
+      WHERE company_id = $1 AND lower(regexp_replace(btrim(name), '\\s+', ' ', 'g')) = lower(regexp_replace(btrim($2), '\\s+', ' ', 'g')) AND ($3::uuid IS NULL OR ${res.idColumn} <> $3::uuid)
+      LIMIT 1`,
+    [companyId, name, exceptId],
+  )).rows[0];
+  if (hit) {
+    throw new HttpError(409, "DUPLICATE", `a ${res.path.replace(/s$/, "")} named "${name.trim()}" already exists (code ${hit.code})`);
+  }
+}
+
 async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): Promise<Result> {
   const s = await requirePermission(ctx, `${res.permission}.EDIT`);
   return idempotentWrite(ctx, s, path, async (c) => {
     const values = await validate(c, res, s.companyId, ctx.body, true);
     const names = Object.keys(values);
     if (names.length === 0) throw new HttpError(400, "VALIDATION", "no fields to change");
+    if (res.uniqueName && typeof values.name === "string") {
+      await requireUniqueName(c, res, s.companyId, values.name, id);
+    }
     const sets = names.map((n, i) => `${n} = $${i + 1}`).join(", ");
     const updated = (await c.query(
       `UPDATE ${res.table} SET ${sets}
@@ -553,6 +571,9 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
       body = { ...input, code: await nextAutoCode(c, s.companyId, res) };
     }
     const values = await validate(c, res, s.companyId, body);
+    if (res.uniqueName && typeof values.name === "string") {
+      await requireUniqueName(c, res, s.companyId, values.name, null);
+    }
     const names = ["company_id", ...Object.keys(values)];
     const params = [s.companyId, ...Object.values(values)];
     const placeholders = names.map((_, i) => `$${i + 1}`).join(", ");
@@ -1908,6 +1929,33 @@ const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
   },
 ];
 routes.push(...bulkUserRoutes);
+
+// Delete a supplier that has no transactions (032). Suppliers with receipts or returns are deactivated instead.
+const supplierDeleteRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "DELETE",
+    pattern: /^\/api\/v1\/suppliers\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SUPPLIER.DELETE");
+      const id = requireUuid(path.split("/")[4], "supplier id");
+      return inTransaction(ctx.db, s.userId, async (c) => {
+        const row = (await c.query(`SELECT name FROM supplier WHERE supplier_id = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId])).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "supplier not found in this company");
+        const used = (await c.query(
+          `SELECT (SELECT count(*) FROM goods_receipt WHERE supplier_id = $1) + (SELECT count(*) FROM purchase_return WHERE supplier_id = $1) AS n`,
+          [id],
+        )).rows[0].n as string;
+        if (Number(used) > 0) {
+          throw new HttpError(400, "BUSINESS_RULE", "this supplier has transactions, so it cannot be deleted; deactivate it instead");
+        }
+        await c.query(`DELETE FROM supplier_document_rule WHERE supplier_id = $1`, [id]);
+        await c.query(`DELETE FROM supplier WHERE supplier_id = $1 AND company_id = $2`, [id, s.companyId]);
+        return { status: 200, body: { supplier_id: id, deleted: true } };
+      });
+    },
+  },
+];
+routes.push(...supplierDeleteRoutes);
 
 // Rename a user: display name and sign-in name (029). Changes are audited by the app_user trigger.
 const userEditRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [

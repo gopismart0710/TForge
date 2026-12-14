@@ -1,5 +1,5 @@
 -- DEVELOPMENT ONLY. Sample masters for testing on the TEST company. Never run this on a company with real records.
--- Names come from the legacy screens for testing. Every code starts with DEV- so the sample rows are easy to find.
+-- Names come from the legacy screens for testing. Supplier codes follow the V sequence; customer and item codes start with DEV-.
 -- Safe to run more than once: existing rows are left alone.
 BEGIN;
 
@@ -10,6 +10,9 @@ DECLARE
     fid uuid;
     uom_nos uuid;
     cat_raw uuid;
+    sname text;
+    vcode text;
+    ncount integer;
 BEGIN
     SELECT company_id INTO cid FROM company WHERE code = 'TEST';
     IF cid IS NULL THEN
@@ -36,13 +39,20 @@ BEGIN
     INSERT INTO warehouse (company_id, plant_id, code, kind, name) VALUES (cid, pid, 'DEV-REJ', 'REJECTED', 'DEV rejected store')
     ON CONFLICT (company_id, plant_id, code) DO NOTHING;
 
-    INSERT INTO supplier (company_id, code, name, state_code) VALUES
-        (cid, 'DEV-BESMAK', 'BESMAK COMPONENTS PVT LTD', '33'),
-        (cid, 'DEV-AVR', 'AVR ENGINEERING SERVICES', '33'),
-        (cid, 'DEV-MACRO', 'MACRO POLYMERS', '33'),
-        (cid, 'DEV-AIRON', 'AIRON ELECTRICALS', '33'),
-        (cid, 'DEV-GENCON', 'GENERAL CONNECTORS INDIA PVT.LTD', '33')
-    ON CONFLICT (company_id, code) DO NOTHING;
+    -- Suppliers take the next V code, as in production. A name that already exists is skipped.
+    FOREACH sname IN ARRAY ARRAY['BESMAK COMPONENTS PVT LTD', 'AVR ENGINEERING SERVICES', 'MACRO POLYMERS',
+                                 'AIRON ELECTRICALS', 'GENERAL CONNECTORS INDIA PVT.LTD'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM supplier WHERE company_id = cid AND lower(btrim(name)) = lower(btrim(sname))) THEN
+            LOOP
+                INSERT INTO master_code_counter (company_id, table_name, next_value) VALUES (cid, 'supplier', 2)
+                ON CONFLICT (company_id, table_name) DO UPDATE SET next_value = master_code_counter.next_value + 1
+                RETURNING next_value - 1 INTO ncount;
+                vcode := 'V' || lpad(ncount::text, 4, '0');
+                EXIT WHEN NOT EXISTS (SELECT 1 FROM supplier WHERE company_id = cid AND code = vcode);
+            END LOOP;
+            INSERT INTO supplier (company_id, code, name, state_code) VALUES (cid, vcode, sname, '33');
+        END IF;
+    END LOOP;
 
     INSERT INTO customer (company_id, code, name, state_code) VALUES
         (cid, 'DEV-PP', 'M/S PRICOL PINNACLE', '33'),
