@@ -61,7 +61,11 @@ export function App() {
   return (
     <div className="shell">
       <aside className="side">
-        <strong className="brand">TForge</strong>
+        <div className="brand-block">
+          <div className="brand"><span className="brand-t">T</span><span className="brand-name">Forge</span></div>
+          <div className="brand-rule" />
+          <div className="brand-sub">PRODUCTION ERP</div>
+        </div>
         <nav>
           {groups.map((g) => {
             const isOpen = open[g.name] === true;
@@ -99,6 +103,11 @@ export function App() {
           })}
         </nav>
         <button className="link side-out" onClick={signOut}>Sign out</button>
+        <div className="side-foot">
+          <span className="powered">POWERED BY</span>
+          <span className="tl-pill"><b>Trust</b><span>line</span></span>
+          <span className="build">build 2026-12-14</span>
+        </div>
       </aside>
       <main>
         {screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
