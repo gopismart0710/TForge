@@ -400,8 +400,11 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER"];
 const RULE_MESSAGES: Record<string, string> = {
+  REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
+  REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
+  REVERSAL_NO_LAYER: "the stock layer for this receipt was not found",
   CREDIT_LIMIT_EXCEEDED: "this order would take the customer over the credit limit; an approver with the credit override grant can override it",
   SALES_ORDER_NOT_FOUND: "no sales order with that number in this company",
   SALES_ORDER_NOT_DRAFT: "only a draft sales order can be approved",
@@ -1796,6 +1799,68 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
           `SELECT goods_receipt_id, doc_number, total_value::text FROM goods_receipt WHERE goods_receipt_id = $1`, [receiptId],
         )).rows[0];
         return { status: 201, body: { ...saved, status: "POSTED" } };
+      });
+    },
+  },
+  // Reverse a goods receipt (031). Only receipts whose goods are all still in stock can be reversed.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/goods-receipts\/[0-9a-fA-F-]{36}\/reverse$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "GOODS_RECEIPT.REVERSE");
+      const receiptId = requireUuid(path.split("/")[4], "goods receipt id");
+      const b = bodyObject(ctx.body);
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const head = (await c.query(
+          `SELECT goods_receipt_id, plant_id, fy_id, warehouse_id FROM goods_receipt WHERE goods_receipt_id = $1 AND company_id = $2`,
+          [receiptId, s.companyId],
+        )).rows[0];
+        if (!head) throw new HttpError(404, "NOT_FOUND", "goods receipt not found");
+        const done = (await c.query(`SELECT doc_number FROM goods_receipt_reversal WHERE goods_receipt_id = $1`, [receiptId])).rows[0];
+        if (done) throw new HttpError(409, "DUPLICATE", `this receipt was already reversed by ${done.doc_number}`);
+
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'GRR', NULL) AS n`, [s.companyId, head.plant_id, head.fy_id])).rows[0].n as string;
+        const reversalId = randomUUID();
+        const lines = (await c.query(
+          `SELECT goods_receipt_line_id, item_id, qty::text FROM goods_receipt_line WHERE goods_receipt_id = $1 ORDER BY line_no`,
+          [receiptId],
+        )).rows as { goods_receipt_line_id: string; item_id: string; qty: string }[];
+
+        const posted: { line: string; ledger: number; value: string }[] = [];
+        for (const l of lines) {
+          const receiptLedger = (await c.query(
+            `SELECT ledger_id FROM stock_ledger WHERE source_line_id = $1 AND movement_type = 'RECEIPT_RM'`,
+            [l.goods_receipt_line_id],
+          )).rows[0];
+          if (!receiptLedger) throw new HttpError(409, "BUSINESS_RULE", "the receipt's stock entry is missing; it cannot be reversed");
+          const reversalLine = randomUUID();
+          const ledgerId = (await c.query(
+            `SELECT post_layer_reversal($1,$2,$3,$4,$5,$6,$7,$8,gen_random_uuid(),$9)::text AS id`,
+            [s.companyId, head.plant_id, head.warehouse_id, l.item_id, l.qty, receiptLedger.ledger_id, reversalId, reversalLine, s.userId],
+          )).rows[0].id as string;
+          const value = (await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string;
+          posted.push({ line: reversalLine, ledger: Number(ledgerId), value });
+        }
+        const total = posted.reduce((acc, p) => acc.add(Dec.parse(p.value)), Dec.zero(MONEY_SCALE));
+        await c.query(
+          `INSERT INTO goods_receipt_reversal (reversal_id, company_id, goods_receipt_id, doc_number, doc_date, total_value, posted_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [reversalId, s.companyId, receiptId, docNo, b.doc_date, total.toString(), s.userId],
+        );
+        for (let i = 0; i < lines.length; i++) {
+          await c.query(
+            `INSERT INTO goods_receipt_reversal_line (reversal_line_id, reversal_id, goods_receipt_line_id, ledger_id, qty, line_value)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [posted[i].line, reversalId, lines[i].goods_receipt_line_id, posted[i].ledger, lines[i].qty, posted[i].value],
+          );
+        }
+        const saved = (await c.query(
+          `SELECT reversal_id, doc_number, total_value::text FROM goods_receipt_reversal WHERE reversal_id = $1`, [reversalId],
+        )).rows[0];
+        return { status: 201, body: { ...saved, goods_receipt_id: receiptId } };
       });
     },
   },

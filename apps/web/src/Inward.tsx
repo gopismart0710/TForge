@@ -37,6 +37,21 @@ export function Inward() {
   const [saved, setSaved] = useState<Saved | null>(null);
   const [busy, setBusy] = useState(false);
   const key = useRef<string | null>(null);
+  const [reversal, setReversal] = useState<string | null>(null);
+  const [reverseError, setReverseError] = useState<string | null>(null);
+
+  // Reverses a receipt whose goods are all still in stock. The reversal is a new numbered document; the receipt stays as it was.
+  async function reverse(r: ReceiptRow) {
+    setReversal(null); setReverseError(null);
+    const today = new Date().toLocaleDateString("en-CA");
+    try {
+      const res = await api<{ doc_number: string; total_value: string }>("POST", `/goods-receipts/${r.goods_receipt_id}/reverse`, { doc_date: today });
+      setReversal(`Receipt ${r.doc_number} reversed by ${res.doc_number}: value ${money(res.total_value)} taken out of stock.`);
+      await loadReceipts();
+    } catch (err) {
+      setReverseError(explain(err));
+    }
+  }
 
   async function loadReceipts() {
     setReceipts(await api<ReceiptRow[]>("GET", "/goods-receipts"));
@@ -203,11 +218,13 @@ export function Inward() {
       </form>
 
       <h2>Receipts</h2>
+      {reversal && <p className="ok" role="status">{reversal}</p>}
+      {reverseError && <p className="error" role="alert">{reverseError}</p>}
       {receipts.length === 0 ? (
         <p className="muted">No receipts yet.</p>
       ) : (
         <table>
-          <thead><tr><th>Number</th><th>Date</th><th>Supplier</th><th>Supplier invoice</th><th className="num">Value</th></tr></thead>
+          <thead><tr><th>Number</th><th>Date</th><th>Supplier</th><th>Supplier invoice</th><th className="num">Value</th><th /></tr></thead>
           <tbody>
             {receipts.map((r) => (
               <tr key={r.goods_receipt_id}>
@@ -216,6 +233,7 @@ export function Inward() {
                 <td>{r.supplier_code}</td>
                 <td>{r.supplier_invoice_no ?? ""}</td>
                 <td className="num">{money(r.total_value)}</td>
+                <td><button type="button" className="link" onClick={() => void reverse(r)}>Reverse</button></td>
               </tr>
             ))}
           </tbody>
