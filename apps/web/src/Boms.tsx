@@ -8,8 +8,9 @@ interface BomRow { bom_id: string; parent_code: string; latest_revision: number 
 interface Version { bom_version_id: string; revision: number; status: string; approved_at: string | null }
 interface Line {
   component_item_id: string; qty_per_unit: string; uom_id: string;
-  scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean;
+  scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean; operation_id?: string | null;
 }
+interface Operation { operation_id: string; code: string; name: string; is_active?: boolean }
 interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[] }
 interface Item { item_id: string; code: string; description: string; is_active?: boolean }
 interface Uom { uom_id: string; code: string }
@@ -21,6 +22,7 @@ export function Boms() {
   const [boms, setBoms] = useState<BomRow[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [uoms, setUoms] = useState<Uom[]>([]);
+  const [operations, setOperations] = useState<Operation[]>([]);
   const [bomId, setBomId] = useState<string | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
   const [detail, setDetail] = useState<VersionDetail | null>(null);
@@ -34,6 +36,7 @@ export function Boms() {
       setBoms(await api<BomRow[]>("GET", "/boms"));
       setItems(await api<Item[]>("GET", "/items"));
       setUoms(await api<Uom[]>("GET", "/uoms"));
+      setOperations((await api<Operation[]>("GET", "/operations")).filter((o) => o.is_active !== false));
     } catch (err) { setError(explain(err)); }
   }
   useEffect(() => { void loadLists(); }, []);
@@ -141,7 +144,7 @@ export function Boms() {
         <div className="card">
           <h3>Revision {detail.revision}: {detail.status}</h3>
           <table>
-            <thead><tr><th>Component</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
+            <thead><tr><th>Component</th><th>Operation</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
             <tbody>
               {lines.map((l, i) => (
                 <tr key={i}>
@@ -150,6 +153,11 @@ export function Boms() {
                       <option value="">-</option>
                       {items.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
                     </select>) : itemName(l.component_item_id)}</td>
+                  <td>{editable ? (
+                    <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
+                      <option value="">None</option>
+                      {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
+                    </select>) : (operations.find((o) => o.operation_id === l.operation_id)?.code ?? "")}</td>
                   <td>{editable ? <input value={l.qty_per_unit} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} /> : l.qty_per_unit}</td>
                   <td>{editable ? (
                     <select value={l.uom_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>
@@ -185,6 +193,10 @@ export function Boms() {
             <select value={l.component_item_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
               <option value="">Component</option>
               {items.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+            </select>
+            <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
+              <option value="">No operation</option>
+              {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
             </select>
             <input value={l.qty_per_unit} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} />
             <select value={l.uom_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>

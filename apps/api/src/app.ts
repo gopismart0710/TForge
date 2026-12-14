@@ -115,6 +115,14 @@ const resources: Resource[] = [
     ],
   },
   {
+    path: "operations", table: "operation", idColumn: "operation_id", permission: "OPERATION", uniqueName: true,
+    fields: [
+      { name: "is_active", kind: "bool" },
+      { name: "code", kind: "text", required: true },
+      { name: "name", kind: "text", required: true },
+    ],
+  },
+  {
     path: "uoms", table: "uom", idColumn: "uom_id", permission: "UOM",
     fields: [
       { name: "is_active", kind: "bool" },
@@ -327,6 +335,7 @@ interface ComponentRow {
   scrap_pct: number;
   process_loss_pct: number;
   reserve_at_release: boolean;
+  operation_id: string | null;
 }
 
 /** Checks the component lines of a BOM version. Every item and unit must exist, be active and belong to the company. */
@@ -357,6 +366,12 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
     if (row.reserve_at_release !== undefined && typeof row.reserve_at_release !== "boolean") {
       throw new HttpError(400, "VALIDATION", `${where}.reserve_at_release must be true or false`);
     }
+    let operation: string | null = null;
+    if (row.operation_id !== undefined && row.operation_id !== null && row.operation_id !== "") {
+      operation = requireUuid(row.operation_id, `${where}.operation_id`);
+      const opOk = (await c.query(`SELECT 1 FROM operation WHERE operation_id = $1 AND company_id = $2 AND is_active`, [operation, company])).rowCount;
+      if (!opOk) throw new HttpError(400, "REFERENCE", `${where}.operation_id does not exist, or is deactivated, in this company`);
+    }
     const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id = $1 AND company_id = $2 AND is_active`, [item, company])).rowCount;
     const uomOk = (await c.query(`SELECT 1 FROM uom WHERE uom_id = $1 AND company_id = $2 AND is_active`, [uom, company])).rowCount;
     if (!itemOk) throw new HttpError(400, "REFERENCE", `${where}.component_item_id does not exist, or is deactivated, in this company`);
@@ -369,6 +384,7 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
       scrap_pct: pct(row.scrap_pct, "scrap_pct"),
       process_loss_pct: pct(row.process_loss_pct, "process_loss_pct"),
       reserve_at_release: row.reserve_at_release === undefined ? true : (row.reserve_at_release as boolean),
+      operation_id: operation,
     });
   }
   return out;
@@ -377,9 +393,9 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
 async function insertComponents(c: PoolClient, version: string, rows: ComponentRow[]): Promise<void> {
   for (const r of rows) {
     await c.query(
-      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release],
+      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release, operation_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release, r.operation_id],
     );
   }
 }
@@ -394,7 +410,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   )).rows[0];
   if (!head) return null;
   const components = (await c.query(
-    `SELECT line_no, component_item_id, qty_per_unit::text AS qty_per_unit, uom_id,
+    `SELECT line_no, component_item_id, qty_per_unit::text AS qty_per_unit, uom_id, operation_id,
             scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release
        FROM bom_component WHERE bom_version_id = $1 ORDER BY line_no`,
     [version],

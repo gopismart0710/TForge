@@ -34,6 +34,14 @@ const RESOURCES: Resource[] = [
     ],
   },
   {
+    key: "operations", title: "Operations", path: "operations", idField: "operation_id",
+    fields: [
+      { name: "code", label: "Code", kind: "text", required: true },
+      { name: "name", label: "Name", kind: "text", required: true },
+      { name: "is_active", label: "Active", kind: "bool" },
+    ],
+  },
+  {
     key: "item-categories", title: "Item categories", path: "item-categories", idField: "category_id",
     fields: [
       { name: "code", label: "Code", kind: "text", required: true },
