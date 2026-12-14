@@ -24,7 +24,7 @@ async function call(method: string, path: string, token?: string, body?: unknown
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (token) headers.authorization = `Bearer ${token}`;
-  if (method === "POST" && !path.startsWith("/auth/")) headers["idempotency-key"] = randomUUID();
+  if ((method === "POST" || method === "PATCH") && !path.startsWith("/auth/")) headers["idempotency-key"] = randomUUID();
   const res = await fetch(`${base}${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : null };
@@ -45,7 +45,7 @@ before(async () => {
     const id = (await db.query(`INSERT INTO app_user (company_id, username, display_name, password_hash) VALUES ($1,$2,$2,$3) RETURNING user_id`, [companyId, username, hash])).rows[0].user_id as string;
     await db.query(`INSERT INTO user_role_plant (user_id, role_id, plant_id) VALUES ($1,$2,$3)`, [id, roleId, plantId]);
   };
-  await mk("admin", await role("ADM", ["USER.CREATE", "APPROVAL.VIEW"]));
+  await mk("admin", await role("ADM", ["USER.CREATE", "USER.EDIT", "APPROVAL.VIEW"]));
   await mk("clerk", await role("CLK", ["APPROVAL.VIEW"]));
 
   server = createApp(db);
@@ -85,4 +85,19 @@ test("bad ranges and names are refused; a user without the create right cannot c
   assert.equal((await call("POST", "/users/bulk", adminToken, { prefix: "User", from: 1, to: 60 })).status, 400);
   assert.equal((await call("POST", "/users/bulk", adminToken, { prefix: "U$er", from: 1, to: 2 })).status, 400);
   assert.equal((await call("POST", "/users/bulk", clerkToken, { prefix: "Temp", from: 1, to: 2 })).status, 403);
+});
+
+test("an administrator renames a user; the sign-in name must stay unique; the change is audited", async () => {
+  const id = (await db.query(`SELECT user_id FROM app_user WHERE company_id = $1 AND username = 'user2'`, [companyId])).rows[0].user_id as string;
+  const ok = await call("PATCH", `/users/${id}`, adminToken, { display_name: "Ravi Kumar", username: "ravi" });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.username, "ravi");
+  assert.equal(ok.body.display_name, "Ravi Kumar");
+  const clash = await call("PATCH", `/users/${id}`, adminToken, { username: "user3" });
+  assert.equal(clash.status, 409);
+  assert.equal((await call("PATCH", `/users/${id}`, adminToken, { username: "x" })).status, 400);
+  assert.equal((await call("PATCH", `/users/${id}`, adminToken, {})).status, 400);
+  assert.equal((await call("PATCH", `/users/${id}`, clerkToken, { display_name: "Nope" })).status, 403);
+  const audit = (await db.query(`SELECT count(*)::int AS n FROM audit_log WHERE entity_type = 'app_user' AND entity_id = $1 AND action = 'UPDATE'`, [id])).rows[0].n;
+  assert.ok(audit >= 1, "the rename is in the audit trail");
 });

@@ -1815,6 +1815,51 @@ const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 ];
 routes.push(...bulkUserRoutes);
 
+// Rename a user: display name and sign-in name (029). Changes are audited by the app_user trigger.
+const userEditRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
+  {
+    method: "PATCH",
+    pattern: /^\/api\/v1\/users\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "USER.EDIT");
+      const id = requireUuid(path.split("/")[4], "user id");
+      const b = bodyObject(ctx.body);
+      const patch: { display_name?: string; username?: string } = {};
+      if (b.display_name !== undefined) {
+        if (typeof b.display_name !== "string" || b.display_name.trim() === "" || b.display_name.length > 60) {
+          throw new HttpError(400, "VALIDATION", "display name must be 1 to 60 characters");
+        }
+        patch.display_name = b.display_name.trim();
+      }
+      if (b.username !== undefined) {
+        if (typeof b.username !== "string" || !/^[A-Za-z0-9._-]{3,30}$/.test(b.username)) {
+          throw new HttpError(400, "VALIDATION", "sign-in name must be 3 to 30 letters, digits, dots, dashes or underscores");
+        }
+        patch.username = b.username;
+      }
+      if (patch.display_name === undefined && patch.username === undefined) {
+        throw new HttpError(400, "VALIDATION", "nothing to change");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const cur = (await c.query(`SELECT username FROM app_user WHERE user_id = $1 AND company_id = $2`, [id, s.companyId])).rows[0];
+        if (!cur) throw new HttpError(404, "NOT_FOUND", "user not found");
+        if (patch.username !== undefined && patch.username !== cur.username) {
+          const taken = (await c.query(`SELECT 1 FROM app_user WHERE company_id = $1 AND username = $2`, [s.companyId, patch.username])).rowCount;
+          if (taken) throw new HttpError(409, "DUPLICATE", `the sign-in name ${patch.username} is already used in this company`);
+        }
+        await c.query(
+          `UPDATE app_user SET display_name = COALESCE($3, display_name), username = COALESCE($4, username)
+            WHERE user_id = $1 AND company_id = $2`,
+          [id, s.companyId, patch.display_name ?? null, patch.username ?? null],
+        );
+        const row = (await c.query(`SELECT user_id, username, display_name FROM app_user WHERE user_id = $1`, [id])).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
+];
+routes.push(...userEditRoutes);
+
 function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
     throw new HttpError(400, "VALIDATION", "an order needs between 1 and 50 lines");

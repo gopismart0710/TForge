@@ -122,6 +122,31 @@ export function Admin() {
   }
 
   const [bulk, setBulk] = useState({ prefix: "User", from: "1", to: "15" });
+  const [renaming, setRenaming] = useState<AppUser | null>(null);
+  const [rename, setRename] = useState({ display_name: "", username: "" });
+
+  function startRename(u: AppUser) {
+    setError(null); setMessage(null);
+    setRenaming(u);
+    setRename({ display_name: u.display_name, username: u.username });
+  }
+
+  async function saveRename(e: React.FormEvent) {
+    e.preventDefault();
+    if (!renaming) return;
+    setError(null); setMessage(null);
+    try {
+      await api("PATCH", `/users/${renaming.user_id}`, {
+        display_name: rename.display_name,
+        username: rename.username,
+      });
+      setMessage(`Saved. ${rename.username} is now the sign-in name, and ${rename.display_name} the display name.`);
+      setRenaming(null);
+      await loadApprovals();
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
 
   async function createUsers(e: React.FormEvent) {
     e.preventDefault();
@@ -262,6 +287,37 @@ export function Admin() {
         <p className="full muted">Creates users such as "User 1" to "User 15", with sign-in names user1 to user15. They cannot sign in until each sets a password (Forgot password, then a code from this screen).</p>
         <div className="full actions"><button type="submit">Create users</button></div>
       </form>
+
+      {renaming && (
+        <form className="card grid" onSubmit={saveRename}>
+          <h3 className="full">Change user {renaming.username}</h3>
+          <label>Display name
+            <input value={rename.display_name} maxLength={60} required onChange={(e) => setRename({ ...rename, display_name: e.target.value })} />
+          </label>
+          <label>Sign-in name
+            <input value={rename.username} minLength={3} maxLength={30} required onChange={(e) => setRename({ ...rename, username: e.target.value })} />
+          </label>
+          <p className="full muted">The sign-in name is what the person types at sign-in. Changes are recorded in the audit trail.</p>
+          <div className="full actions">
+            <button type="submit">Save</button>
+            <button type="button" className="link" onClick={() => setRenaming(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
+
+      <h2>Users</h2>
+      <table>
+        <thead><tr><th>Sign-in name</th><th>Display name</th><th /></tr></thead>
+        <tbody>
+          {users.map((u) => (
+            <tr key={u.user_id}>
+              <td>{u.username}</td><td>{u.display_name}</td>
+              <td><button type="button" className="link" onClick={() => startRename(u)}>Change names</button></td>
+            </tr>
+          ))}
+          {users.length === 0 && <tr><td colSpan={3}>No users to show.</td></tr>}
+        </tbody>
+      </table>
 
       <h2>Approval rights</h2>
       <p>Tick the approvals each user may give. A user cannot approve a document they created. Credit limit override is a separate right.</p>
