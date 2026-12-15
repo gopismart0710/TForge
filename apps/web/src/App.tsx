@@ -5,6 +5,7 @@ import { Inspections } from "./Inspections";
 import { PurchaseReturns } from "./PurchaseReturns";
 import { Jobs } from "./Jobs";
 import { StockMoves } from "./StockMoves";
+import { JobCost } from "./JobCost";
 import { Masters, MASTER_TABS } from "./Masters";
 import { Admin } from "./Admin";
 import { Boms } from "./Boms";
@@ -12,7 +13,7 @@ import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
 import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
+type Screen = "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -60,6 +61,7 @@ export function App() {
     ] },
     { name: "Production", items: [
       { label: "Shop floor", screen: "jobs" },
+      { label: "Job cost report", screen: "job-cost" },
       { label: "BOMs", screen: "boms" },
     ] },
     { name: "HR and payroll", items: [{ label: "Coming soon", soon: true }] },
@@ -121,7 +123,7 @@ export function App() {
       </aside>
       <main>
         {screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
+          : screen === "jobs" ? <Jobs /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
       </main>

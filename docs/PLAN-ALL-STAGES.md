@@ -97,6 +97,11 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - Reconciliation: stock on hand against the stock ledger, and value against the costing layers. Shows Clean when both agree. Run on demand ("Run check now"). The daily automatic run is not yet scheduled.
 - Open: the daily run needs a scheduled task; count drafts cannot be edited; batch and serial numbers are not checked on counts.
 
+**5C (built, awaiting client test, 2026-12-15): job cost report.**
+- Job cost report (Production > Job cost report): one row per job with finished quantity, material issued, returned, consumed and at shop floor, finished value, and material cost per finished unit. Click a job to see the cost by operation.
+- Same figures as the single-job cost endpoint (checked by test). Cost by operation adds back to the job total; material not tied to an operation shows on its own row.
+- Open: material cost only. Labour and machine cost need rates per operation, not yet modelled. Report has no date filter yet.
+
 - **To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
 
 

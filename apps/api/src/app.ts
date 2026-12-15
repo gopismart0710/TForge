@@ -2081,6 +2081,66 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         material_consumed: cost.consumed, material_at_shop_floor: cost.at_shop_floor, finished_goods_value: finished } };
     },
   },
+  // Stage 5C: job cost report across jobs. Same figures as /job-cards/{id}/cost, one row per job.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cost-report$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT x.*, CASE WHEN x.finished_qty::numeric > 0
+                  THEN (x.material_consumed::numeric / x.finished_qty::numeric)::numeric(18,2)::text END AS material_cost_per_finished_unit
+           FROM (
+         SELECT j.job_card_id, j.doc_number, po.doc_number AS production_order, i.code AS item_code, i.description AS item_description,
+                j.qty::text AS job_qty, j.status,
+                COALESCE((SELECT SUM(l.qty_in) FROM stock_ledger l
+                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::text AS finished_qty,
+                COALESCE((SELECT SUM(m.issued_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_issued,
+                COALESCE((SELECT SUM(m.returned_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_returned,
+                COALESCE((SELECT SUM(m.consumed_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_consumed,
+                COALESCE((SELECT SUM(m.issued_value - m.returned_value - m.consumed_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_at_shop_floor,
+                COALESCE((SELECT SUM(l.value_amount) FROM stock_ledger l
+                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::numeric(18,2)::text AS finished_goods_value
+           FROM job_card j
+           JOIN production_order po ON po.production_order_id = j.production_order_id
+           JOIN item i ON i.item_id = po.item_id
+          WHERE j.company_id = $1
+         ) x
+          ORDER BY x.doc_number`, [s.companyId])).rows;
+      // material_cost_per_finished_unit = material consumed / finished quantity; blank until something is finished.
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operation-costs$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+      if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      // Material cost grouped by the operation it was issued or consumed in. Materials with no operation are shown on their own row.
+      const rows = (await ctx.db.query(
+        `SELECT m.operation_id, o.code AS operation_code, o.name AS operation_name, jo.seq_no,
+                COALESCE(SUM(m.issued_value),0)::numeric(18,2)::text AS material_issued,
+                COALESCE(SUM(m.returned_value),0)::numeric(18,2)::text AS material_returned,
+                COALESCE(SUM(m.consumed_value),0)::numeric(18,2)::text AS material_consumed,
+                COALESCE(SUM(m.issued_value - m.returned_value - m.consumed_value),0)::numeric(18,2)::text AS material_at_shop_floor
+           FROM job_card_material m
+           LEFT JOIN operation o ON o.operation_id = m.operation_id
+           LEFT JOIN job_card_operation jo ON jo.job_card_id = m.job_card_id AND jo.operation_id = m.operation_id
+          WHERE m.job_card_id = $1
+          GROUP BY m.operation_id, o.code, o.name, jo.seq_no
+          ORDER BY jo.seq_no NULLS LAST, o.code NULLS LAST`, [jobId])).rows;
+      const total = (await ctx.db.query(
+        `SELECT COALESCE(SUM(issued_value),0)::numeric(18,2)::text AS material_issued,
+                COALESCE(SUM(returned_value),0)::numeric(18,2)::text AS material_returned,
+                COALESCE(SUM(consumed_value),0)::numeric(18,2)::text AS material_consumed,
+                COALESCE(SUM(issued_value - returned_value - consumed_value),0)::numeric(18,2)::text AS material_at_shop_floor
+           FROM job_card_material WHERE job_card_id = $1`, [jobId])).rows[0];
+      return { status: 200, body: { job_card_id: jobId, operations: rows, total } };
+    },
+  },
 ];
 routes.push(...purchaseRoutes);
 // Sales orders and receipts (Stage 2). Line values are computed with the shared calc package, then stored (gap G7).
