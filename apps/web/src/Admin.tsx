@@ -11,6 +11,7 @@ interface Company {
   rounding_mode: string;
   valuation_method: string;
   tracking_mode: string;
+  use_warehouses: boolean;
 }
 interface Seq {
   plant_id: string; plant_code: string; fy_id: string; fy_code: string;
@@ -221,6 +222,9 @@ export function Admin() {
               <option value="SERIAL">Serial tracking</option><option value="BOTH">Batch and serial</option>
             </select>
             <small>Items can be flagged for batch or serial tracking only where the company allows it.</small></label>
+          <label className="field"><span>Warehouses</span>
+            <input type="checkbox" checked={company.use_warehouses} onChange={(e) => setCompany({ ...company, use_warehouses: e.target.checked })} />
+            <small>Turn off for clients who keep stock by plant only. Each plant then uses one default warehouse per kind. Refresh the page after changing this.</small></label>
           <button type="submit">Save company</button>
         </form>
       )}

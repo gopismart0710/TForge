@@ -62,8 +62,25 @@ const companyResource: Resource = {
     { name: "rounding_mode", kind: "enum", values: ["PAISE", "RUPEE"] },
     { name: "valuation_method", kind: "enum", values: ["FIFO", "WEIGHTED_AVG"] },
     { name: "tracking_mode", kind: "enum", values: ["NONE", "BATCH", "SERIAL", "BOTH"] },
+    { name: "use_warehouses", kind: "bool" },
   ],
 };
+
+/** With warehouses switched off, each active plant holds one default warehouse per kind (DEF-RAW, DEF-WIP ...). Safe to repeat. */
+async function ensureDefaultWarehouses(c: PoolClient, companyId: string): Promise<void> {
+  await c.query(
+    `INSERT INTO warehouse (company_id, plant_id, code, kind, name)
+     SELECT p.company_id, p.plant_id, 'DEF-' || k, k, 'Default ' || lower(k)
+       FROM plant p CROSS JOIN unnest(ARRAY['RAW','PRODUCTION','WIP','FINISHED','REJECTED','SCRAP','VENDOR']::text[]) AS k
+      WHERE p.company_id = $1 AND p.is_active
+     ON CONFLICT (company_id, plant_id, code) DO NOTHING`,
+    [companyId],
+  );
+}
+
+async function warehousesOff(c: PoolClient, companyId: string): Promise<boolean> {
+  return (await c.query(`SELECT NOT use_warehouses AS off FROM company WHERE company_id = $1`, [companyId])).rows[0]?.off === true;
+}
 
 const resources: Resource[] = [
   {
@@ -601,6 +618,7 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
        RETURNING ${columnList({ ...res, fields: res.fields.filter((f) => f.name in values) })}`,
       params,
     )).rows[0];
+    if (res.table === "plant" && (await warehousesOff(c, s.companyId))) await ensureDefaultWarehouses(c, s.companyId);
     return { status: 201, body: created };
   });
 }
@@ -724,7 +742,14 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     pattern: /^\/api\/v1\/company$/,
     handler: async (ctx, path) => {
       const s = requireSession(ctx);
-      return updateRecord(ctx, companyResource, path, s.companyId);
+      const result = await updateRecord(ctx, companyResource, path, s.companyId);
+      const client = await ctx.db.connect();
+      try {
+        if (await warehousesOff(client, s.companyId)) await ensureDefaultWarehouses(client, s.companyId);
+      } finally {
+        client.release();
+      }
+      return result;
     },
   },
   // Document numbering. Each (plant, financial year, document type) has one sequence.

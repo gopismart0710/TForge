@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, session } from "./api";
 import { Login } from "./Login";
 import { Inspections } from "./Inspections";
@@ -18,6 +18,12 @@ export function App() {
   const [screen, setScreen] = useState<Screen>("inspections");
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [masterKey, setMasterKey] = useState(MASTER_TABS[0].key);
+  // Warehouses are hidden for companies that switch them off (Admin → company). Loaded at sign-in.
+  const [useWarehouses, setUseWarehouses] = useState(true);
+  useEffect(() => {
+    if (!signedIn) return;
+    api<{ use_warehouses: boolean }>("GET", "/company").then((c) => setUseWarehouses(c.use_warehouses)).catch(() => setUseWarehouses(true));
+  }, [signedIn]);
 
   if (!signedIn) {
     return <Login onSignedIn={() => setSignedIn(true)} />;
@@ -76,7 +82,7 @@ export function App() {
                 <button className="side-item side-head" onClick={() => setOpen({ ...open, [g.name]: !isOpen })}>
                   {g.name} {isOpen ? "▾" : "▸"}
                 </button>
-                {isOpen && g.masters && MASTER_TABS.map((t) => (
+                {isOpen && g.masters && MASTER_TABS.filter((t) => useWarehouses || t.key !== "warehouses").map((t) => (
                   <button
                     key={t.key}
                     className={screen === "masters" && masterKey === t.key ? "side-sub active" : "side-sub"}
