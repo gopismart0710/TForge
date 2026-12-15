@@ -418,7 +418,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT"];
 const RULE_MESSAGES: Record<string, string> = {
   REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
   REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
@@ -1342,6 +1342,87 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const value = (await c.query(`SELECT post_shop_return($1,$2,$3,$4,$5,$6)::text AS v`,
           [jobId, wip, raw, item, qty, s.userId])).rows[0].v as string;
         return { status: 201, body: { job_card_id: jobId, item_id: item, qty, returned_value: value } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/production-orders$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT po.production_order_id, po.doc_number, po.doc_date::text, po.plant_id, po.bom_version_id, po.status,
+                i.code AS item_code, i.description AS item_description,
+                po.planned_qty::text, po.produced_qty::text,
+                (planned_qty - COALESCE((SELECT sum(jc.qty) FROM job_card jc WHERE jc.production_order_id = po.production_order_id), 0))::text AS unplanned_qty
+           FROM production_order po JOIN item i ON i.item_id = po.item_id
+          WHERE po.company_id = $1 ORDER BY po.doc_date DESC, po.doc_number DESC`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/production-orders$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const b = bodyObject(ctx.body);
+      const bomVersion = requireUuid(b.bom_version_id, "bom_version_id");
+      const plant = requireUuid(b.plant_id, "plant_id");
+      const qty = requireQty(b.qty, "qty");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) {
+        throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      }
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const bv = (await c.query(
+          `SELECT bv.status, bh.parent_item_id FROM bom_version bv JOIN bom_header bh USING (bom_id)
+            WHERE bv.bom_version_id = $1 AND bh.company_id = $2`, [bomVersion, s.companyId])).rows[0];
+        if (!bv) throw new HttpError(400, "REFERENCE", "BOM version does not exist in this company");
+        if (bv.status !== "APPROVED") throw new HttpError(400, "BUSINESS_RULE", "a production order needs an approved BOM version");
+        await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+        const fy = (await c.query(
+          `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
+          [s.companyId, b.doc_date])).rows[0];
+        if (!fy) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'PRD', NULL) AS n`, [s.companyId, plant, fy.fy_id])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9) RETURNING production_order_id`,
+          [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId])).rows[0].production_order_id as string;
+        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED" } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const b = bodyObject(ctx.body);
+      const po = requireUuid(b.production_order_id, "production_order_id");
+      const qty = requireQty(b.qty, "qty");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const order = (await c.query(
+          `SELECT po.production_order_id, po.plant_id, po.fy_id, po.bom_version_id, po.status, po.planned_qty,
+                  COALESCE((SELECT sum(jc.qty) FROM job_card jc WHERE jc.production_order_id = po.production_order_id), 0) AS cut_qty
+             FROM production_order po WHERE po.production_order_id = $1 AND po.company_id = $2 FOR UPDATE`,
+          [po, s.companyId])).rows[0];
+        if (!order) throw new HttpError(404, "NOT_FOUND", "production order not found");
+        if (order.status !== "APPROVED") throw new HttpError(400, "BUSINESS_RULE", `a job card can only be cut from an approved production order (this one is ${order.status})`);
+        const left = Number(order.planned_qty) - Number(order.cut_qty);
+        if (Number(qty) > left) throw new HttpError(400, "OVER_PLANNED", `only ${left} units are left to cut on this production order`);
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'JC', NULL) AS n`, [s.companyId, order.plant_id, order.fy_id])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO job_card (company_id, plant_id, fy_id, doc_number, production_order_id, bom_version_id, qty, pending_qty, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$7,'DRAFT') RETURNING job_card_id`,
+          [s.companyId, order.plant_id, order.fy_id, docNo, po, order.bom_version_id, qty])).rows[0].job_card_id as string;
+        const mats = await c.query(
+          `INSERT INTO job_card_material (job_card_id, component_item_id, uom_id, qty_per_unit, required_qty)
+           SELECT $1, bc.component_item_id, bc.uom_id, bc.qty_per_unit,
+                  round(bc.qty_per_unit * $2::numeric * (1 + bc.scrap_pct / 100), 3)
+             FROM bom_component bc WHERE bc.bom_version_id = $3`,
+          [id, qty, order.bom_version_id]);
+        if (mats.rowCount === 0) throw new HttpError(400, "BUSINESS_RULE", "the BOM has no components; add them before cutting a job card");
+        return { status: 201, body: { job_card_id: id, doc_number: docNo, status: "DRAFT", qty, material_lines: mats.rowCount } };
       });
     },
   },

@@ -348,6 +348,7 @@ export function SalesOrders() {
               <input value={custPo} onChange={(e) => setCustPo(e.target.value)} />
             </label>
             <div className="full">
+              <div className="row row-head"><span>Item</span><span>Qty</span><span>Rate</span><span>Disc %</span><span>GST %</span></div>
               {lines.map((l, i) => (
                 <div key={i} className="row">
                   <select value={l.item_id} onChange={(e) => setLine(i, { item_id: e.target.value })} required>

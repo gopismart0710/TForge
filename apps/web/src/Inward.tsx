@@ -227,6 +227,7 @@ export function Inward() {
 
         <div className="full">
           <strong>Items received</strong>
+          <div className="table-scroll">
           <table>
             <thead><tr><th>Item</th><th className="num">Qty received</th><th className="num">Rate</th><th></th></tr></thead>
             <tbody>
@@ -245,6 +246,7 @@ export function Inward() {
               ))}
             </tbody>
           </table>
+          </div>
           <button type="button" className="secondary" onClick={() => setLines([...lines, emptyLine()])} disabled={lines.length >= 50}>Add line</button>
         </div>
 

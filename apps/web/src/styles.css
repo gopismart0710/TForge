@@ -99,3 +99,12 @@ button.secondary { background: #5b6b7a; }
 .side-head { font-weight: 600; }
 .side-sub.soon { opacity: .5; cursor: default; }
 .side-sub.soon:disabled { background: transparent; }
+
+/* Layout fixes: wide tables and line rows stay inside the dialog; line fields have column headings. */
+.grid > * { min-width: 0; }
+.table-scroll { overflow-x: auto; min-width: 0; }
+table input, table select { width: 100%; min-width: 0; box-sizing: border-box; }
+.row { display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 8px; margin-bottom: 8px; align-items: center; }
+.row input, .row select { width: 100%; min-width: 0; box-sizing: border-box; }
+.row-head { font-size: 12px; font-weight: 600; color: #5b6b7c; margin-bottom: 4px; }
+.row-head span { min-width: 0; }

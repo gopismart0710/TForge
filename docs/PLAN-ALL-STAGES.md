@@ -70,6 +70,10 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - Every unit that reaches an operation must be good, rejected or scrapped before the operation finishes.
 - Decided: WIP stays one store per job; per-operation quantity is enough (no separate stock per operation). Recorded by Gobinath, 2026-12-14.
 
+**Shop floor entry (built, awaiting client test, 2026-12-15):** production orders are created from an approved BOM version (plant, order date, quantity; status APPROVED, no approval step yet). Job cards are cut from a production order: quantity may not exceed what is not yet cut, and materials are copied from the BOM with required quantity = qty per unit x quantity x (1 + scrap %). The job card starts as a draft and is released from the Shop floor.
+
+**Layout fixes (built, awaiting client test, 2026-12-15):** Goods receipt "Items received" table scrolls inside the dialog instead of running past its edge. Sales order lines have column headings (Item, Qty, Rate, Disc %, GST %). Grid children can shrink so wide content no longer pushes out of the dialog.
+
 **Part 2c (built, awaiting client test):** sub-contract operations. Decided by Gobinath, 2026-12-15: only the material is charged to the job (no vendor processing charge), and material stays in the vendor store until it is used or returned, so the job's material at the vendor is always known.
 - Vendor issue: material sent from RAW to a VENDOR store against a running sub-contract operation. It stays on the job's books.
 - Vendor return: unused material back from the vendor to RAW (cannot exceed what is at the vendor).

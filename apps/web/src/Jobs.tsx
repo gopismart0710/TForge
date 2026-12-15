@@ -33,6 +33,20 @@ interface OpRow {
   in_qty: string;
   in_process_qty: string;
 }
+interface OrderRow {
+  production_order_id: string;
+  doc_number: string;
+  doc_date: string;
+  status: string;
+  item_code: string;
+  item_description: string;
+  planned_qty: string;
+  produced_qty: string;
+  unplanned_qty: string;
+}
+interface BomHead { bom_id: string; parent_code: string; approved_revision: number | null }
+interface BomVersion { bom_version_id: string; revision: number; status: string }
+interface PlantOpt { plant_id: string; code: string; name: string }
 const QTY = /^\d+(\.\d{1,3})?$/;
 const ENTRIES = ["START", "PAUSE", "RESUME", "COMPLETE"] as const;
 
@@ -59,6 +73,16 @@ export function Jobs() {
   const [ops, setOps] = useState<OpRow[]>([]);
   const [opQty, setOpQty] = useState<Record<string, string>>({});
   const [opReason, setOpReason] = useState<Record<string, string>>({});
+  const [orders, setOrders] = useState<OrderRow[]>([]);
+  const [planModal, setPlanModal] = useState<"order" | "job" | null>(null);
+  const [boms, setBoms] = useState<BomHead[]>([]);
+  const [plants, setPlants] = useState<PlantOpt[]>([]);
+  const [poBom, setPoBom] = useState("");
+  const [poPlant, setPoPlant] = useState("");
+  const [poDate, setPoDate] = useState(new Date().toISOString().slice(0, 10));
+  const [poQty, setPoQty] = useState("");
+  const [jcOrder, setJcOrder] = useState("");
+  const [jcQty, setJcQty] = useState("");
   const [vItem, setVItem] = useState("");
   const [vQty, setVQty] = useState("");
   const [vStore, setVStore] = useState("");
@@ -135,6 +159,71 @@ export function Jobs() {
       setMessage({ kind: "ok", text: `${op.code}: ${q} inspected and accepted. Only accepted units can be recorded as good.` });
       setOpQty((prev) => ({ ...prev, [op.operation_id]: "" }));
       await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openPlanModal(kind: "order" | "job") {
+    setMessage(null);
+    if (kind === "order") {
+      const [b, p] = await Promise.all([api<BomHead[]>("GET", "/boms"), api<PlantOpt[]>("GET", "/lookups/plants")]);
+      setBoms(b.filter((x) => x.approved_revision !== null));
+      setPlants(p);
+      setPoPlant((prev) => prev || p[0]?.plant_id || "");
+    } else {
+      const open = (await api<OrderRow[]>("GET", "/production-orders")).filter((o) => o.status === "APPROVED" && Number(o.unplanned_qty) > 0);
+      setOrders(open);
+      setJcOrder(open[0]?.production_order_id ?? "");
+      setJcQty(open[0]?.unplanned_qty ?? "");
+    }
+    setPlanModal(kind);
+  }
+
+  async function createOrder(e: FormEvent) {
+    e.preventDefault();
+    if (!QTY.test(poQty) || Number(poQty) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    try {
+      const bomId = poBom;
+      const versions = await api<BomVersion[]>("GET", `/boms/${bomId}/versions`);
+      const approved = versions.find((v) => v.status === "APPROVED");
+      if (!approved) throw new Error("This BOM has no approved version.");
+      const r = await api<{ doc_number: string }>("POST", "/production-orders",
+        { bom_version_id: approved.bom_version_id, plant_id: poPlant, doc_date: poDate, qty: poQty }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `Production order ${r.doc_number} created for ${poQty} units.` });
+      setPlanModal(null);
+      setPoQty("");
+      setOrders(await api<OrderRow[]>("GET", "/production-orders"));
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error && !("status" in err) ? err.message : explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createJob(e: FormEvent) {
+    e.preventDefault();
+    if (!QTY.test(jcQty) || Number(jcQty) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await api<{ job_card_id: string; doc_number: string; material_lines: number }>("POST", "/job-cards",
+        { production_order_id: jcOrder, qty: jcQty }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `Job card ${r.doc_number} cut with ${r.material_lines} material lines. Release it to start.` });
+      setPlanModal(null);
+      const j = await api<JobRow[]>("GET", "/job-cards");
+      setJobs(j);
+      setOrders(await api<OrderRow[]>("GET", "/production-orders"));
+      setJobId(r.job_card_id);
+      await loadMaterials(r.job_card_id);
     } catch (err) {
       setMessage({ kind: "error", text: explain(err) });
     } finally {
@@ -248,6 +337,7 @@ export function Jobs() {
 
 
   useEffect(() => {
+    api<OrderRow[]>("GET", "/production-orders").then(setOrders).catch(() => undefined);
     Promise.all([api<JobRow[]>("GET", "/job-cards"), api<Warehouse[]>("GET", "/warehouses")])
       .then(([j, w]) => {
         setJobs(j);
@@ -318,6 +408,70 @@ export function Jobs() {
   return (
     <section>
       <h2>Shop floor</h2>
+      <div className="card">
+        <div className="actions">
+          <button onClick={() => openPlanModal("order")} disabled={busy}>New production order</button>
+          <button className="secondary" onClick={() => openPlanModal("job")} disabled={busy || orders.length === 0}>New job card</button>
+        </div>
+        {orders.length === 0 ? (
+          <p className="muted">No production orders yet. Create one from an approved BOM, then cut job cards from it.</p>
+        ) : (
+          <table>
+            <thead><tr><th>Order</th><th>Date</th><th>Item</th><th className="num">Planned</th><th className="num">Not yet cut</th><th>Status</th></tr></thead>
+            <tbody>
+              {orders.map((o) => (
+                <tr key={o.production_order_id}>
+                  <td>{o.doc_number}</td><td>{o.doc_date}</td><td>{o.item_code} {o.item_description}</td>
+                  <td className="num">{o.planned_qty}</td><td className="num">{o.unplanned_qty}</td><td>{o.status.toLowerCase()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {planModal === "order" && (
+        <Modal title="New production order" onClose={() => setPlanModal(null)}>
+          <form className="grid" onSubmit={createOrder}>
+            <label>BOM (finished item)
+              <select value={poBom} onChange={(e) => setPoBom(e.target.value)} required>
+                <option value="">Choose</option>
+                {boms.map((b) => <option key={b.bom_id} value={b.bom_id}>{b.parent_code}</option>)}
+              </select>
+            </label>
+            <label>Plant
+              <select value={poPlant} onChange={(e) => setPoPlant(e.target.value)} required>
+                {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} – {p.name}</option>)}
+              </select>
+            </label>
+            <label>Order date
+              <input type="date" value={poDate} onChange={(e) => setPoDate(e.target.value)} required />
+            </label>
+            <label>Quantity to make
+              <input inputMode="decimal" value={poQty} onChange={(e) => setPoQty(e.target.value)} required />
+            </label>
+            <div className="actions full"><button type="submit" disabled={busy || !poBom || !poPlant}>Create production order</button></div>
+          </form>
+        </Modal>
+      )}
+
+      {planModal === "job" && (
+        <Modal title="New job card" onClose={() => setPlanModal(null)}>
+          <form className="grid" onSubmit={createJob}>
+            <label>Production order
+              <select value={jcOrder} onChange={(e) => { setJcOrder(e.target.value); const o = orders.find((x) => x.production_order_id === e.target.value); setJcQty(o?.unplanned_qty ?? ""); }} required>
+                {orders.map((o) => <option key={o.production_order_id} value={o.production_order_id}>{o.doc_number} – {o.item_code} ({o.unplanned_qty} not yet cut)</option>)}
+              </select>
+            </label>
+            <label>Quantity for this job card
+              <input inputMode="decimal" value={jcQty} onChange={(e) => setJcQty(e.target.value)} required />
+            </label>
+            <p className="muted full">Materials are copied from the BOM, with the scrap allowance added. The job card starts as a draft; release it to start.</p>
+            <div className="actions full"><button type="submit" disabled={busy || !jcOrder}>Cut job card</button></div>
+          </form>
+        </Modal>
+      )}
+
       <div className="card grid">
         <label>Job card
           <select value={jobId} onChange={(e) => choose(e.target.value)}>
