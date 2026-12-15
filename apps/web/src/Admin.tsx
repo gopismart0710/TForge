@@ -10,6 +10,7 @@ interface Company {
   state_code: string;
   rounding_mode: string;
   valuation_method: string;
+  tracking_mode: string;
 }
 interface Seq {
   plant_id: string; plant_code: string; fy_id: string; fy_code: string;
@@ -214,6 +215,12 @@ export function Admin() {
               <option value="FIFO">FIFO</option><option value="WEIGHTED_AVG">Weighted average</option>
             </select>
             <small>Can only be changed before the first stock movement.</small></label>
+          <label className="field"><span>Tracking</span>
+            <select value={company.tracking_mode} onChange={(e) => setCompany({ ...company, tracking_mode: e.target.value })}>
+              <option value="NONE">Neither batch nor serial</option><option value="BATCH">Batch tracking</option>
+              <option value="SERIAL">Serial tracking</option><option value="BOTH">Batch and serial</option>
+            </select>
+            <small>Items can be flagged for batch or serial tracking only where the company allows it.</small></label>
           <button type="submit">Save company</button>
         </form>
       )}

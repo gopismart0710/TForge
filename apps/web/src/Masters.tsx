@@ -150,6 +150,15 @@ export function Masters({ resKey }: { resKey: string }) {
   const res = RESOURCES.find((r) => r.key === resKey) ?? RESOURCES[0];
   const [rows, setRows] = useState<Row[]>([]);
   const [refs, setRefs] = useState<Record<string, Row[]>>({});
+  // Batch and serial flags on items are offered only where the company allows them (Admin → company tracking).
+  const [tracking, setTracking] = useState<string>("BOTH");
+  useEffect(() => {
+    if (res.key !== "items") return;
+    api<{ tracking_mode: string }>("GET", "/company").then((c) => setTracking(c.tracking_mode)).catch(() => setTracking("BOTH"));
+  }, [res.key]);
+  const batchAllowed = tracking === "BATCH" || tracking === "BOTH";
+  const serialAllowed = tracking === "SERIAL" || tracking === "BOTH";
+  const fieldAllowed = (name: string) => (name === "batch_tracked" ? batchAllowed : name === "serial_tracked" ? serialAllowed : true);
   const [editing, setEditing] = useState<string | null>(null); // record id, or "new"
   const [form, setForm] = useState<Form>(toForm(res, null));
   const [error, setError] = useState<string | null>(null);
@@ -220,6 +229,10 @@ export function Masters({ resKey }: { resKey: string }) {
     setMessage(null);
     try {
       const body = toBody(res, form);
+      if (res.key === "items") {
+        if (!batchAllowed) body.batch_tracked = false;
+        if (!serialAllowed) body.serial_tracked = false;
+      }
       // Automatic codes are fixed once given, so an amendment never sends the code.
       if (res.key === "suppliers" || res.key === "operations") delete body.code;
       if (editing === "new") {
@@ -283,7 +296,7 @@ export function Masters({ resKey }: { resKey: string }) {
         <Modal title={editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"} onClose={() => setEditing(null)}>
         <form className="card" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <h3>{editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"}</h3>
-          {res.fields.map((f) => (
+          {res.fields.filter((f) => fieldAllowed(f.name)).map((f) => (
             <label key={f.name} className="field">
               <span>{f.label}</span>
               {(res.key === "suppliers" || res.key === "operations") && f.name === "code" ? (

@@ -61,6 +61,7 @@ const companyResource: Resource = {
     { name: "state_code", kind: "text", required: true },
     { name: "rounding_mode", kind: "enum", values: ["PAISE", "RUPEE"] },
     { name: "valuation_method", kind: "enum", values: ["FIFO", "WEIGHTED_AVG"] },
+    { name: "tracking_mode", kind: "enum", values: ["NONE", "BATCH", "SERIAL", "BOTH"] },
   ],
 };
 
