@@ -403,7 +403,6 @@ export function Jobs() {
   }
 
   if (loadError) return <p className="error">{loadError}</p>;
-  if (jobs.length === 0) return <p className="muted">No job cards yet.</p>;
 
   return (
     <section>
@@ -472,6 +471,9 @@ export function Jobs() {
         </Modal>
       )}
 
+      {jobs.length === 0 ? (
+        <p className="muted">No job cards yet. Cut one from a production order above.</p>
+      ) : (
       <div className="card grid">
         <label>Job card
           <select value={jobId} onChange={(e) => choose(e.target.value)}>
@@ -490,6 +492,7 @@ export function Jobs() {
         </div>
         {message && <p className={message.kind === "ok" ? "ok full" : "error full"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
       </div>
+      )}
 
       {ops.length > 0 && (
         <div className="card">
