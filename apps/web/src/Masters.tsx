@@ -362,14 +362,14 @@ export function Masters({ resKey }: { resKey: string }) {
       <table>
         <thead>
           <tr>
-            {res.fields.map((f) => <th key={f.name}>{f.label}</th>)}
+            {res.fields.filter((f) => fieldAllowed(f.name)).map((f) => <th key={f.name}>{f.label}</th>)}
             <th />
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => (
             <tr key={String(row[res.idField])} className={row.is_active === false ? "muted" : undefined}>
-              {res.fields.map((f) => (
+              {res.fields.filter((f) => fieldAllowed(f.name)).map((f) => (
                 <td key={f.name}>
                   {f.kind === "bool" ? (row[f.name] ? "Yes" : "No") : labelFor(f, row[f.name])}
                 </td>
