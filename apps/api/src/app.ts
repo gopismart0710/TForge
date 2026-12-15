@@ -1164,6 +1164,31 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       });
     },
   },
+  // Stage 5 part 3: cost variances from receipts that settled a negative balance (read only).
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-cost-variances$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_ADJ.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT v.variance_id, p.code AS plant_code, w.code AS warehouse_code, i.code AS item_code,
+                v.receipt_ledger_id, l.source_doc_type AS receipt_doc_type, l.movement_type AS receipt_movement,
+                to_char(l.posted_at, 'YYYY-MM-DD') AS receipt_date,
+                v.settled_qty::text AS settled_qty, v.cover_value::text AS cover_value,
+                v.purchase_value::text AS purchase_value, v.variance_amount::text AS variance_amount
+           FROM stock_cost_variance v
+           JOIN plant p ON p.plant_id = v.plant_id
+           JOIN warehouse w ON w.warehouse_id = v.warehouse_id
+           JOIN item i ON i.item_id = v.item_id
+           JOIN stock_ledger l ON l.ledger_id = v.receipt_ledger_id
+          WHERE v.company_id = $1
+          ORDER BY v.created_at DESC`, [s.companyId])).rows;
+      const total = (await ctx.db.query(
+        `SELECT COALESCE(SUM(variance_amount),0)::numeric(18,2)::text AS total FROM stock_cost_variance WHERE company_id = $1`,
+        [s.companyId])).rows[0].total;
+      return { status: 200, body: { total_variance: total, rows } };
+    },
+  },
   // Document numbering. Each (plant, financial year, document type) has one sequence.
   {
     method: "GET",

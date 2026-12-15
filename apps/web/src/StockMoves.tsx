@@ -19,7 +19,7 @@ const QTY = /^\d+(\.\d{1,3})?$/;
 const today = () => new Date().toISOString().slice(0, 10);
 
 export function StockMoves() {
-  const [tab, setTab] = useState<"adj" | "tr" | "cnt" | "rec">("adj");
+  const [tab, setTab] = useState<"adj" | "tr" | "cnt" | "rec" | "var">("adj");
   return (
     <section>
       <div className="page-head">
@@ -31,8 +31,9 @@ export function StockMoves() {
         <button type="button" role="tab" aria-selected={tab === "tr"} className={tab === "tr" ? "tab active" : "tab"} onClick={() => setTab("tr")}>Stock transfers</button>
         <button type="button" role="tab" aria-selected={tab === "cnt"} className={tab === "cnt" ? "tab active" : "tab"} onClick={() => setTab("cnt")}>Stock counts</button>
         <button type="button" role="tab" aria-selected={tab === "rec"} className={tab === "rec" ? "tab active" : "tab"} onClick={() => setTab("rec")}>Reconciliation</button>
+        <button type="button" role="tab" aria-selected={tab === "var"} className={tab === "var" ? "tab active" : "tab"} onClick={() => setTab("var")}>Cost variances</button>
       </div>
-      {tab === "adj" ? <Adjustments /> : tab === "tr" ? <Transfers /> : tab === "cnt" ? <Counts /> : <Reconciliation />}
+      {tab === "adj" ? <Adjustments /> : tab === "tr" ? <Transfers /> : tab === "cnt" ? <Counts /> : tab === "rec" ? <Reconciliation /> : <CostVariances />}
     </section>
   );
 }
@@ -492,5 +493,45 @@ function Reconciliation() {
         </>
       )}
     </>
+  );
+}
+
+// Stage 5 part 3: receipts that settled a negative balance. The variance has to reach the accounts in Stage 6.
+interface VarRow { variance_id: string; plant_code: string; warehouse_code: string; item_code: string; receipt_doc_type: string; receipt_movement: string; receipt_date: string; settled_qty: string; cover_value: string; purchase_value: string; variance_amount: string }
+
+function CostVariances() {
+  const [data, setData] = useState<{ total_variance: string; rows: VarRow[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api<{ total_variance: string; rows: VarRow[] }>("GET", "/stock-cost-variances").then(setData).catch((e) => setError(explain(e)));
+  }, []);
+  return (
+    <div className="card">
+      <div className="section-head">
+        <h3>Cost variances</h3>
+        {data && <span className="muted">Total variance: {data.total_variance}</span>}
+      </div>
+      <p className="muted">Stock received while the store was negative. Settled units are covered at the average cost of the shortfall; the difference to purchase cost is shown here.</p>
+      {error && <p className="error">{error}</p>}
+      {!data && !error && <p className="muted">Loading…</p>}
+      {data && data.rows.length === 0 && <p className="muted">No cost variances.</p>}
+      {data && data.rows.length > 0 && (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr><th>Date</th><th>Plant</th><th>Store</th><th>Item</th><th>Receipt</th><th className="num">Settled qty</th><th className="num">Cover value</th><th className="num">Purchase value</th><th className="num">Variance</th></tr>
+            </thead>
+            <tbody>
+              {data.rows.map((r) => (
+                <tr key={r.variance_id}>
+                  <td>{r.receipt_date}</td><td>{r.plant_code}</td><td>{r.warehouse_code}</td><td>{r.item_code}</td><td>{r.receipt_movement}</td>
+                  <td className="num">{r.settled_qty}</td><td className="num">{r.cover_value}</td><td className="num">{r.purchase_value}</td><td className="num">{r.variance_amount}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }
