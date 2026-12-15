@@ -438,7 +438,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT", "COUNT_NOT_FOUND", "COUNT_NOT_DRAFT", "COUNT_COST_REQUIRED"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT", "COUNT_NOT_FOUND", "COUNT_NOT_DRAFT", "COUNT_COST_REQUIRED", "EXCEPTION_NOT_FOUND", "EXCEPTION_NOT_REQUESTED"];
 const RULE_MESSAGES: Record<string, string> = {
   REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
   REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
@@ -1099,6 +1099,69 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         [s.companyId],
       )).rows;
       return { status: 200, body: { checked_at: new Date().toISOString(), clean: quantity.length === 0 && value.length === 0, quantity_differences: quantity, value_differences: value } };
+    },
+  },
+  // Stage 5 part 1: negative stock exception requests. Only the admin role can decide them (STOCK_NEG.APPROVE).
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/negative-stock-exceptions$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_NEG.REQUEST");
+      const b = bodyObject(ctx.body);
+      const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+      const item = requireUuid(b.item_id, "item_id");
+      const qty = requireQty(b.qty, "qty");
+      const sourceType = typeof b.source_doc_type === "string" ? b.source_doc_type : "";
+      if (!["ISSUE_PROD", "ISSUE_DISPATCH", "ISSUE_VENDOR", "TRANSFER_OUT", "ADJ_OUT"].includes(sourceType)) {
+        throw new HttpError(400, "VALIDATION", "source_doc_type must be an issue, dispatch, transfer out or adjustment out");
+      }
+      const sourceId = b.source_doc_id ? requireUuid(b.source_doc_id, "source_doc_id") : null;
+      const reason = typeof b.reason === "string" ? b.reason.trim() : "";
+      if (!reason) throw new HttpError(400, "REASON_REQUIRED", "a reason is required for a negative stock request");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const wh = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2`, [warehouse, s.companyId])).rows[0];
+        if (!wh) throw new HttpError(404, "NOT_FOUND", "warehouse not found");
+        const row = (await c.query(
+          `INSERT INTO stock_negative_exception (company_id, plant_id, warehouse_id, item_id, qty, source_doc_type, source_doc_id, reason, requested_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING exception_id, status`,
+          [s.companyId, wh.plant_id, warehouse, item, qty, sourceType, sourceId, reason, s.userId])).rows[0];
+        return { status: 201, body: row };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/negative-stock-exceptions$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_NEG.REQUEST");
+      const rows = (await ctx.db.query(
+        `SELECT e.exception_id, w.code AS warehouse_code, i.code AS item_code, e.qty::text AS qty, e.source_doc_type, e.reason, e.status,
+                r.display_name AS requested_by, a.display_name AS decided_by,
+                to_char(e.requested_at, 'YYYY-MM-DD HH24:MI') AS requested_at
+           FROM stock_negative_exception e
+           JOIN warehouse w ON w.warehouse_id = e.warehouse_id
+           JOIN item i ON i.item_id = e.item_id
+           JOIN app_user r ON r.user_id = e.requested_by
+           LEFT JOIN app_user a ON a.user_id = e.approved_by
+          WHERE e.company_id = $1
+          ORDER BY e.requested_at DESC`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/negative-stock-exceptions\/[0-9a-fA-F-]{36}\/(approve|reject)$/,
+    handler: async (ctx, path) => {
+      const parts = path.split("/");
+      const id = requireUuid(parts[4], "exception id");
+      const reject = parts[5] === "reject";
+      const s = await requirePermission(ctx, "STOCK_NEG.APPROVE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT decide_negative_exception($1, $2, $3)`, [id, s.userId, reject]);
+        const row = (await c.query(
+          `SELECT exception_id, status FROM stock_negative_exception WHERE exception_id=$1`, [id])).rows[0];
+        return { status: 200, body: row };
+      });
     },
   },
   // Document numbering. Each (plant, financial year, document type) has one sequence.

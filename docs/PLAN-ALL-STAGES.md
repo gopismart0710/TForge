@@ -95,14 +95,19 @@ Authentication, company and user setup, sessions, password reset with a code, th
 **5B (built, awaiting client test, 2026-12-15): physical stock count and reconciliation.**
 - Count: the counted quantity per item in one store. The books are taken when the count is entered. Approval (a different granted user) posts the difference against the stock on hand at that moment. Plus lines need a unit cost, required at entry when the count is above the books.
 - Reconciliation: stock on hand against the stock ledger, and value against the costing layers. Shows Clean when both agree. Run on demand ("Run check now"). The daily automatic run is not yet scheduled.
-- Open: the daily run needs a scheduled task; count drafts cannot be edited; batch and serial numbers are not checked on counts.
+- Open: count drafts cannot be edited; batch and serial numbers are not checked on counts. The daily automatic run is parked (client decision, 2026-12-15).
 
 **5C (built, awaiting client test, 2026-12-15): job cost report.**
 - Job cost report (Production > Job cost report): one row per job with finished quantity, material issued, returned, consumed and at shop floor, finished value, and material cost per finished unit. Click a job to see the cost by operation.
 - Same figures as the single-job cost endpoint (checked by test). Cost by operation adds back to the job total; material not tied to an operation shows on its own row.
 - Open: material cost only. Labour and machine cost need rates per operation, not yet modelled. Report has no date filter yet.
 
-- **To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
+- **Negative stock exception (Stage 5, built in parts, decision: option B, admin only).**
+- Part 1 (built, 2026-12-15, migration 044): requests with a reason, raised by a user with STOCK_NEG.REQUEST; approved or rejected only by STOCK_NEG.APPROVE (admin role); the requester cannot decide their own request; each request is decided once. Posting does not yet allow negative stock.
+- Part 2 (not started): valuation of the shortfall at the item's average cost; one use per approval; every negative movement linked to its approval.
+- Part 3 (not started): settlement when stock arrives at the average cost (client decision: option 1), with the difference to purchase price in a variance record.
+
+**To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
 
 
 - Stock adjustments with approval and reason codes.
@@ -169,6 +174,11 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - **Controls:** duplicate checks, date windows, rate-change warnings, maker-checker, reversal limits, negative-stock block, audit view for each document. Each is listed in the test file for its stage.
 - **Efficiency:** remembered defaults (last supplier, store, date), keyboard entry, "my pending work" home screen per user.
 - **Checkpoints:** status and next step on every document; approvals shown on the document, not only in a separate list.
+
+## Client decisions taken (2026-12-15)
+
+- Negative stock exception: admin role only (to be built in Stage 5).
+- Daily automatic reconciliation: parked for now.
 
 ## Decisions needed from the client
 
