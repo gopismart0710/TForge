@@ -58,17 +58,27 @@ Authentication, company and user setup, sessions, password reset with a code, th
 
 **Exit:** order to dispatch to invoice to receipt works end to end, with stock and ledger figures agreeing.
 
-## Stage 4: Routing and manufacturing — Part 1 done, Part 2 planned
+## Stage 4: Routing and manufacturing — Part 1 done, Parts 2a, 2b and 2c built
 
 **Part 1 (done):** operations master; each BOM line names its operation.
 
-**Part 2:**
-- Job cards run operation by operation: start, pause, resume per operation.
-- Material issues and returns tied to the operation in progress (no issue beyond the BOM for the operation without approval).
-- WIP stock held per operation, so the shop floor sees what is at each step.
-- Production output per operation: produced, rejected, scrap, with the rejection reason.
-- Process inspection at an operation, with the result recorded before the job moves on.
-- Sub-contract: vendor issue, vendor receipt, vendor issue return, against the operation.
+**Part 2a (built, awaiting client test):** at release the job's operations are sequenced from the BOM (by first BOM line). Start, pause, resume and finish per operation, one operation at a time, each only after the one before it is done. Material is issued only to the operation that owns it, and only while that operation runs. Good quantity is recorded per operation (intermediate operations on the Jobs screen; the last operation posts finished goods). Batch rule: an operation finishes only when every unit of the job has passed it. The job-level start/pause/resume/complete is refused on a routed job. Jobs with no routing keep the old flow.
+
+**Part 2b (built, awaiting client test):**
+- Rejects and scrap per operation, each with a reason code. A rejected or scrapped unit carries the material of the operations up to that one, charged from WIP at once. Rejected units go to a REJECTED store (value kept there); scrap goes to a SCRAP store as the write-off. Rejects reduce the units still to produce.
+- Inspection at an operation (any operation can be inspected; operations flagged as inspection-required must be inspected before their good output is recorded). Inspected units are accepted; units that fail are recorded as rejects. Units already inspected and accepted cannot be rejected afterwards.
+- Every unit that reaches an operation must be good, rejected or scrapped before the operation finishes.
+- Decided: WIP stays one store per job; per-operation quantity is enough (no separate stock per operation). Recorded by Gobinath, 2026-12-14.
+
+**Part 2c (built, awaiting client test):** sub-contract operations. Decided by Gobinath, 2026-12-15: only the material is charged to the job (no vendor processing charge), and material stays in the vendor store until it is used or returned, so the job's material at the vendor is always known.
+- Vendor issue: material sent from RAW to a VENDOR store against a running sub-contract operation. It stays on the job's books.
+- Vendor return: unused material back from the vendor to RAW (cannot exceed what is at the vendor).
+- Vendor receipt: units come back. Their material is used up at the vendor and charged to the job; the units count as good at that operation.
+- Material at vendor = issued to vendor - returned - used. Shown on the Jobs screen and in the materials list.
+- A sub-contract operation cannot finish while material is still at the vendor.
+- Limits: a sub-contract operation cannot be the last operation (refused at release); rejects at a sub-contract operation are not supported yet; good output there comes only from the vendor receipt.
+
+**Limits still open:** the operation master screen does not yet show the "inspection required" or "sub-contract" flags (set in the database for now); inspection records accepted units only (no failed-unit path beyond rejects); rejects at a sub-contract operation.
 
 **Exit:** a two-operation product runs from release to finished goods, with stock per operation and the job cost agreeing with the stock ledger.
 

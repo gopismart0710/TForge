@@ -15,6 +15,23 @@ interface MaterialRow {
   outstanding_qty: string;
   issued_value: string;
   returned_value: string;
+  at_vendor_qty: string;
+  at_vendor_value: string;
+}
+interface OpRow {
+  job_card_operation_id: string;
+  is_subcontract: boolean;
+  operation_id: string;
+  code: string;
+  name: string;
+  seq_no: number;
+  status: string;
+  good_qty: string;
+  rejected_qty: string;
+  scrap_qty: string;
+  inspected_qty: string;
+  in_qty: string;
+  in_process_qty: string;
 }
 const QTY = /^\d+(\.\d{1,3})?$/;
 const ENTRIES = ["START", "PAUSE", "RESUME", "COMPLETE"] as const;
@@ -39,6 +56,12 @@ export function Jobs() {
   const [cost, setCost] = useState<Record<string, string> | null>(null);
   const [outputType, setOutputType] = useState<"PRODUCED" | "REJECTED" | "SCRAP">("PRODUCED");
   const [outQty, setOutQty] = useState("");
+  const [ops, setOps] = useState<OpRow[]>([]);
+  const [opQty, setOpQty] = useState<Record<string, string>>({});
+  const [opReason, setOpReason] = useState<Record<string, string>>({});
+  const [vItem, setVItem] = useState("");
+  const [vQty, setVQty] = useState("");
+  const [vStore, setVStore] = useState("");
   const [fgStore, setFgStore] = useState("");
   const fgStores = warehouses.filter((w) => w.kind === "FINISHED");
 
@@ -49,6 +72,138 @@ export function Jobs() {
   async function loadMaterials(id: string) {
     setMaterials(await api<MaterialRow[]>("GET", `/job-cards/${id}/materials`));
     setCost(await api<Record<string, string>>("GET", `/job-cards/${id}/cost`));
+    setOps(await api<OpRow[]>("GET", `/job-cards/${id}/operations`));
+  }
+
+  async function operationAction(op: OpRow, action: "START" | "PAUSE" | "RESUME" | "FINISH") {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api("POST", `/job-cards/${jobId}/operations/${op.operation_id}/actions`, { action }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `${op.code}: ${action.toLowerCase()} recorded.` });
+      setJobs(await api<JobRow[]>("GET", "/job-cards"));
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function operationReject(op: OpRow, kind: "REJECTED" | "SCRAP") {
+    const q = opQty[op.operation_id] ?? "";
+    const reason = (opReason[op.operation_id] ?? "").trim();
+    const store = warehouses.find((w) => w.kind === kind);
+    if (!QTY.test(q) || Number(q) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    if (!reason) {
+      setMessage({ kind: "error", text: `Give a reason code for the ${kind === "SCRAP" ? "scrap" : "rejection"}.` });
+      return;
+    }
+    if (!store) {
+      setMessage({ kind: "error", text: `Create a ${kind === "SCRAP" ? "scrap" : "rejected"} store for this plant first.` });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await api<{ material_value: string }>("POST", `/job-cards/${jobId}/operations/${op.operation_id}/rejects`,
+        { kind, qty: q, reason_code: reason, wip_warehouse_id: wip, store_warehouse_id: store.warehouse_id }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `${op.code}: ${q} ${kind === "SCRAP" ? "scrapped" : "rejected"}. Material charged ${r.material_value}.` });
+      setOpQty((prev) => ({ ...prev, [op.operation_id]: "" }));
+      setJobs(await api<JobRow[]>("GET", "/job-cards"));
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function operationInspect(op: OpRow) {
+    const q = opQty[op.operation_id] ?? "";
+    if (!QTY.test(q) || Number(q) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api("POST", `/job-cards/${jobId}/operations/${op.operation_id}/inspections`, { qty: q }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `${op.code}: ${q} inspected and accepted. Only accepted units can be recorded as good.` });
+      setOpQty((prev) => ({ ...prev, [op.operation_id]: "" }));
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const subOp = ops.find((o) => o.is_subcontract);
+  const vendorStores = warehouses.filter((w) => w.kind === "VENDOR");
+
+  async function vendorAction(kind: "send" | "receive" | "return") {
+    const q = vQty;
+    if (!QTY.test(q) || Number(q) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    if (!vStore) {
+      setMessage({ kind: "error", text: "Choose the vendor store first (create one if there is none)." });
+      return;
+    }
+    if (kind !== "receive" && !vItem) {
+      setMessage({ kind: "error", text: "Choose the material." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      if (kind === "send") {
+        if (!subOp) throw new Error("This job has no sub-contract operation.");
+        await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-issues`,
+          { item_id: vItem, qty: q, raw_warehouse_id: raw, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
+        setMessage({ kind: "ok", text: `${q} sent to the vendor. It stays on the job until used or returned.` });
+      } else if (kind === "receive") {
+        if (!subOp) throw new Error("This job has no sub-contract operation.");
+        await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-receipts`,
+          { qty: q, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
+        setMessage({ kind: "ok", text: `${q} received back from the vendor. Material used at the vendor is charged to the job.` });
+      } else {
+        await api("POST", `/job-cards/${jobId}/vendor-returns`,
+          { item_id: vItem, qty: q, vendor_warehouse_id: vStore, raw_warehouse_id: raw }, { idempotencyKey: newKey() });
+        setMessage({ kind: "ok", text: `${q} returned from the vendor to the store.` });
+      }
+      setVQty("");
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error && !("status" in err) ? err.message : explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function operationOutput(op: OpRow) {
+    const q = opQty[op.operation_id] ?? "";
+    if (!QTY.test(q) || Number(q) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await api<{ good_qty: string }>("POST", `/job-cards/${jobId}/operations/${op.operation_id}/outputs`, { qty: q }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `${op.code}: good quantity is now ${r.good_qty}.` });
+      setOpQty((prev) => ({ ...prev, [op.operation_id]: "" }));
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function release() {
@@ -173,7 +328,7 @@ export function Jobs() {
           {job?.status === "DRAFT" && (
             <button onClick={release} disabled={busy}>Release job</button>
           )}
-          {ENTRIES.map((t) => (
+          {ops.length === 0 && ENTRIES.map((t) => (
             <button key={t} onClick={() => change(t)} disabled={busy || !job} className={t === "COMPLETE" ? "secondary" : undefined}>
               {t.charAt(0) + t.slice(1).toLowerCase()}
             </button>
@@ -181,6 +336,99 @@ export function Jobs() {
         </div>
         {message && <p className={message.kind === "ok" ? "ok full" : "error full"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
       </div>
+
+      {ops.length > 0 && (
+        <div className="card">
+          <h3>Operations</h3>
+          <p className="muted">Run one operation at a time, in order. Material for an operation can only be issued while it runs.</p>
+          <table>
+            <thead>
+              <tr><th>#</th><th>Operation</th><th>Status</th><th className="num">Passed in</th><th className="num">Inspected</th><th className="num">Good</th><th className="num">Rejected</th><th className="num">Scrap</th><th className="num">In process</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+              {ops.map((o) => {
+                const isLast = o.seq_no === ops.length;
+                return (
+                  <tr key={o.operation_id}>
+                    <td>{o.seq_no}</td>
+                    <td>{o.code} {o.name}</td>
+                    <td>{o.status.replace("_", " ").toLowerCase()}</td>
+                    <td className="num">{o.in_qty}</td>
+                    <td className="num">{o.inspected_qty}</td>
+                    <td className="num">{o.good_qty}</td>
+                    <td className="num">{o.rejected_qty}</td>
+                    <td className="num">{o.scrap_qty}</td>
+                    <td className="num">{o.in_process_qty}</td>
+                    <td>
+                      <div className="actions">
+                        {o.status === "NOT_STARTED" && <button onClick={() => operationAction(o, "START")} disabled={busy}>Start</button>}
+                        {o.status === "RUNNING" && <button className="secondary" onClick={() => operationAction(o, "PAUSE")} disabled={busy}>Pause</button>}
+                        {o.status === "PAUSED" && <button onClick={() => operationAction(o, "RESUME")} disabled={busy}>Resume</button>}
+                        {(o.status === "RUNNING" || o.status === "PAUSED") && (
+                          <>
+                            <input aria-label={`${o.code} quantity`} value={opQty[o.operation_id] ?? ""} placeholder="Qty"
+                              onChange={(e) => setOpQty((prev) => ({ ...prev, [o.operation_id]: e.target.value }))} />
+                            <button className="secondary" onClick={() => operationInspect(o)} disabled={busy || o.status !== "RUNNING"}>Inspect</button>
+                            {!isLast && (
+                              <button onClick={() => operationOutput(o)} disabled={busy || o.status !== "RUNNING"}>Record good</button>
+                            )}
+                            <input aria-label={`${o.code} reason code`} value={opReason[o.operation_id] ?? ""} placeholder="Reason"
+                              onChange={(e) => setOpReason((prev) => ({ ...prev, [o.operation_id]: e.target.value }))} />
+                            <button className="secondary" onClick={() => operationReject(o, "REJECTED")} disabled={busy || o.status !== "RUNNING"}>Reject</button>
+                            <button className="secondary" onClick={() => operationReject(o, "SCRAP")} disabled={busy || o.status !== "RUNNING"}>Scrap</button>
+                            <button className="secondary" onClick={() => operationAction(o, "FINISH")} disabled={busy}>Finish</button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <p className="muted">The last operation posts finished goods in the output section below.</p>
+        </div>
+      )}
+
+      {subOp && (
+        <div className="card">
+          <h3>Sub-contract (vendor): {subOp.code} {subOp.name}</h3>
+          <p className="muted">Material sent to the vendor stays on the job until it is used or returned. Only the material is charged to the job.</p>
+          <div className="grid">
+            <label>Vendor store
+              <select value={vStore} onChange={(e) => setVStore(e.target.value)}>
+                <option value="">Choose</option>
+                {vendorStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} {w.name}</option>)}
+              </select>
+            </label>
+            <label>Material
+              <select value={vItem} onChange={(e) => setVItem(e.target.value)}>
+                <option value="">Choose</option>
+                {materials.map((m) => <option key={m.component_item_id} value={m.component_item_id}>{m.code} {m.description}</option>)}
+              </select>
+            </label>
+            <label>Quantity
+              <input value={vQty} onChange={(e) => setVQty(e.target.value)} />
+            </label>
+            <div className="actions full">
+              <button onClick={() => vendorAction("send")} disabled={busy || subOp.status !== "RUNNING"}>Send material to vendor</button>
+              <button onClick={() => vendorAction("receive")} disabled={busy || subOp.status !== "RUNNING"}>Receive units back</button>
+              <button className="secondary" onClick={() => vendorAction("return")} disabled={busy}>Return unused material</button>
+            </div>
+          </div>
+          <table>
+            <thead><tr><th>Material</th><th className="num">At vendor</th><th className="num">Value at vendor</th></tr></thead>
+            <tbody>
+              {materials.filter((m) => m.at_vendor_qty !== "0.000").length === 0 && (
+                <tr><td colSpan={3} className="muted">Nothing is at the vendor.</td></tr>
+              )}
+              {materials.filter((m) => m.at_vendor_qty !== "0.000").map((m) => (
+                <tr key={m.job_card_material_id}><td>{m.code} {m.description}</td><td className="num">{m.at_vendor_qty}</td><td className="num">{money(m.at_vendor_value)}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {cost && (
         <div className="card">

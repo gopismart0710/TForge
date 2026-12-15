@@ -418,7 +418,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT"];
 const RULE_MESSAGES: Record<string, string> = {
   REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
   REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
@@ -1368,7 +1368,9 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         `SELECT m.job_card_material_id, m.component_item_id, i.code, i.description,
                 m.required_qty::text, m.issued_qty::text, m.returned_qty::text, m.consumed_qty::text,
                 (m.issued_qty - m.returned_qty - m.consumed_qty)::text AS outstanding_qty,
-                m.issued_value::text, m.returned_value::text
+                m.issued_value::text, m.returned_value::text, m.consumed_value::text,
+                CASE WHEN op_is_subcontract(m.operation_id) THEN (m.vendor_issued_qty - m.vendor_returned_qty - m.consumed_qty)::text ELSE '0.000' END AS at_vendor_qty,
+                CASE WHEN op_is_subcontract(m.operation_id) THEN (m.vendor_issued_value - m.vendor_returned_value - m.consumed_value)::numeric(18,2)::text ELSE '0.00' END AS at_vendor_value
            FROM job_card_material m JOIN item i ON i.item_id = m.component_item_id
           WHERE m.job_card_id=$1 ORDER BY i.code`, [jobId])).rows;
       return { status: 200, body: rows };
@@ -1432,6 +1434,172 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         }
         await c.query(`SELECT post_production_output($1,$2,$3,NULL,NULL,$4)`, [jobId, type, qty, s.userId]);
         return { status: 201, body: { job_card_id: jobId, output_type: type, qty, material_value: "0.00" } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT qty::text FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rows[0];
+      if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const rows = (await ctx.db.query(
+        `SELECT jo.job_card_operation_id, jo.operation_id, o.code, o.name, o.is_subcontract, jo.seq_no, jo.status,
+                jo.good_qty::text, jo.rejected_qty::text, jo.scrap_qty::text,
+                (SELECT COALESCE(sum(accepted_qty),0)::numeric(18,3)::text FROM inspection i WHERE i.source_doc_type='JOB_CARD_OPERATION' AND i.source_doc_id=jo.job_card_operation_id) AS inspected_qty,
+                COALESCE(prev.good_qty, $2::numeric)::text AS in_qty,
+                (COALESCE(prev.good_qty, $2::numeric) - jo.good_qty - jo.rejected_qty - jo.scrap_qty)::text AS in_process_qty,
+                to_char(jo.started_at, 'YYYY-MM-DD HH24:MI') AS started_at,
+                to_char(jo.finished_at, 'YYYY-MM-DD HH24:MI') AS finished_at
+           FROM job_card_operation jo
+           JOIN operation o ON o.operation_id = jo.operation_id
+           LEFT JOIN job_card_operation prev ON prev.job_card_id = jo.job_card_id AND prev.seq_no = jo.seq_no - 1
+          WHERE jo.job_card_id=$1 ORDER BY jo.seq_no`, [jobId, job.qty])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/actions$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.ENTRY");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const action = b.action;
+        if (typeof action !== "string" || !["START", "PAUSE", "RESUME", "FINISH"].includes(action)) {
+          throw new HttpError(400, "VALIDATION", "action must be START, PAUSE, RESUME or FINISH");
+        }
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const entryId = (await c.query(`SELECT post_operation_action($1,$2,$3,$4)::text AS id`, [jobId, opId, action, s.userId])).rows[0].id as string;
+        const st = (await c.query(`SELECT j.status AS job_status, jo.status AS operation_status FROM job_card j
+                     JOIN job_card_operation jo ON jo.job_card_id = j.job_card_id
+                    WHERE j.job_card_id=$1 AND jo.operation_id=$2`, [jobId, opId])).rows[0];
+        return { status: 201, body: { production_entry_id: entryId, action, job_status: st.job_status, operation_status: st.operation_status } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/outputs$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PRODUCE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const good = (await c.query(`SELECT post_operation_output($1,$2,$3,$4)::text AS v`, [jobId, opId, qty, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, operation_id: opId, qty, good_qty: good } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/rejects$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PRODUCE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const kind = b.kind;
+        if (typeof kind !== "string" || !["REJECTED", "SCRAP"].includes(kind)) {
+          throw new HttpError(400, "VALIDATION", "kind must be REJECTED or SCRAP");
+        }
+        const qty = requireQty(b.qty, "qty");
+        const reason = typeof b.reason_code === "string" ? b.reason_code.trim() : "";
+        const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+        const store = requireUuid(b.store_warehouse_id, "store_warehouse_id");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_operation_reject($1,$2,$3,$4,$5,$6,$7,$8)::text AS v`,
+          [jobId, opId, kind, qty, reason, wip, store, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, operation_id: opId, kind, qty, reason_code: reason, material_value: value } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/inspections$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PRODUCE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const id = (await c.query(`SELECT post_operation_inspection($1,$2,$3,$4)::text AS id`, [jobId, opId, qty, s.userId])).rows[0].id as string;
+        return { status: 201, body: { inspection_id: id, job_card_id: jobId, operation_id: opId, qty, accepted_qty: qty } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/vendor-issues$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.ISSUE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const vendor = requireUuid(b.vendor_warehouse_id, "vendor_warehouse_id");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_vendor_issue($1,$2,$3,$4,$5,$6,$7)::text AS v`,
+          [jobId, opId, item, qty, raw, vendor, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, operation_id: opId, item_id: item, qty, issued_value: value } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/operations\/[^/]+\/vendor-receipts$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PRODUCE");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const opId = requireUuid(path.split("/")[6], "operation id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const vendor = requireUuid(b.vendor_warehouse_id, "vendor_warehouse_id");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_vendor_receipt($1,$2,$3,$4,$5)::text AS v`,
+          [jobId, opId, qty, vendor, s.userId])).rows[0].v as string;
+        const good = (await c.query(`SELECT good_qty::text AS g FROM job_card_operation WHERE job_card_id=$1 AND operation_id=$2`, [jobId, opId])).rows[0].g;
+        return { status: 201, body: { job_card_id: jobId, operation_id: opId, qty, good_qty: good, material_value: value } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/vendor-returns$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.RETURN");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        const vendor = requireUuid(b.vendor_warehouse_id, "vendor_warehouse_id");
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const value = (await c.query(`SELECT post_vendor_return($1,$2,$3,$4,$5,$6)::text AS v`,
+          [jobId, item, qty, vendor, raw, s.userId])).rows[0].v as string;
+        return { status: 201, body: { job_card_id: jobId, item_id: item, qty, returned_value: value } };
       });
     },
   },
