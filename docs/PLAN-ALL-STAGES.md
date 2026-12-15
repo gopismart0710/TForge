@@ -86,7 +86,19 @@ Authentication, company and user setup, sessions, password reset with a code, th
 
 **Exit:** a two-operation product runs from release to finished goods, with stock per operation and the job cost agreeing with the stock ledger.
 
-## Stage 5: Stock control and costing — Planned
+## Stage 5: Stock control and costing — 5A built, awaiting client test
+
+**5A (built, awaiting client test, 2026-12-15): stock adjustments and stock transfers.**
+- Adjustments: plus or minus lines with a reason (Found, Count, Damaged, Expired, Lost, Other). Increases need a unit cost. Approved by a different granted user, which posts the stock at once. Write-offs are adjustments with a Damaged, Expired or Lost reason.
+- Transfers: Draft, then Approved, then Dispatch (goods leave the sending store and are in transit), then Receive (goods arrive at the value they left with). Received in full only.
+- Open gaps: draft cannot be edited or cancelled; a posted adjustment cannot be reversed directly; batch and serial numbers are not checked on adjustments; no approval limit by value; no partial receipt on transfers.
+**5B (built, awaiting client test, 2026-12-15): physical stock count and reconciliation.**
+- Count: the counted quantity per item in one store. The books are taken when the count is entered. Approval (a different granted user) posts the difference against the stock on hand at that moment. Plus lines need a unit cost, required at entry when the count is above the books.
+- Reconciliation: stock on hand against the stock ledger, and value against the costing layers. Shows Clean when both agree. Run on demand ("Run check now"). The daily automatic run is not yet scheduled.
+- Open: the daily run needs a scheduled task; count drafts cannot be edited; batch and serial numbers are not checked on counts.
+
+- **To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
+
 
 - Stock adjustments with approval and reason codes.
 - Stock transfers between stores and between plants, with in-transit stock.
@@ -99,6 +111,8 @@ Authentication, company and user setup, sessions, password reset with a code, th
 **Exit:** a stock count, transfer and adjustment all reconcile to the ledger, and the reconciliation report is clean.
 
 ## Stage 6: Accounts and integrations — Planned
+
+- Review stock adjustment and transfer scenarios against the journal entries (see the note under Stage 5A).
 
 - Ledger postings from purchase, sales, stock and payments; a trial balance that agrees with stock value.
 - Bank and cheques: receipts, payments, cheque register.

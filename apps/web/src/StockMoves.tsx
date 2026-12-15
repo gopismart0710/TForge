@@ -19,7 +19,7 @@ const QTY = /^\d+(\.\d{1,3})?$/;
 const today = () => new Date().toISOString().slice(0, 10);
 
 export function StockMoves() {
-  const [tab, setTab] = useState<"adj" | "tr">("adj");
+  const [tab, setTab] = useState<"adj" | "tr" | "cnt" | "rec">("adj");
   return (
     <section>
       <div className="page-head">
@@ -29,8 +29,10 @@ export function StockMoves() {
       <div className="tabs-row" role="tablist">
         <button type="button" role="tab" aria-selected={tab === "adj"} className={tab === "adj" ? "tab active" : "tab"} onClick={() => setTab("adj")}>Stock adjustments</button>
         <button type="button" role="tab" aria-selected={tab === "tr"} className={tab === "tr" ? "tab active" : "tab"} onClick={() => setTab("tr")}>Stock transfers</button>
+        <button type="button" role="tab" aria-selected={tab === "cnt"} className={tab === "cnt" ? "tab active" : "tab"} onClick={() => setTab("cnt")}>Stock counts</button>
+        <button type="button" role="tab" aria-selected={tab === "rec"} className={tab === "rec" ? "tab active" : "tab"} onClick={() => setTab("rec")}>Reconciliation</button>
       </div>
-      {tab === "adj" ? <Adjustments /> : <Transfers />}
+      {tab === "adj" ? <Adjustments /> : tab === "tr" ? <Transfers /> : tab === "cnt" ? <Counts /> : <Reconciliation />}
     </section>
   );
 }
@@ -310,6 +312,184 @@ function Transfers() {
             <div className="actions full"><button type="submit" disabled={busy}>Save as draft</button></div>
           </form>
         </Modal>
+      )}
+    </>
+  );
+}
+
+interface CountRow { count_id: string; doc_number: string; doc_date: string; status: string; plant_code: string; warehouse_code: string; line_count: number }
+interface CountLine { line_no: number; item_code: string; description: string; system_qty: string; counted_qty: string; variance: string; posted_variance: string | null }
+interface CountDetail { count_id: string; doc_number: string; doc_date: string; status: string; warehouse_code: string; approved_at: string | null; lines: CountLine[] }
+interface Recon { checked_at: string; clean: boolean; quantity_differences: { warehouse_code: string; item_code: string; balance_qty: string; ledger_qty: string; difference: string }[]; value_differences: { warehouse_code: string; item_code: string; balance_qty: string; layer_qty: string; balance_value: string; layer_value: string }[] }
+
+function Counts() {
+  const { plants, years, stores, items } = useLookups();
+  const [rows, setRows] = useState<CountRow[]>([]);
+  const [detail, setDetail] = useState<CountDetail | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [head, setHead] = useState({ plant_id: "", fy_id: "", warehouse_id: "", doc_date: today(), remarks: "" });
+  const [lines, setLines] = useState([{ item_id: "", counted_qty: "", unit_cost: "" }]);
+
+  async function load() { setRows(await api<CountRow[]>("GET", "/stock-counts")); }
+  useEffect(() => { void load().catch((e) => setMessage({ kind: "error", text: explain(e) })); }, []);
+
+  async function open_(id: string) { setMessage(null); setDetail(await api<CountDetail>("GET", `/stock-counts/${id}`)); }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (lines.some((l) => !QTY.test(l.counted_qty))) { setMessage({ kind: "error", text: "Each line needs the counted quantity (zero or more)." }); return; }
+    setBusy(true);
+    try {
+      const r = await api<{ doc_number: string }>("POST", "/stock-counts", {
+        plant_id: head.plant_id, fy_id: head.fy_id, warehouse_id: head.warehouse_id, doc_date: head.doc_date, remarks: head.remarks,
+        lines: lines.map((l) => ({ item_id: l.item_id, counted_qty: l.counted_qty, unit_cost: l.unit_cost || undefined })),
+      }, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: `Count ${r.doc_number} saved. Another user must approve it to post the differences.` });
+      setOpen(false);
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
+
+  async function approve(id: string) {
+    setBusy(true);
+    try {
+      await api("POST", `/stock-counts/${id}/approve`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: "Count approved. Differences are posted to stock." });
+      setDetail(await api<CountDetail>("GET", `/stock-counts/${id}`));
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
+
+  const storesOf = (plant: string) => stores.filter((w) => w.plant_id === plant);
+
+  return (
+    <>
+      <div className="section-head">
+        <h3>Stock counts</h3>
+        <button onClick={() => { setOpen(true); setHead({ ...head, plant_id: plants[0]?.plant_id ?? "", fy_id: years[0]?.fy_id ?? "" }); }}>New count</button>
+      </div>
+      <p className="muted">Enter what is physically there. On approval, the difference from the books is posted: plus lines at the cost entered, minus lines at the current cost.</p>
+      {message && <p className={message.kind === "ok" ? "ok" : "error"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
+      <table>
+        <thead><tr><th>Document</th><th>Date</th><th>Plant</th><th>Store</th><th>Status</th><th className="num">Lines</th><th /></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.count_id}>
+              <td>{r.doc_number}</td><td>{r.doc_date}</td><td>{r.plant_code}</td><td>{r.warehouse_code}</td>
+              <td>{r.status === "POSTED" ? "Approved" : "Draft"}</td><td className="num">{r.line_count}</td>
+              <td><button type="button" className="link" onClick={() => void open_(r.count_id)}>View</button></td>
+            </tr>
+          ))}
+          {rows.length === 0 && <tr><td colSpan={7}>No stock counts yet.</td></tr>}
+        </tbody>
+      </table>
+
+      {detail && (
+        <div className="card">
+          <h3>{detail.doc_number} · {detail.status === "POSTED" ? "Approved" : "Draft"}</h3>
+          <p className="muted">Store {detail.warehouse_code}, dated {detail.doc_date}{detail.approved_at ? `, approved ${detail.approved_at}` : ""}.</p>
+          <table>
+            <thead><tr><th>#</th><th>Item</th><th className="num">Books when counted</th><th className="num">Counted</th><th className="num">Difference</th><th className="num">Posted</th></tr></thead>
+            <tbody>
+              {detail.lines.map((l) => (
+                <tr key={l.line_no}><td>{l.line_no}</td><td>{l.item_code} {l.description}</td>
+                  <td className="num">{l.system_qty}</td><td className="num">{l.counted_qty}</td><td className="num">{l.variance}</td><td className="num">{l.posted_variance ?? "–"}</td></tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="actions">
+            {detail.status === "DRAFT" && <button onClick={() => void approve(detail.count_id)} disabled={busy}>Approve and post differences</button>}
+            <button type="button" className="secondary" onClick={() => setDetail(null)}>Close</button>
+          </div>
+        </div>
+      )}
+
+      {open && (
+        <Modal title="New stock count" onClose={() => setOpen(false)}>
+          <form className="grid" onSubmit={save}>
+            <label>Plant
+              <select value={head.plant_id} required onChange={(e) => setHead({ ...head, plant_id: e.target.value, warehouse_id: "" })}>
+                {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} – {p.name}</option>)}
+              </select></label>
+            <label>Store counted
+              <select value={head.warehouse_id} required onChange={(e) => setHead({ ...head, warehouse_id: e.target.value })}>
+                <option value="">-</option>{storesOf(head.plant_id).map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
+              </select></label>
+            <label>Financial year
+              <select value={head.fy_id} required onChange={(e) => setHead({ ...head, fy_id: e.target.value })}>
+                {years.map((y) => <option key={y.fy_id} value={y.fy_id}>{y.code}</option>)}
+              </select></label>
+            <label>Date
+              <input type="date" value={head.doc_date} required onChange={(e) => setHead({ ...head, doc_date: e.target.value })} /></label>
+            <div className="full">
+              <table>
+                <thead><tr><th>Item</th><th>Counted qty</th><th>Unit cost (if above books)</th><th /></tr></thead>
+                <tbody>
+                  {lines.map((l, i) => (
+                    <tr key={i}>
+                      <td><select value={l.item_id} required onChange={(e) => setLines(lines.map((x, n) => (n === i ? { ...x, item_id: e.target.value } : x)))}>
+                        <option value="">-</option>{items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}</select></td>
+                      <td><input inputMode="decimal" value={l.counted_qty} required onChange={(e) => setLines(lines.map((x, n) => (n === i ? { ...x, counted_qty: e.target.value } : x)))} /></td>
+                      <td><input inputMode="decimal" value={l.unit_cost} onChange={(e) => setLines(lines.map((x, n) => (n === i ? { ...x, unit_cost: e.target.value } : x)))} /></td>
+                      <td>{lines.length > 1 && <button type="button" className="link" onClick={() => setLines(lines.filter((_, n) => n !== i))}>Remove</button>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <button type="button" className="secondary" onClick={() => setLines([...lines, { item_id: "", counted_qty: "", unit_cost: "" }])}>Add line</button>
+            </div>
+            <div className="actions full"><button type="submit" disabled={busy}>Save count</button></div>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+function Reconciliation() {
+  const [report, setReport] = useState<Recon | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  async function run() {
+    setMessage(null);
+    try { setReport(await api<Recon>("GET", "/stock-reconciliation")); }
+    catch (err) { setMessage(explain(err)); }
+  }
+  useEffect(() => { void run(); }, []);
+  return (
+    <>
+      <div className="section-head">
+        <h3>Reconciliation</h3>
+        <button type="button" className="secondary" onClick={() => void run()}>Run check now</button>
+      </div>
+      <p className="muted">Checks that stock on hand agrees with the stock ledger, and that value agrees with the costing layers. Run it at the end of each day.</p>
+      {message && <p className="error" role="alert">{message}</p>}
+      {report && (
+        <>
+          <p className={report.clean ? "ok" : "error"}>
+            {report.clean ? "Clean: the books agree with the ledger and the costing layers." : "Differences found. Each one needs an investigation before the day is closed."}
+            <span className="muted"> Checked {new Date(report.checked_at).toLocaleString("en-IN")}.</span>
+          </p>
+          {report.quantity_differences.length > 0 && (
+            <table>
+              <thead><tr><th>Store</th><th>Item</th><th className="num">On hand</th><th className="num">Ledger</th><th className="num">Difference</th></tr></thead>
+              <tbody>{report.quantity_differences.map((d, i) => (
+                <tr key={`q${i}`}><td>{d.warehouse_code}</td><td>{d.item_code}</td><td className="num">{d.balance_qty}</td><td className="num">{d.ledger_qty}</td><td className="num">{d.difference}</td></tr>
+              ))}</tbody>
+            </table>
+          )}
+          {report.value_differences.length > 0 && (
+            <table>
+              <thead><tr><th>Store</th><th>Item</th><th className="num">Qty on hand</th><th className="num">Qty in layers</th><th className="num">Value on hand</th><th className="num">Value in layers</th></tr></thead>
+              <tbody>{report.value_differences.map((d, i) => (
+                <tr key={`v${i}`}><td>{d.warehouse_code}</td><td>{d.item_code}</td><td className="num">{d.balance_qty}</td><td className="num">{d.layer_qty}</td><td className="num">{d.balance_value}</td><td className="num">{d.layer_value}</td></tr>
+              ))}</tbody>
+            </table>
+          )}
+        </>
       )}
     </>
   );

@@ -51,6 +51,7 @@ const APPROVAL_LABELS: [string, string][] = [
   ["CREDIT_OVERRIDE", "Credit limit override"],
   ["STOCK_ADJUSTMENT", "Stock adjustment"],
   ["STOCK_TRANSFER", "Stock transfer"],
+  ["STOCK_COUNT", "Stock count"],
 ];
 
 interface IssuedCode {

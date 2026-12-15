@@ -178,7 +178,7 @@ const resources: Resource[] = [
 ];
 
 /** Approval types in the approval matrix (migration 024). */
-const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER"];
+const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT"];
 
 /** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
 const RESET_MAX_ATTEMPTS = 5;
@@ -438,7 +438,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT", "COUNT_NOT_FOUND", "COUNT_NOT_DRAFT", "COUNT_COST_REQUIRED"];
 const RULE_MESSAGES: Record<string, string> = {
   REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
   REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
@@ -970,6 +970,137 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       });
     },
   })),
+  // Stock counts (Stage 5B). The count records what is physically there; approval posts the variance.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-counts$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_COUNT.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT c.count_id, c.doc_number, to_char(c.doc_date, 'YYYY-MM-DD') AS doc_date, c.status, p.code AS plant_code, w.code AS warehouse_code,
+                (SELECT count(*)::int FROM stock_count_line l WHERE l.count_id = c.count_id) AS line_count
+           FROM stock_count c JOIN plant p ON p.plant_id = c.plant_id JOIN warehouse w ON w.warehouse_id = c.warehouse_id
+          WHERE c.company_id = $1 ORDER BY c.doc_date DESC, c.doc_number DESC`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-counts\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "count id");
+      const s = await requirePermission(ctx, "STOCK_COUNT.VIEW");
+      const head = (await ctx.db.query(
+        `SELECT c.count_id, c.doc_number, to_char(c.doc_date, 'YYYY-MM-DD') AS doc_date, c.status, c.remarks,
+                c.warehouse_id, w.code AS warehouse_code, to_char(c.approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
+           FROM stock_count c JOIN warehouse w ON w.warehouse_id = c.warehouse_id
+          WHERE c.count_id = $1 AND c.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "stock count not found");
+      const lines = (await ctx.db.query(
+        `SELECT l.line_no, l.item_id, i.code AS item_code, i.description, l.system_qty::text AS system_qty,
+                l.counted_qty::text AS counted_qty, (l.counted_qty - l.system_qty)::text AS variance,
+                l.unit_cost::text AS unit_cost, l.posted_variance::text AS posted_variance
+           FROM stock_count_line l JOIN item i ON i.item_id = l.item_id
+          WHERE l.count_id = $1 ORDER BY l.line_no`,
+        [id],
+      )).rows;
+      return { status: 200, body: { ...head, lines } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-counts$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_COUNT.CREATE");
+      const b = bodyObject(ctx.body);
+      const plant = requireUuid(b.plant_id, "plant_id");
+      const fy = requireUuid(b.fy_id, "fy_id");
+      const warehouse = requireUuid(b.warehouse_id, "warehouse_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      if (!Array.isArray(b.lines) || b.lines.length === 0) throw new HttpError(400, "VALIDATION", "at least one counted line is needed");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const wPlant = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2 AND is_active`, [warehouse, s.companyId])).rows[0]?.plant_id;
+        if (wPlant !== plant) throw new HttpError(400, "REFERENCE", "the counted store must belong to the chosen plant");
+        const lines: { item: string; counted: string; system: string; cost: string | null }[] = [];
+        for (const [i, raw] of (b.lines as unknown[]).entries()) {
+          const where = `line ${i + 1}`;
+          const l = bodyObject(raw);
+          const item = requireUuid(l.item_id, `${where} item_id`);
+          const counted = (typeof l.counted_qty === "number" ? String(l.counted_qty) : typeof l.counted_qty === "string" ? l.counted_qty : "");
+          if (!/^\d+(\.\d{1,3})?$/.test(counted)) throw new HttpError(400, "VALIDATION", `${where} counted_qty must be a quantity of zero or more, with up to 3 decimals`);
+          const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id=$1 AND company_id=$2 AND is_active`, [item, s.companyId])).rowCount;
+          if (!itemOk) throw new HttpError(400, "REFERENCE", `${where} item does not exist, or is deactivated, in this company`);
+          const system = (await c.query(`SELECT coalesce(on_hand_qty,0)::text AS q FROM stock_balance WHERE warehouse_id=$1 AND item_id=$2`, [warehouse, item])).rows[0]?.q ?? "0";
+          let cost: string | null = null;
+          if (l.unit_cost !== undefined && l.unit_cost !== null && l.unit_cost !== "") {
+            const uc = String(l.unit_cost);
+            if (!/^\d+(\.\d{1,4})?$/.test(uc)) throw new HttpError(400, "VALIDATION", `${where} unit_cost must be an amount of zero or more`);
+            cost = uc;
+          }
+          if (Number(counted) > Number(system) && cost === null) {
+            throw new HttpError(400, "VALIDATION", `${where} is above the books (${system}), so it needs a unit_cost`);
+          }
+          lines.push({ item, counted, system, cost });
+        }
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'CNT', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO stock_count (company_id, plant_id, fy_id, warehouse_id, doc_number, doc_date, remarks, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING count_id`,
+          [s.companyId, plant, fy, warehouse, docNo, b.doc_date, typeof b.remarks === "string" ? b.remarks : null, s.userId],
+        )).rows[0].count_id as string;
+        for (const [i, l] of lines.entries()) {
+          await c.query(
+            `INSERT INTO stock_count_line (count_id, company_id, line_no, item_id, system_qty, counted_qty, unit_cost)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [id, s.companyId, i + 1, l.item, l.system, l.counted, l.cost],
+          );
+        }
+        return { status: 201, body: { count_id: id, doc_number: docNo, status: "DRAFT", lines: lines.length } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-counts\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "count id");
+      const s = await requirePermission(ctx, "STOCK_COUNT.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT approve_and_post_stock_count($1, $2)`, [id, s.userId]);
+        const row = (await c.query(
+          `SELECT count_id, doc_number, status, approved_by, to_char(approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
+             FROM stock_count WHERE count_id = $1`,
+          [id],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
+  // Reconciliation: stock on hand against the ledger, and value against the costing layers. Clean when both lists are empty.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-reconciliation$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_COUNT.VIEW");
+      const quantity = (await ctx.db.query(
+        `SELECT w.code AS warehouse_code, i.code AS item_code, r.balance_qty::text AS balance_qty,
+                r.ledger_qty::text AS ledger_qty, r.difference::text AS difference
+           FROM reconcile_stock($1) r JOIN warehouse w ON w.warehouse_id = r.warehouse_id JOIN item i ON i.item_id = r.item_id`,
+        [s.companyId],
+      )).rows;
+      const value = (await ctx.db.query(
+        `SELECT w.code AS warehouse_code, i.code AS item_code, r.balance_qty::text AS balance_qty, r.layer_qty::text AS layer_qty,
+                r.balance_value::text AS balance_value, r.layer_value::text AS layer_value
+           FROM reconcile_layers($1) r JOIN warehouse w ON w.warehouse_id = r.out_warehouse JOIN item i ON i.item_id = r.out_item`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: { checked_at: new Date().toISOString(), clean: quantity.length === 0 && value.length === 0, quantity_differences: quantity, value_differences: value } };
+    },
+  },
   // Document numbering. Each (plant, financial year, document type) has one sequence.
   {
     method: "GET",
