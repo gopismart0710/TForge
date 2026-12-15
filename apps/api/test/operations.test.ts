@@ -75,14 +75,14 @@ after(async () => {
 });
 
 test("operations can be created, listed and renamed; the code is unique in the company", async () => {
-  const a = await call("POST", "/operations", token, { code: "CUT", name: "Cutting" });
+  const a = await call("POST", "/operations", token, { name: "Cutting" });
   assert.equal(a.status, 201, JSON.stringify(a.body));
   cutting = a.body.operation_id;
-  const b = await call("POST", "/operations", token, { code: "CRP", name: "Crimping" });
+  const b = await call("POST", "/operations", token, { name: "Crimping" });
   assert.equal(b.status, 201);
   crimping = b.body.operation_id;
-  assert.equal((await call("POST", "/operations", token, { code: "CUT", name: "Cut again" })).status, 409);
-  assert.equal((await call("POST", "/operations", token, { code: "CUT2", name: "  cutting " })).status, 409, "a name already in use is refused too");
+  assert.equal((await call("POST", "/operations", token, { name: "Cutting" })).status, 409, "a name already in use is refused");
+  assert.equal((await call("POST", "/operations", token, { name: "  cutting " })).status, 409, "a name already in use is refused whatever the case or spacing");
   const list = await call("GET", "/operations", viewerToken);
   assert.equal(list.status, 200);
   assert.ok(list.body.some((o: { operation_id: string }) => o.operation_id === cutting));

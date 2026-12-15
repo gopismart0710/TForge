@@ -43,8 +43,10 @@ interface Resource {
   idColumn: string;
   permission: string; // prefix, e.g. CUSTOMER -> CUSTOMER.VIEW and CUSTOMER.CREATE
   fields: FieldSpec[];
-  /** When set, the code is generated on create: this prefix plus a four-digit counter (030). */
+  /** When set, the code is generated on create: this prefix plus a counter (030). */
   autoCode?: string;
+  /** Digits in the counter part of an automatic code. Defaults to four. */
+  autoPad?: number;
   /** When set, two records in the same company cannot have the same name (ignoring case and extra spaces). */
   uniqueName?: boolean;
 }
@@ -115,7 +117,7 @@ const resources: Resource[] = [
     ],
   },
   {
-    path: "operations", table: "operation", idColumn: "operation_id", permission: "OPERATION", uniqueName: true,
+    path: "operations", table: "operation", idColumn: "operation_id", permission: "OPERATION", autoCode: "PRC-", autoPad: 3, uniqueName: true,
     fields: [
       { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
@@ -559,7 +561,7 @@ async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): 
   });
 }
 
-/** Next automatic code for a master: prefix plus a four-digit counter, skipping any code already in use. */
+/** Next automatic code for a master: prefix plus a counter (four digits unless autoPad says otherwise), skipping any code already in use. */
 async function nextAutoCode(c: PoolClient, companyId: string, res: Resource): Promise<string> {
   const prefix = res.autoCode ?? "";
   for (;;) {
@@ -569,7 +571,7 @@ async function nextAutoCode(c: PoolClient, companyId: string, res: Resource): Pr
        RETURNING next_value - 1 AS n`,
       [companyId, res.table],
     )).rows[0].n as number;
-    const code = `${prefix}${String(n).padStart(4, "0")}`;
+    const code = `${prefix}${String(n).padStart(res.autoPad ?? 4, "0")}`;
     const taken = (await c.query(`SELECT 1 FROM ${res.table} WHERE company_id = $1 AND code = $2`, [companyId, code])).rowCount;
     if (!taken) return code;
   }
