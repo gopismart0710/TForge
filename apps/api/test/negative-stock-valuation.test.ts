@@ -133,3 +133,46 @@ test("the negative-posting switch can no longer be used to bypass an exception",
       [fifo.company, fifo.plant, fifo.warehouse, fifo.item]),
     /NEGATIVE_NOT_ALLOWED/);
 });
+
+test("FIFO: stock received later settles the negative quantity; the difference to purchase cost is a variance", async () => {
+  // Stock is at -4 with value -80 (the shortfall was valued at 20 each). Receive 10 at 25 (value 250).
+  await receive(fifo, 10, 25);
+  // 4 units settle the negative at their cover of 80; they cost 100 at purchase, so the variance is 20.
+  const b = await balance(fifo);
+  assert.equal(b.qty, "6.000");
+  assert.equal(b.value, "150.00"); // 6 units left at 25
+  const v = (await db.query(
+    `SELECT settled_qty::text AS s, cover_value::text AS c, purchase_value::text AS p, variance_amount::text AS v
+       FROM stock_cost_variance WHERE company_id=$1 AND item_id=$2`, [fifo.company, fifo.item])).rows[0];
+  assert.equal(v.s, "4.000");
+  assert.equal(v.c, "80.00");
+  assert.equal(v.p, "100.00");
+  assert.equal(v.v, "20.00");
+});
+
+test("FIFO: after settlement the books still agree", async () => {
+  const layers = (await db.query(`SELECT count(*)::int AS n FROM reconcile_layers($1)`, [fifo.company])).rows[0].n;
+  const qty = (await db.query(`SELECT count(*)::int AS n FROM reconcile_stock($1)`, [fifo.company])).rows[0].n;
+  assert.equal(layers, 0);
+  assert.equal(qty, 0);
+});
+
+test("weighted average: a receipt smaller than the negative settles part of it, and the rest stays negative", async () => {
+  // Average company is at -4 with value -80. Receive 2 at 25 (value 50): settles 2 at cover 40, purchase 50, variance 10.
+  await receive(avg, 2, 25);
+  const b = await balance(avg);
+  assert.equal(b.qty, "-2.000");
+  assert.equal(b.value, "-40.00");
+  const v = (await db.query(
+    `SELECT variance_amount::text AS v FROM stock_cost_variance WHERE company_id=$1 AND item_id=$2 ORDER BY created_at DESC LIMIT 1`,
+    [avg.company, avg.item])).rows[0];
+  assert.equal(v.v, "10.00");
+});
+
+test("weighted average: a receipt larger than the remaining negative settles it and leaves the rest in stock", async () => {
+  // Now at -2 with value -40. Receive 5 at 30 (value 150): settles 2 at cover 40, purchase 60, variance 20.
+  await receive(avg, 5, 30);
+  const b = await balance(avg);
+  assert.equal(b.qty, "3.000");
+  assert.equal(b.value, "90.00"); // 3 units at 30
+});
