@@ -178,7 +178,7 @@ const resources: Resource[] = [
 ];
 
 /** Approval types in the approval matrix (migration 024). */
-const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE"];
+const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER"];
 
 /** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
 const RESET_MAX_ATTEMPTS = 5;
@@ -438,7 +438,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   return { ...head, components };
 }
 
-const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT"];
+const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT"];
 const RULE_MESSAGES: Record<string, string> = {
   REVERSAL_ISSUED: "some of the goods from this receipt have already been issued, so it cannot be reversed; return those goods to the supplier instead",
   REVERSAL_NEEDS_FIFO: "receipts can only be reversed when stock is valued by FIFO",
@@ -752,6 +752,224 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       return result;
     },
   },
+  // Stock adjustments (Stage 5A). Maker-checker: the creator cannot approve; approving posts the lines at once.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-adjustments$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_ADJ.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT a.adjustment_id, a.doc_number, to_char(a.doc_date, 'YYYY-MM-DD') AS doc_date, a.status, p.code AS plant_code,
+                (SELECT count(*)::int FROM stock_adjustment_line l WHERE l.adjustment_id = a.adjustment_id) AS line_count
+           FROM stock_adjustment a JOIN plant p ON p.plant_id = a.plant_id
+          WHERE a.company_id = $1 ORDER BY a.doc_date DESC, a.doc_number DESC`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-adjustments\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "adjustment id");
+      const s = await requirePermission(ctx, "STOCK_ADJ.VIEW");
+      const head = (await ctx.db.query(
+        `SELECT a.adjustment_id, a.doc_number, to_char(a.doc_date, 'YYYY-MM-DD') AS doc_date, a.status, a.remarks, a.plant_id,
+                a.created_by, a.approved_by, to_char(a.approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
+           FROM stock_adjustment a WHERE a.adjustment_id = $1 AND a.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "stock adjustment not found");
+      const lines = (await ctx.db.query(
+        `SELECT l.line_id, l.line_no, l.warehouse_id, w.code AS warehouse_code, l.item_id, i.code AS item_code, i.description,
+                l.qty::text AS qty, l.unit_cost::text AS unit_cost, l.reason_code, l.remarks
+           FROM stock_adjustment_line l
+           JOIN warehouse w ON w.warehouse_id = l.warehouse_id
+           JOIN item i ON i.item_id = l.item_id
+          WHERE l.adjustment_id = $1 ORDER BY l.line_no`,
+        [id],
+      )).rows;
+      return { status: 200, body: { ...head, lines } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-adjustments$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_ADJ.CREATE");
+      const b = bodyObject(ctx.body);
+      const plant = requireUuid(b.plant_id, "plant_id");
+      const fy = requireUuid(b.fy_id, "fy_id");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      if (!Array.isArray(b.lines) || b.lines.length === 0) throw new HttpError(400, "VALIDATION", "at least one line is needed");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const plantOk = (await c.query(`SELECT 1 FROM plant WHERE plant_id=$1 AND company_id=$2 AND is_active`, [plant, s.companyId])).rowCount;
+        if (!plantOk) throw new HttpError(400, "REFERENCE", "plant does not exist, or is deactivated, in this company");
+        const lines: { warehouse: string; item: string; qty: string; unit_cost: string | null; reason: string; remarks: string | null }[] = [];
+        for (const [i, raw] of (b.lines as unknown[]).entries()) {
+          const where = `line ${i + 1}`;
+          const l = bodyObject(raw);
+          const warehouse = requireUuid(l.warehouse_id, `${where} warehouse_id`);
+          const item = requireUuid(l.item_id, `${where} item_id`);
+          const qtyText = typeof l.qty === "number" ? String(l.qty) : typeof l.qty === "string" ? l.qty : "";
+          if (!/^-?\d+(\.\d{1,3})?$/.test(qtyText) || Number(qtyText) === 0) throw new HttpError(400, "VALIDATION", `${where} qty must be a non-zero quantity with up to 3 decimals; use a minus sign to reduce stock`);
+          const reason = typeof l.reason_code === "string" ? l.reason_code : "";
+          if (!["FOUND", "COUNT", "DAMAGED", "EXPIRED", "LOST", "OTHER"].includes(reason)) throw new HttpError(400, "VALIDATION", `${where} reason_code must be one of FOUND, COUNT, DAMAGED, EXPIRED, LOST, OTHER`);
+          let unitCost: string | null = null;
+          if (l.unit_cost !== undefined && l.unit_cost !== null && l.unit_cost !== "") {
+            const uc = typeof l.unit_cost === "number" ? String(l.unit_cost) : String(l.unit_cost);
+            if (!/^\d+(\.\d{1,4})?$/.test(uc)) throw new HttpError(400, "VALIDATION", `${where} unit_cost must be an amount of zero or more`);
+            unitCost = uc;
+          }
+          if (Number(qtyText) > 0 && unitCost === null) throw new HttpError(400, "VALIDATION", `${where} is an increase, so it needs a unit_cost`);
+          const wPlant = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2`, [warehouse, s.companyId])).rows[0]?.plant_id;
+          if (wPlant !== plant) throw new HttpError(400, "REFERENCE", `${where} warehouse must belong to the chosen plant`);
+          const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id=$1 AND company_id=$2 AND is_active`, [item, s.companyId])).rowCount;
+          if (!itemOk) throw new HttpError(400, "REFERENCE", `${where} item does not exist, or is deactivated, in this company`);
+          lines.push({ warehouse, item, qty: qtyText, unit_cost: unitCost, reason, remarks: typeof l.remarks === "string" && l.remarks.trim() ? l.remarks.trim() : null });
+        }
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'ADJ', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO stock_adjustment (company_id, plant_id, fy_id, doc_number, doc_date, remarks, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING adjustment_id`,
+          [s.companyId, plant, fy, docNo, b.doc_date, typeof b.remarks === "string" ? b.remarks : null, s.userId],
+        )).rows[0].adjustment_id as string;
+        for (const [i, l] of lines.entries()) {
+          await c.query(
+            `INSERT INTO stock_adjustment_line (adjustment_id, company_id, line_no, warehouse_id, item_id, qty, unit_cost, reason_code, remarks)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [id, s.companyId, i + 1, l.warehouse, l.item, l.qty, l.unit_cost, l.reason, l.remarks],
+          );
+        }
+        return { status: 201, body: { adjustment_id: id, doc_number: docNo, status: "DRAFT", lines: lines.length } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-adjustments\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "adjustment id");
+      const s = await requirePermission(ctx, "STOCK_ADJ.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT approve_and_post_stock_adjustment($1, $2)`, [id, s.userId]);
+        const row = (await c.query(
+          `SELECT adjustment_id, doc_number, status, approved_by, to_char(approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
+             FROM stock_adjustment WHERE adjustment_id = $1`,
+          [id],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  },
+  // Stock transfers (Stage 5A): DRAFT -> APPROVED -> IN_TRANSIT (dispatch) -> RECEIVED.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-transfers$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "STOCK_TRF.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT t.transfer_id, t.doc_number, to_char(t.doc_date, 'YYYY-MM-DD') AS doc_date, t.status,
+                fw.code AS from_code, tw.code AS to_code,
+                (SELECT count(*)::int FROM stock_transfer_line l WHERE l.transfer_id = t.transfer_id) AS line_count
+           FROM stock_transfer t
+           JOIN warehouse fw ON fw.warehouse_id = t.from_warehouse_id
+           JOIN warehouse tw ON tw.warehouse_id = t.to_warehouse_id
+          WHERE t.company_id = $1 ORDER BY t.doc_date DESC, t.doc_number DESC`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/stock-transfers\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "transfer id");
+      const s = await requirePermission(ctx, "STOCK_TRF.VIEW");
+      const head = (await ctx.db.query(
+        `SELECT t.transfer_id, t.doc_number, to_char(t.doc_date, 'YYYY-MM-DD') AS doc_date, t.status, t.remarks,
+                t.from_warehouse_id, fw.code AS from_code, t.to_warehouse_id, tw.code AS to_code,
+                to_char(t.approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at, to_char(t.dispatched_at, 'YYYY-MM-DD HH24:MI') AS dispatched_at,
+                to_char(t.received_at, 'YYYY-MM-DD HH24:MI') AS received_at
+           FROM stock_transfer t
+           JOIN warehouse fw ON fw.warehouse_id = t.from_warehouse_id
+           JOIN warehouse tw ON tw.warehouse_id = t.to_warehouse_id
+          WHERE t.transfer_id = $1 AND t.company_id = $2`,
+        [id, s.companyId],
+      )).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "stock transfer not found");
+      const lines = (await ctx.db.query(
+        `SELECT l.line_no, l.item_id, i.code AS item_code, i.description, l.qty::text AS qty,
+                l.dispatched_value::text AS dispatched_value
+           FROM stock_transfer_line l JOIN item i ON i.item_id = l.item_id
+          WHERE l.transfer_id = $1 ORDER BY l.line_no`,
+        [id],
+      )).rows;
+      return { status: 200, body: { ...head, lines } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-transfers$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_TRF.CREATE");
+      const b = bodyObject(ctx.body);
+      const fy = requireUuid(b.fy_id, "fy_id");
+      const from = requireUuid(b.from_warehouse_id, "from_warehouse_id");
+      const to = requireUuid(b.to_warehouse_id, "to_warehouse_id");
+      if (from === to) throw new HttpError(400, "VALIDATION", "the sending and receiving stores must be different");
+      if (typeof b.doc_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.doc_date)) throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
+      if (!Array.isArray(b.lines) || b.lines.length === 0) throw new HttpError(400, "VALIDATION", "at least one line is needed");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const fromPlant = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2 AND is_active`, [from, s.companyId])).rows[0]?.plant_id as string | undefined;
+        const toPlant = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2 AND is_active`, [to, s.companyId])).rows[0]?.plant_id as string | undefined;
+        if (!fromPlant) throw new HttpError(400, "REFERENCE", "from_warehouse_id does not exist, or is deactivated, in this company");
+        if (!toPlant) throw new HttpError(400, "REFERENCE", "to_warehouse_id does not exist, or is deactivated, in this company");
+        const lines: { item: string; qty: string }[] = [];
+        for (const [i, raw] of (b.lines as unknown[]).entries()) {
+          const where = `line ${i + 1}`;
+          const l = bodyObject(raw);
+          const item = requireUuid(l.item_id, `${where} item_id`);
+          const qty = requireQty(l.qty, `${where} qty`);
+          const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id=$1 AND company_id=$2 AND is_active`, [item, s.companyId])).rowCount;
+          if (!itemOk) throw new HttpError(400, "REFERENCE", `${where} item does not exist, or is deactivated, in this company`);
+          lines.push({ item, qty });
+        }
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'TRF', NULL) AS n`, [s.companyId, fromPlant, fy])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO stock_transfer (company_id, fy_id, doc_number, doc_date, from_warehouse_id, to_warehouse_id, remarks, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING transfer_id`,
+          [s.companyId, fy, docNo, b.doc_date, from, to, typeof b.remarks === "string" ? b.remarks : null, s.userId],
+        )).rows[0].transfer_id as string;
+        for (const [i, l] of lines.entries()) {
+          await c.query(
+            `INSERT INTO stock_transfer_line (transfer_id, company_id, line_no, item_id, qty) VALUES ($1,$2,$3,$4,$5)`,
+            [id, s.companyId, i + 1, l.item, l.qty],
+          );
+        }
+        return { status: 201, body: { transfer_id: id, doc_number: docNo, status: "DRAFT", lines: lines.length } };
+      });
+    },
+  },
+  ...(["approve", "dispatch", "receive"] as const).map((action) => ({
+    method: "POST",
+    pattern: new RegExp(`^/api/v1/stock-transfers/[0-9a-fA-F-]{36}/${action}$`),
+    handler: async (ctx: Ctx, path: string): Promise<Result> => {
+      const id = requireUuid(path.split("/")[4], "transfer id");
+      const s = await requirePermission(ctx, action === "approve" ? "STOCK_TRF.CREATE" : "STOCK_TRF.MOVE");
+      const fn = action === "approve" ? "approve_stock_transfer" : action === "dispatch" ? "dispatch_stock_transfer" : "receive_stock_transfer";
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await c.query(`SELECT ${fn}($1, $2)`, [id, s.userId]);
+        const row = (await c.query(
+          `SELECT transfer_id, doc_number, status FROM stock_transfer WHERE transfer_id = $1`,
+          [id],
+        )).rows[0];
+        return { status: 200, body: row };
+      });
+    },
+  })),
   // Document numbering. Each (plant, financial year, document type) has one sequence.
   {
     method: "GET",
