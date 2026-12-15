@@ -44,7 +44,7 @@ async function login(username: string) {
   return (await res.json()).token as string;
 }
 
-const VALID = { source_doc_type: "ISSUE_PROD", reason: "Line stopped; material already consumed on the floor" };
+const VALID = { source_doc_type: "JOB_CARD_ISSUE", source_doc_id: randomUUID(), reason: "Line stopped; material already consumed on the floor" };
 
 before(async () => {
   db = new pg.Pool({ connectionString: CONN, max: 8 });
@@ -123,9 +123,9 @@ test("the admin can reject a request, and it stays rejected", async () => {
 });
 
 test("a request needs a valid source, a positive quantity and a reason", async () => {
-  const badSource = await call("POST", "/negative-stock-exceptions", requesterToken, { warehouse_id: warehouse, item_id: item, qty: "1", source_doc_type: "PURCHASE", reason: "x" });
+  const badSource = await call("POST", "/negative-stock-exceptions", requesterToken, { warehouse_id: warehouse, item_id: item, qty: "1", source_doc_type: "PURCHASE", source_doc_id: randomUUID(), reason: "x" });
   assert.equal(badSource.status, 400);
-  const noReason = await call("POST", "/negative-stock-exceptions", requesterToken, { warehouse_id: warehouse, item_id: item, qty: "1", source_doc_type: "ISSUE_PROD", reason: "   " });
+  const noReason = await call("POST", "/negative-stock-exceptions", requesterToken, { warehouse_id: warehouse, item_id: item, qty: "1", source_doc_type: "JOB_CARD_ISSUE", source_doc_id: randomUUID(), reason: "   " });
   assert.equal(noReason.status, 400);
   assert.equal(noReason.body.code, "REASON_REQUIRED");
   const zero = await call("POST", "/negative-stock-exceptions", requesterToken, { warehouse_id: warehouse, item_id: item, qty: "0", ...VALID });

@@ -103,8 +103,8 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - Open: material cost only. Labour and machine cost need rates per operation, not yet modelled. Report has no date filter yet.
 
 - **Negative stock exception (Stage 5, built in parts, decision: option B, admin only).**
-- Part 1 (built, 2026-12-15, migration 044): requests with a reason, raised by a user with STOCK_NEG.REQUEST; approved or rejected only by STOCK_NEG.APPROVE (admin role); the requester cannot decide their own request; each request is decided once. Posting does not yet allow negative stock.
-- Part 2 (not started): valuation of the shortfall at the item's average cost; one use per approval; every negative movement linked to its approval.
+- Part 1 (built, 2026-12-15, migration 044): requests with a reason and a source document (job card issue, job card output, stock adjustment, stock transfer), raised by a user with STOCK_NEG.REQUEST; approved or rejected only by STOCK_NEG.APPROVE (admin role); the requester cannot decide their own request; each request is decided once.
+- Part 2 (built, 2026-12-15, migration 045): a shortfall posts only against an approved request for the same document, warehouse, item and exact quantity; valued at the item's average cost (last known cost if nothing is on hand; refused if no cost is known); one use per approval; the shortfall is kept as a negative cost layer so layers still agree with the balance. The old negative switch is refused.
 - Part 3 (not started): settlement when stock arrives at the average cost (client decision: option 1), with the difference to purchase price in a variance record.
 
 **To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
