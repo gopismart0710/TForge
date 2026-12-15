@@ -33,6 +33,15 @@ interface AppUser { user_id: string; username: string; display_name: string }
 interface Grant { approval_grant_id: string; user_id: string; approval_type: string }
 
 // The approval types a user can be given rights for. The order is the column order on screen.
+type AdminTab = "company" | "stock" | "numbering" | "users" | "resets";
+const ADMIN_TABS: [AdminTab, string][] = [
+  ["company", "Company profile"],
+  ["stock", "Stock and costing"],
+  ["numbering", "Document numbering"],
+  ["users", "Users and access"],
+  ["resets", "Password resets"],
+];
+
 const APPROVAL_LABELS: [string, string][] = [
   ["PURCHASE_ORDER", "Purchase order"],
   ["BOM", "BOM"],
@@ -51,6 +60,7 @@ interface IssuedCode {
 
 export function Admin() {
   const [newOpen, setNewOpen] = useState(false);
+  const [tab, setTab] = useState<AdminTab>("company");
   const [company, setCompany] = useState<Company | null>(null);
   const [seqs, setSeqs] = useState<Seq[]>([]);
   const [plants, setPlants] = useState<Plant[]>([]);
@@ -196,134 +206,116 @@ export function Admin() {
 
   return (
     <section>
-      <h2>Company</h2>
-      {company && (
+      <div className="page-head">
+        <h2>Administration</h2>
+        <p className="muted">Company set-up, stock settings, document numbering and user access.</p>
+      </div>
+      {error && <p className="error">{error}</p>}
+      {message && <p className="ok">{message}</p>}
+
+      <div className="tabs-row" role="tablist" aria-label="Administration sections">
+        {ADMIN_TABS.map(([key, label]) => (
+          <button key={key} type="button" role="tab" aria-selected={tab === key}
+            className={tab === key ? "tab active" : "tab"} onClick={() => setTab(key)}>{label}</button>
+        ))}
+      </div>
+
+      {tab === "company" && company && (
         <form onSubmit={saveCompany} className="card">
-          <label className="field"><span>Name</span>
-            <input value={company.name} onChange={(e) => setCompany({ ...company, name: e.target.value })} required /></label>
-          <label className="field"><span>GSTIN</span>
-            <input value={company.gstin ?? ""} onChange={(e) => setCompany({ ...company, gstin: e.target.value })} /></label>
-          <label className="field"><span>PAN</span>
-            <input value={company.pan ?? ""} onChange={(e) => setCompany({ ...company, pan: e.target.value })} /></label>
-          <label className="field"><span>State code</span>
-            <input value={company.state_code} onChange={(e) => setCompany({ ...company, state_code: e.target.value })} required /></label>
-          <label className="field"><span>Rounding</span>
-            <select value={company.rounding_mode} onChange={(e) => setCompany({ ...company, rounding_mode: e.target.value })}>
-              <option value="PAISE">Paise</option><option value="RUPEE">Rupee</option>
-            </select></label>
-          <label className="field"><span>Costing method</span>
-            <select value={company.valuation_method} onChange={(e) => setCompany({ ...company, valuation_method: e.target.value })}>
-              <option value="FIFO">FIFO</option><option value="WEIGHTED_AVG">Weighted average</option>
-            </select>
-            <small>Can only be changed before the first stock movement.</small></label>
-          <label className="field"><span>Tracking</span>
-            <select value={company.tracking_mode} onChange={(e) => setCompany({ ...company, tracking_mode: e.target.value })}>
-              <option value="NONE">Neither batch nor serial</option><option value="BATCH">Batch tracking</option>
-              <option value="SERIAL">Serial tracking</option><option value="BOTH">Batch and serial</option>
-            </select>
-            <small>Items can be flagged for batch or serial tracking only where the company allows it.</small></label>
-          <label className="field"><span>Warehouses</span>
-            <input type="checkbox" checked={company.use_warehouses} onChange={(e) => setCompany({ ...company, use_warehouses: e.target.checked })} />
-            <small>Turn off for clients who keep stock by plant only. Each plant then uses one default warehouse per kind. Refresh the page after changing this.</small></label>
-          <button type="submit">Save company</button>
-        </form>
-      )}
-
-      <h2>Document numbering</h2>
-      <table>
-        <thead><tr><th>Plant</th><th>Year</th><th>Type</th><th>Prefix</th><th>Next number</th></tr></thead>
-        <tbody>
-          {seqs.map((s) => (
-            <tr key={`${s.plant_id}-${s.fy_id}-${s.doc_type}`}>
-              <td>{s.plant_code}</td><td>{s.fy_code}</td><td>{s.doc_type}</td><td>{s.prefix}</td><td>{String(s.next_value)}</td>
-            </tr>
-          ))}
-          {seqs.length === 0 && <tr><td colSpan={5}>No numbers issued yet.</td></tr>}
-        </tbody>
-      </table>
-
-      <form onSubmit={saveSeq} className="card">
-        <h3>Set a sequence</h3>
-        <label className="field"><span>Plant</span>
-          <select value={seq.plant_id} required onChange={(e) => setSeq({ ...seq, plant_id: e.target.value })}>
-            <option value="">-</option>
-            {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} {p.name}</option>)}
-          </select></label>
-        <label className="field"><span>Financial year</span>
-          <select value={seq.fy_id} required onChange={(e) => setSeq({ ...seq, fy_id: e.target.value })}>
-            <option value="">-</option>
-            {years.map((y) => <option key={y.fy_id} value={y.fy_id}>{y.code}</option>)}
-          </select></label>
-        <label className="field"><span>Document type (e.g. PO)</span>
-          <input value={seq.doc_type} required maxLength={6} onChange={(e) => setSeq({ ...seq, doc_type: e.target.value })} /></label>
-        <label className="field"><span>Prefix</span>
-          <input value={seq.prefix} maxLength={10} onChange={(e) => setSeq({ ...seq, prefix: e.target.value })} /></label>
-        <label className="field"><span>Next number</span>
-          <input type="number" min={1} value={seq.next_value} required onChange={(e) => setSeq({ ...seq, next_value: e.target.value })} /></label>
-        <button type="submit">Save numbering</button>
-      </form>
-
-      <h2>Password reset requests <button type="button" className="secondary" onClick={() => void loadRequests()}>Refresh</button></h2>
-      <table>
-        <thead><tr><th>User name</th><th>Name</th><th>Requested</th><th>Status</th><th></th></tr></thead>
-        <tbody>
-          {requests.map((r) => (
-            <tr key={r.reset_id}>
-              <td>{r.username}</td><td>{r.display_name}</td>
-              <td>{new Date(r.requested_at).toLocaleString("en-IN")}</td>
-              <td>{r.status === "CODE_ISSUED" ? "Code issued, not yet used" : "Waiting for a code"}</td>
-              <td><button type="button" onClick={() => void generateCode(r)}>Generate code</button></td>
-            </tr>
-          ))}
-          {requests.length === 0 && <tr><td colSpan={5}>No open requests.</td></tr>}
-        </tbody>
-      </table>
-      {issued && (
-        <div className="card" role="status">
-          <p>Code for <b>{issued.display_name}</b> (user name <b>{issued.username}</b>):</p>
-          <p style={{ fontSize: 28, letterSpacing: 6, fontWeight: 700 }}>{issued.code}</p>
-          <p>Confirm the person before you give this code. It works once, for {issued.expires_in_minutes} minutes, and only for {issued.username}. It is not shown again.</p>
-        </div>
-      )}
-
-      <button onClick={() => setNewOpen(true)}>Add users</button>
-      {newOpen && (
-        <Modal title="Add users" onClose={() => setNewOpen(false)}>
-          <form className="card grid" onSubmit={createUsers}>
-        <label>Name prefix
-          <input value={bulk.prefix} onChange={(e) => setBulk({ ...bulk, prefix: e.target.value })} required />
-        </label>
-        <label>From
-          <input type="number" min={1} value={bulk.from} onChange={(e) => setBulk({ ...bulk, from: e.target.value })} required />
-        </label>
-        <label>To
-          <input type="number" min={1} value={bulk.to} onChange={(e) => setBulk({ ...bulk, to: e.target.value })} required />
-        </label>
-        <p className="full muted">Creates users such as "User 1" to "User 15", with sign-in names user1 to user15. They cannot sign in until each sets a password (Forgot password, then a code from this screen).</p>
-        <div className="full actions"><button type="submit">Create users</button></div>
-      </form>
-        </Modal>
-      )}
-
-      {renaming && (
-        <form className="card grid" onSubmit={saveRename}>
-          <h3 className="full">Change user {renaming.username}</h3>
-          <label>Display name
-            <input value={rename.display_name} maxLength={60} required onChange={(e) => setRename({ ...rename, display_name: e.target.value })} />
-          </label>
-          <label>Sign-in name
-            <input value={rename.username} minLength={3} maxLength={30} required onChange={(e) => setRename({ ...rename, username: e.target.value })} />
-          </label>
-          <p className="full muted">The sign-in name is what the person types at sign-in. Changes are recorded in the audit trail.</p>
-          <div className="full actions">
-            <button type="submit">Save</button>
-            <button type="button" className="link" onClick={() => setRenaming(null)}>Cancel</button>
+          <h3>Company profile</h3>
+          <p className="muted">Legal name and registration details printed on documents.</p>
+          <div className="grid">
+            <label className="field"><span>Name</span>
+              <input value={company.name} onChange={(e) => setCompany({ ...company, name: e.target.value })} required /></label>
+            <label className="field"><span>GSTIN</span>
+              <input value={company.gstin ?? ""} onChange={(e) => setCompany({ ...company, gstin: e.target.value })} /></label>
+            <label className="field"><span>PAN</span>
+              <input value={company.pan ?? ""} onChange={(e) => setCompany({ ...company, pan: e.target.value })} /></label>
+            <label className="field"><span>State code</span>
+              <input value={company.state_code} onChange={(e) => setCompany({ ...company, state_code: e.target.value })} required /></label>
           </div>
+          <div className="actions"><button type="submit">Save company profile</button></div>
         </form>
       )}
 
-      <h2>Users</h2>
-      <table>
+      {tab === "stock" && company && (
+        <form onSubmit={saveCompany} className="card">
+          <h3>Stock and costing</h3>
+          <p className="muted">These settings control how stock, value and item tracking behave across the company.</p>
+          <div className="grid">
+            <label className="field"><span>Rounding</span>
+              <select value={company.rounding_mode} onChange={(e) => setCompany({ ...company, rounding_mode: e.target.value })}>
+                <option value="PAISE">Paise</option><option value="RUPEE">Rupee</option>
+              </select></label>
+            <label className="field"><span>Costing method</span>
+              <select value={company.valuation_method} onChange={(e) => setCompany({ ...company, valuation_method: e.target.value })}>
+                <option value="FIFO">FIFO</option><option value="WEIGHTED_AVG">Weighted average</option>
+              </select>
+              <small>Can only be changed before the first stock movement.</small></label>
+            <label className="field"><span>Item tracking</span>
+              <select value={company.tracking_mode} onChange={(e) => setCompany({ ...company, tracking_mode: e.target.value })}>
+                <option value="NONE">Neither batch nor serial</option><option value="BATCH">Batch tracking</option>
+                <option value="SERIAL">Serial tracking</option><option value="BOTH">Batch and serial</option>
+              </select>
+              <small>Items can be flagged for tracking only where the company allows it.</small></label>
+            <label className="field"><span>Warehouses</span>
+              <span className="check-row">
+                <input type="checkbox" checked={company.use_warehouses} onChange={(e) => setCompany({ ...company, use_warehouses: e.target.checked })} />
+                <span>Use warehouses</span>
+              </span>
+              <small>Turn off for clients who keep stock by plant only. Each plant then uses one default warehouse per kind. Refresh the page after changing this.</small></label>
+          </div>
+          <div className="actions"><button type="submit">Save stock settings</button></div>
+        </form>
+      )}
+
+      {tab === "numbering" && (
+        <>
+          <div className="section-head"><h3>Document numbering</h3></div>
+          <table>
+            <thead><tr><th>Plant</th><th>Year</th><th>Type</th><th>Prefix</th><th>Next number</th></tr></thead>
+            <tbody>
+              {seqs.map((s) => (
+                <tr key={`${s.plant_id}-${s.fy_id}-${s.doc_type}`}>
+                  <td>{s.plant_code}</td><td>{s.fy_code}</td><td>{s.doc_type}</td><td>{s.prefix}</td><td>{String(s.next_value)}</td>
+                </tr>
+              ))}
+              {seqs.length === 0 && <tr><td colSpan={5}>No numbers issued yet.</td></tr>}
+            </tbody>
+          </table>
+
+          <form onSubmit={saveSeq} className="card">
+            <h3>Set a sequence</h3>
+            <div className="grid">
+              <label className="field"><span>Plant</span>
+                <select value={seq.plant_id} required onChange={(e) => setSeq({ ...seq, plant_id: e.target.value })}>
+                  <option value="">-</option>
+                  {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} {p.name}</option>)}
+                </select></label>
+              <label className="field"><span>Financial year</span>
+                <select value={seq.fy_id} required onChange={(e) => setSeq({ ...seq, fy_id: e.target.value })}>
+                  <option value="">-</option>
+                  {years.map((y) => <option key={y.fy_id} value={y.fy_id}>{y.code}</option>)}
+                </select></label>
+              <label className="field"><span>Document type (e.g. PO)</span>
+                <input value={seq.doc_type} required maxLength={6} onChange={(e) => setSeq({ ...seq, doc_type: e.target.value })} /></label>
+              <label className="field"><span>Prefix</span>
+                <input value={seq.prefix} maxLength={10} onChange={(e) => setSeq({ ...seq, prefix: e.target.value })} /></label>
+              <label className="field"><span>Next number</span>
+                <input type="number" min={1} value={seq.next_value} required onChange={(e) => setSeq({ ...seq, next_value: e.target.value })} /></label>
+            </div>
+            <div className="actions"><button type="submit">Save numbering</button></div>
+          </form>
+        </>
+      )}
+
+      {tab === "users" && (
+        <>
+          <div className="section-head">
+            <h3>Users</h3>
+            <button onClick={() => setNewOpen(true)}>Add users</button>
+          </div>
+          <table>
         <thead><tr><th>Sign-in name</th><th>Display name</th><th /></tr></thead>
         <tbody>
           {users.map((u) => (
@@ -334,10 +326,28 @@ export function Admin() {
           ))}
           {users.length === 0 && <tr><td colSpan={3}>No users to show.</td></tr>}
         </tbody>
-      </table>
+          </table>
 
-      <h2>Approval rights</h2>
-      <p>Tick the approvals each user may give. A user cannot approve a document they created. Credit limit override is a separate right.</p>
+
+          {renaming && (
+            <form className="card" onSubmit={saveRename}>
+              <h3>Change user {renaming.username}</h3>
+              <div className="grid">
+                <label className="field"><span>Display name</span>
+                  <input value={rename.display_name} maxLength={60} required onChange={(e) => setRename({ ...rename, display_name: e.target.value })} /></label>
+                <label className="field"><span>Sign-in name</span>
+                  <input value={rename.username} minLength={3} maxLength={30} required onChange={(e) => setRename({ ...rename, username: e.target.value })} /></label>
+              </div>
+              <p className="muted">The sign-in name is what the person types at sign-in. Changes are recorded in the audit trail.</p>
+              <div className="actions">
+                <button type="submit">Save</button>
+                <button type="button" className="link" onClick={() => setRenaming(null)}>Cancel</button>
+              </div>
+            </form>
+          )}
+
+          <div className="section-head"><h3>Approval rights</h3></div>
+          <p className="muted">Tick the approvals each user may give. A user cannot approve a document they created. Credit limit override is a separate right.</p>
       <table>
         <thead>
           <tr><th>User name</th><th>Name</th>{APPROVAL_LABELS.map(([code, label]) => <th key={code}>{label}</th>)}</tr>
@@ -365,8 +375,60 @@ export function Admin() {
         </tbody>
       </table>
 
-      {error && <p className="error">{error}</p>}
-      {message && <p className="ok">{message}</p>}
+
+        </>
+      )}
+
+      {tab === "resets" && (
+        <>
+          <div className="section-head">
+            <h3>Password reset requests</h3>
+            <button type="button" className="secondary" onClick={() => void loadRequests()}>Refresh</button>
+          </div>
+          <table>
+        <thead><tr><th>User name</th><th>Name</th><th>Requested</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          {requests.map((r) => (
+            <tr key={r.reset_id}>
+              <td>{r.username}</td><td>{r.display_name}</td>
+              <td>{new Date(r.requested_at).toLocaleString("en-IN")}</td>
+              <td>{r.status === "CODE_ISSUED" ? "Code issued, not yet used" : "Waiting for a code"}</td>
+              <td><button type="button" onClick={() => void generateCode(r)}>Generate code</button></td>
+            </tr>
+          ))}
+          {requests.length === 0 && <tr><td colSpan={5}>No open requests.</td></tr>}
+        </tbody>
+      </table>
+          {issued && (
+        <div className="card" role="status">
+          <p>Code for <b>{issued.display_name}</b> (user name <b>{issued.username}</b>):</p>
+          <p style={{ fontSize: 28, letterSpacing: 6, fontWeight: 700 }}>{issued.code}</p>
+          <p>Confirm the person before you give this code. It works once, for {issued.expires_in_minutes} minutes, and only for {issued.username}. It is not shown again.</p>
+        </div>
+      )}
+
+
+        </>
+      )}
+
+      {newOpen && (
+        <Modal title="Add users" onClose={() => setNewOpen(false)}>
+          <form className="card grid" onSubmit={createUsers}>
+        <label>Name prefix
+          <input value={bulk.prefix} onChange={(e) => setBulk({ ...bulk, prefix: e.target.value })} required />
+        </label>
+        <label>From
+          <input type="number" min={1} value={bulk.from} onChange={(e) => setBulk({ ...bulk, from: e.target.value })} required />
+        </label>
+        <label>To
+          <input type="number" min={1} value={bulk.to} onChange={(e) => setBulk({ ...bulk, to: e.target.value })} required />
+        </label>
+        <p className="full muted">Creates users such as "User 1" to "User 15", with sign-in names user1 to user15. They cannot sign in until each sets a password (Forgot password, then a code from this screen).</p>
+        <div className="full actions"><button type="submit">Create users</button></div>
+      </form>
+        </Modal>
+      )}
+
     </section>
   );
 }

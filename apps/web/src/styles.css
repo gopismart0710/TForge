@@ -108,3 +108,14 @@ table input, table select { width: 100%; min-width: 0; box-sizing: border-box; }
 .row input, .row select { width: 100%; min-width: 0; box-sizing: border-box; }
 .row-head { font-size: 12px; font-weight: 600; color: #5b6b7c; margin-bottom: 4px; }
 .row-head span { min-width: 0; }
+
+/* Administration screen: corporate layout with tabbed sections. */
+.page-head { margin-bottom: 4px; }
+.page-head h2 { margin-bottom: 2px; }
+.tabs-row { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 2px solid #d9e0e7; margin: 14px 0 0; }
+.tabs-row .tab { border-radius: 6px 6px 0 0; padding: 9px 16px; font-weight: 600; border: 1px solid transparent; border-bottom: 0; margin-bottom: -2px; }
+.tabs-row .tab.active { border-color: #2b5cb8; border-bottom: 2px solid #2b5cb8; }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 18px 0 6px; }
+.section-head h3 { margin: 0; }
+.check-row { display: flex; align-items: center; gap: 8px; }
+.check-row input { width: auto; }
