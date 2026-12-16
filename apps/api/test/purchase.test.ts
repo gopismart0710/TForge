@@ -176,7 +176,7 @@ test("post-rejects: the rejected store must be of kind REJECTED", async () => {
   assert.equal(r.status, 400);
 });
 
-test("post-rejects: a warehouse in another plant is refused with 400 REFERENCE", async () => {
+test("post-rejects: a buyer cannot post using a warehouse in another plant (403 PLANT_NOT_ALLOWED)", async () => {
   const token = await buyerToken();
   const insp = await call("POST", "/inspections", token, {
     plant_id: plant, item_id: item, inspection_type: "INCOMING", source_doc_id: randomUUID(),
@@ -184,8 +184,8 @@ test("post-rejects: a warehouse in another plant is refused with 400 REFERENCE",
   });
   const r = await call("POST", `/inspections/${insp.body.inspection_id}/post-rejects`, token,
     { raw_warehouse_id: otherRaw, reject_warehouse_id: rej });
-  assert.equal(r.status, 400);
-  assert.equal(r.body.code, "REFERENCE");
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, "PLANT_NOT_ALLOWED");
 });
 
 test("purchase return: 2,000 returned reverses 3,500 (1.75 each); the response shows the value removed", async () => {

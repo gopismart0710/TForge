@@ -8,6 +8,13 @@ interface PlantOpt { plant_id: string; code: string; name: string }
 interface Fy { fy_id: string; code: string }
 interface AdjRow { adjustment_id: string; doc_number: string; doc_date: string; status: string; plant_code: string; line_count: number }
 interface AdjLine { line_no: number; warehouse_code: string; item_code: string; description: string; qty: string; unit_cost: string | null; reason_code: string }
+/** Message when the approval matrix needs more signatures before the document posts. */
+function approvalNote(a: { state: string; signed_level: number; levels: number }): string {
+  return a.state === "AWAITING_APPROVAL"
+    ? `Signed (approver ${a.signed_level} of ${a.levels}). A different approver must sign before it posts.`
+    : "Approved.";
+}
+
 interface AdjDetail { adjustment_id: string; doc_number: string; doc_date: string; status: string; remarks: string | null; approved_by: string | null; approved_at: string | null; lines: AdjLine[] }
 interface TrRow { transfer_id: string; doc_number: string; doc_date: string; status: string; from_code: string; to_code: string; line_count: number }
 interface TrLine { line_no: number; item_code: string; description: string; qty: string; dispatched_value: string | null }
@@ -95,9 +102,20 @@ function Adjustments() {
   async function approve(id: string) {
     setBusy(true);
     try {
-      await api("POST", `/stock-adjustments/${id}/approve`, undefined, { idempotencyKey: newKey() });
-      setMessage({ kind: "ok", text: "Approved and posted to stock." });
+      const r = await api<{ approval?: { state: string; signed_level: number; levels: number } }>("POST", `/stock-adjustments/${id}/approve`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: r.approval ? approvalNote(r.approval) : "Approved and posted to stock." });
       setDetail(await api<AdjDetail>("GET", `/stock-adjustments/${id}`));
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
+  async function cancelDraft(id: string) {
+    if (!window.confirm("Cancel this draft? Nothing will be posted to stock.")) return;
+    setBusy(true);
+    try {
+      await api("POST", `/stock-adjustments/${id}/cancel`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: "Draft cancelled. Nothing was posted." });
+      setDetail(null);
       await load();
     } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
     finally { setBusy(false); }
@@ -142,6 +160,7 @@ function Adjustments() {
           </table>
           <div className="actions">
             {detail.status === "DRAFT" && <button onClick={() => void approve(detail.adjustment_id)} disabled={busy}>Approve and post</button>}
+            {detail.status === "DRAFT" && <button type="button" className="secondary" onClick={() => void cancelDraft(detail.adjustment_id)} disabled={busy}>Cancel draft</button>}
             <button type="button" className="secondary" onClick={() => setDetail(null)}>Close</button>
           </div>
         </div>
@@ -192,7 +211,14 @@ function Adjustments() {
 }
 
 function Transfers() {
-  const { years, stores, items } = useLookups();
+  const { plants, years, stores, items } = useLookups();
+  // The sending store is limited to the user's own plants (all plants for management); the receiving store can be any plant.
+  const [myPlants, setMyPlants] = useState<string[] | null | undefined>(undefined);
+  useEffect(() => {
+    api<{ plants: string[] | null }>("GET", "/auth/me").then((me) => setMyPlants(me.plants)).catch(() => setMyPlants(undefined));
+  }, []);
+  const fromChoices = myPlants === undefined ? [] : stores.filter((w) => myPlants === null || myPlants.includes(w.plant_id));
+  const plantCode = (id: string) => plants.find((p) => p.plant_id === id)?.code ?? "";
   const [rows, setRows] = useState<TrRow[]>([]);
   const [detail, setDetail] = useState<TrDetail | null>(null);
   const [open, setOpen] = useState(false);
@@ -225,9 +251,20 @@ function Transfers() {
   async function step(id: string, action: "approve" | "dispatch" | "receive") {
     setBusy(true);
     try {
-      await api("POST", `/stock-transfers/${id}/${action}`, undefined, { idempotencyKey: newKey() });
-      setMessage({ kind: "ok", text: action === "approve" ? "Transfer approved." : action === "dispatch" ? "Goods dispatched; they are in transit." : "Goods received into the receiving store." });
+      const r = await api<{ approval?: { state: string; signed_level: number; levels: number } }>("POST", `/stock-transfers/${id}/${action}`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: r.approval ? approvalNote(r.approval) : action === "approve" ? "Transfer approved." : action === "dispatch" ? "Goods dispatched; they are in transit." : "Goods received into the receiving store." });
       setDetail(await api<TrDetail>("GET", `/stock-transfers/${id}`));
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
+  async function cancelDraft(id: string) {
+    if (!window.confirm("Cancel this draft? Nothing will be moved.")) return;
+    setBusy(true);
+    try {
+      await api("POST", `/stock-transfers/${id}/cancel`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: "Draft cancelled. Nothing was moved." });
+      setDetail(null);
       await load();
     } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
     finally { setBusy(false); }
@@ -270,6 +307,7 @@ function Transfers() {
           </table>
           <div className="actions">
             {detail.status === "DRAFT" && <button onClick={() => void step(detail.transfer_id, "approve")} disabled={busy}>Approve</button>}
+            {detail.status === "DRAFT" && <button type="button" className="secondary" onClick={() => void cancelDraft(detail.transfer_id)} disabled={busy}>Cancel draft</button>}
             {detail.status === "APPROVED" && <button onClick={() => void step(detail.transfer_id, "dispatch")} disabled={busy}>Dispatch</button>}
             {detail.status === "IN_TRANSIT" && <button onClick={() => void step(detail.transfer_id, "receive")} disabled={busy}>Receive</button>}
             <button type="button" className="secondary" onClick={() => setDetail(null)}>Close</button>
@@ -286,13 +324,13 @@ function Transfers() {
               </select></label>
             <label>Date
               <input type="date" value={head.doc_date} required onChange={(e) => setHead({ ...head, doc_date: e.target.value })} /></label>
-            <label>From store
+            <label>From store (your plant)
               <select value={head.from} required onChange={(e) => setHead({ ...head, from: e.target.value })}>
-                <option value="">-</option>{stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
+                <option value="">-</option>{fromChoices.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{plantCode(w.plant_id)} · {w.code} – {w.name}</option>)}
               </select></label>
-            <label>To store
+            <label>To store (receiving plant)
               <select value={head.to} required onChange={(e) => setHead({ ...head, to: e.target.value })}>
-                <option value="">-</option>{stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
+                <option value="">-</option>{stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{plantCode(w.plant_id)} · {w.code} – {w.name}</option>)}
               </select></label>
             <div className="full">
               <table>
@@ -319,7 +357,7 @@ function Transfers() {
 }
 
 interface CountRow { count_id: string; doc_number: string; doc_date: string; status: string; plant_code: string; warehouse_code: string; line_count: number }
-interface CountLine { line_no: number; item_code: string; description: string; system_qty: string; counted_qty: string; variance: string; posted_variance: string | null }
+interface CountLine { line_no: number; item_id: string; item_code: string; description: string; system_qty: string; counted_qty: string; unit_cost?: string | null; variance: string; posted_variance: string | null }
 interface CountDetail { count_id: string; doc_number: string; doc_date: string; status: string; warehouse_code: string; approved_at: string | null; lines: CountLine[] }
 interface Recon { checked_at: string; clean: boolean; quantity_differences: { warehouse_code: string; item_code: string; balance_qty: string; ledger_qty: string; difference: string }[]; value_differences: { warehouse_code: string; item_code: string; balance_qty: string; layer_qty: string; balance_value: string; layer_value: string }[] }
 
@@ -332,8 +370,17 @@ function Counts() {
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [head, setHead] = useState({ plant_id: "", fy_id: "", warehouse_id: "", doc_date: today(), remarks: "" });
   const [lines, setLines] = useState([{ item_id: "", counted_qty: "", unit_cost: "" }]);
+  // Set when a draft count is being edited; the header stays as it was saved.
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   async function load() { setRows(await api<CountRow[]>("GET", "/stock-counts")); }
+
+  function startEdit(d: CountDetail) {
+    setEditingId(d.count_id);
+    setLines(d.lines.map((l) => ({ item_id: l.item_id, counted_qty: l.counted_qty, unit_cost: l.unit_cost ?? "" })));
+    setMessage(null);
+    setOpen(true);
+  }
   useEffect(() => { void load().catch((e) => setMessage({ kind: "error", text: explain(e) })); }, []);
 
   async function open_(id: string) { setMessage(null); setDetail(await api<CountDetail>("GET", `/stock-counts/${id}`)); }
@@ -343,6 +390,17 @@ function Counts() {
     if (lines.some((l) => !QTY.test(l.counted_qty))) { setMessage({ kind: "error", text: "Each line needs the counted quantity (zero or more)." }); return; }
     setBusy(true);
     try {
+      if (editingId) {
+        await api("PUT", `/stock-counts/${editingId}`, {
+          lines: lines.map((l) => ({ item_id: l.item_id, counted_qty: l.counted_qty, unit_cost: l.unit_cost || undefined })),
+        });
+        setMessage({ kind: "ok", text: "Draft count updated. Its book quantities were refreshed from stock." });
+        setDetail(await api<CountDetail>("GET", `/stock-counts/${editingId}`));
+        setEditingId(null);
+        setOpen(false);
+        await load();
+        return;
+      }
       const r = await api<{ doc_number: string }>("POST", "/stock-counts", {
         plant_id: head.plant_id, fy_id: head.fy_id, warehouse_id: head.warehouse_id, doc_date: head.doc_date, remarks: head.remarks,
         lines: lines.map((l) => ({ item_id: l.item_id, counted_qty: l.counted_qty, unit_cost: l.unit_cost || undefined })),
@@ -364,6 +422,17 @@ function Counts() {
     } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
     finally { setBusy(false); }
   }
+  async function cancelDraft(id: string) {
+    if (!window.confirm("Cancel this draft? Nothing will be posted to stock.")) return;
+    setBusy(true);
+    try {
+      await api("POST", `/stock-counts/${id}/cancel`, undefined, { idempotencyKey: newKey() });
+      setMessage({ kind: "ok", text: "Draft cancelled. Nothing was posted." });
+      setDetail(null);
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
 
   const storesOf = (plant: string) => stores.filter((w) => w.plant_id === plant);
 
@@ -371,7 +440,7 @@ function Counts() {
     <>
       <div className="section-head">
         <h3>Stock counts</h3>
-        <button onClick={() => { setOpen(true); setHead({ ...head, plant_id: plants[0]?.plant_id ?? "", fy_id: years[0]?.fy_id ?? "" }); }}>New count</button>
+        <button onClick={() => { setEditingId(null); setOpen(true); setHead({ ...head, plant_id: plants[0]?.plant_id ?? "", fy_id: years[0]?.fy_id ?? "" }); }}>New count</button>
       </div>
       <p className="muted">Enter what is physically there. On approval, the difference from the books is posted: plus lines at the cost entered, minus lines at the current cost.</p>
       {message && <p className={message.kind === "ok" ? "ok" : "error"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
@@ -404,14 +473,17 @@ function Counts() {
           </table>
           <div className="actions">
             {detail.status === "DRAFT" && <button onClick={() => void approve(detail.count_id)} disabled={busy}>Approve and post differences</button>}
+            {detail.status === "DRAFT" && <button type="button" className="secondary" onClick={() => startEdit(detail)} disabled={busy}>Edit draft</button>}
+            {detail.status === "DRAFT" && <button type="button" className="secondary" onClick={() => void cancelDraft(detail.count_id)} disabled={busy}>Cancel draft</button>}
             <button type="button" className="secondary" onClick={() => setDetail(null)}>Close</button>
           </div>
         </div>
       )}
 
       {open && (
-        <Modal title="New stock count" onClose={() => setOpen(false)}>
+        <Modal title={editingId ? "Edit draft count" : "New stock count"} onClose={() => { setOpen(false); setEditingId(null); }}>
           <form className="grid" onSubmit={save}>
+            {!editingId && <>
             <label>Plant
               <select value={head.plant_id} required onChange={(e) => setHead({ ...head, plant_id: e.target.value, warehouse_id: "" })}>
                 {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} – {p.name}</option>)}
@@ -426,6 +498,7 @@ function Counts() {
               </select></label>
             <label>Date
               <input type="date" value={head.doc_date} required onChange={(e) => setHead({ ...head, doc_date: e.target.value })} /></label>
+            </>}
             <div className="full">
               <table>
                 <thead><tr><th>Item</th><th>Counted qty</th><th>Unit cost (if above books)</th><th /></tr></thead>
@@ -443,7 +516,7 @@ function Counts() {
               </table>
               <button type="button" className="secondary" onClick={() => setLines([...lines, { item_id: "", counted_qty: "", unit_cost: "" }])}>Add line</button>
             </div>
-            <div className="actions full"><button type="submit" disabled={busy}>Save count</button></div>
+            <div className="actions full"><button type="submit" disabled={busy}>{editingId ? "Save changes" : "Save count"}</button></div>
           </form>
         </Modal>
       )}

@@ -10,6 +10,7 @@ interface PoLineFill { item_id: string; qty: string; rate: string; received_qty:
 interface ReceiptRow { goods_receipt_id: string; doc_number: string; doc_date: string; total_value: string; supplier_code: string; supplier_invoice_no: string | null }
 interface Saved { goods_receipt_id: string; doc_number: string; total_value: string }
 interface Line { item_id: string; qty: string; unit_rate: string }
+interface Plant { plant_id: string; code: string; name: string }
 
 const QTY = /^\d+(\.\d{1,3})?$/;
 const RATE = /^\d{1,12}(\.\d{1,4})?$/;
@@ -19,6 +20,9 @@ export function Inward() {
   const [newOpen, setNewOpen] = useState(false);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [stores, setStores] = useState<Warehouse[]>([]);
+  const [plants, setPlants] = useState<Plant[]>([]);
+  // The plants this user works in, from the login; null means all plants (management). undefined until loaded.
+  const [myPlants, setMyPlants] = useState<string[] | null | undefined>(undefined);
   const [items, setItems] = useState<Item[]>([]);
   const [years, setYears] = useState<Fy[]>([]);
   const [receipts, setReceipts] = useState<ReceiptRow[]>([]);
@@ -31,6 +35,9 @@ export function Inward() {
   // Receipt form
   const [supplier, setSupplier] = useState("");
   const [store, setStore] = useState("");
+  // Stores the user may receive into: their own plant's raw material stores (all plants for management).
+  const storeChoices = myPlants === undefined ? [] : stores.filter((w) => myPlants === null || myPlants.includes(w.plant_id));
+  const plantCode = (id: string) => plants.find((p) => p.plant_id === id)?.code ?? "";
   const [docDate, setDocDate] = useState(new Date().toISOString().slice(0, 10));
   const [invoiceNo, setInvoiceNo] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
@@ -72,13 +79,20 @@ export function Inward() {
       api<Item[]>("GET", "/items"),
       api<Fy[]>("GET", "/financial-years"),
       api<ReceiptRow[]>("GET", "/goods-receipts"),
+      api<Plant[]>("GET", "/lookups/plants"),
+      api<{ plants: string[] | null }>("GET", "/auth/me"),
     ])
-      .then(([s, w, i, y, r]) => {
+      .then(([s, w, i, y, r, p, me]) => {
         setSuppliers(s);
         setStores(w.filter((x) => x.kind === "RAW"));
         setItems(i);
         setYears(y);
         setReceipts(r);
+        setPlants(p);
+        setMyPlants(me.plants);
+        // A user with one raw material store (their plant's) is set to it; the screen never asks for a plant.
+        const mine = w.filter((x) => x.kind === "RAW" && (me.plants === null || me.plants.includes(x.plant_id)));
+        if (mine.length === 1) setStore(mine[0].warehouse_id);
       })
       .catch((err) => setLoadError(explain(err)));
   }, []);
@@ -197,8 +211,9 @@ export function Inward() {
         <label>Raw material store
           <select value={store} onChange={(e) => setStore(e.target.value)} required>
             <option value="">Choose a store</option>
-            {stores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code} – {w.name}</option>)}
+            {storeChoices.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{plantCode(w.plant_id)} · {w.code} – {w.name}</option>)}
           </select>
+          <small className="muted">Your plant's raw material store. Management sees every plant's stores.</small>
         </label>
         <label>Receipt date
           <input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />

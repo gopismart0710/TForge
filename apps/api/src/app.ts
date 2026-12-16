@@ -140,6 +140,8 @@ const resources: Resource[] = [
       { name: "is_active", kind: "bool" },
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
+      { name: "inspection_required", kind: "bool" },
+      { name: "is_subcontract", kind: "bool" },
     ],
   },
   {
@@ -436,6 +438,32 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
     [version],
   )).rows;
   return { ...head, components };
+}
+
+// Checks and prices the counted lines of a stock count. Used by create and by editing a draft, so both follow the same rules.
+async function countLinesFor(c: PoolClient, companyId: string, warehouse: string, rawLines: unknown): Promise<{ item: string; counted: string; system: string; cost: string | null }[]> {
+        const lines: { item: string; counted: string; system: string; cost: string | null }[] = [];
+        for (const [i, raw] of (rawLines as unknown[]).entries()) {
+          const where = `line ${i + 1}`;
+          const l = bodyObject(raw);
+          const item = requireUuid(l.item_id, `${where} item_id`);
+          const counted = (typeof l.counted_qty === "number" ? String(l.counted_qty) : typeof l.counted_qty === "string" ? l.counted_qty : "");
+          if (!/^\d+(\.\d{1,3})?$/.test(counted)) throw new HttpError(400, "VALIDATION", `${where} counted_qty must be a quantity of zero or more, with up to 3 decimals`);
+          const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id=$1 AND company_id=$2 AND is_active`, [item, companyId])).rowCount;
+          if (!itemOk) throw new HttpError(400, "REFERENCE", `${where} item does not exist, or is deactivated, in this company`);
+          const system = (await c.query(`SELECT coalesce(on_hand_qty,0)::text AS q FROM stock_balance WHERE warehouse_id=$1 AND item_id=$2`, [warehouse, item])).rows[0]?.q ?? "0";
+          let cost: string | null = null;
+          if (l.unit_cost !== undefined && l.unit_cost !== null && l.unit_cost !== "") {
+            const uc = String(l.unit_cost);
+            if (!/^\d+(\.\d{1,4})?$/.test(uc)) throw new HttpError(400, "VALIDATION", `${where} unit_cost must be an amount of zero or more`);
+            cost = uc;
+          }
+          if (Number(counted) > Number(system) && cost === null) {
+            throw new HttpError(400, "VALIDATION", `${where} is above the books (${system}), so it needs a unit_cost`);
+          }
+          lines.push({ item, counted, system, cost });
+        }
+        return lines;
 }
 
 const RULE_CODES = ["R2_STOCK_SHORT", "ITEM_NOT_IN_BOM", "JOB_NOT_IN_PROGRESS", "PROCESS_NOT_RUNNING", "JOB_NOT_OPEN", "RETURN_EXCEEDS_ISSUED", "JOB_NOT_RELEASED", "NOT_RUNNING", "NOT_PAUSED", "ENTRY_NOT_SUPPORTED", "JOB_NOT_DRAFT", "NO_MATERIALS", "MATERIAL_SHORT_AT_SHOP", "OVER_PRODUCED", "OUTPUT_NOT_SUPPORTED", "BOM_NOT_FOUND", "BOM_NOT_DRAFT", "SAME_USER_APPROVAL", "NUMBER_RESET", "COSTING_LOCKED", "APPROVAL_NOT_GRANTED", "APPROVAL_GRANT_DELETE", "APPROVAL_GRANT_FIXED", "CREDIT_LIMIT_EXCEEDED", "SALES_ORDER_NOT_FOUND", "SALES_ORDER_NOT_DRAFT", "REVERSAL_ISSUED", "REVERSAL_NEEDS_FIFO", "REVERSAL_NO_LAYER", "ROUTED_JOB", "ROUTING_INCOMPLETE", "OPERATION_NOT_RUNNING", "OPERATION_NOT_READY", "PREVIOUS_OPERATION_NOT_DONE", "OPERATION_ALREADY_RUNNING", "NOT_ON_ROUTING", "QTY_PENDING", "OPERATION_INCOMPLETE", "LAST_OPERATION", "NOT_LAST_OPERATION", "OVER_JOB_QTY", "AHEAD_OF_PREVIOUS", "ACTION_NOT_SUPPORTED", "OVER_IN_QTY", "REASON_REQUIRED", "INSPECTION_REQUIRED", "ROUTED_OUTPUT", "OVER_PLANNED", "NOT_SUBCONTRACT", "SUBCONTRACT_MATERIAL", "SUBCONTRACT_OUTPUT", "SUBCONTRACT_REJECT", "SUBCONTRACT_LAST", "MATERIAL_AT_VENDOR", "VENDOR_SHORT", "ADJUSTMENT_NOT_FOUND", "ADJUSTMENT_NOT_DRAFT", "WAREHOUSE_PLANT", "TRANSFER_NOT_FOUND", "TRANSFER_NOT_DRAFT", "TRANSFER_NOT_APPROVED", "TRANSFER_NOT_IN_TRANSIT", "COUNT_NOT_FOUND", "COUNT_NOT_DRAFT", "COUNT_COST_REQUIRED", "EXCEPTION_NOT_FOUND", "EXCEPTION_NOT_REQUESTED", "NEGATIVE_NO_COST", "NEGATIVE_NOT_ALLOWED"];
@@ -759,7 +787,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "STOCK_ADJ.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT a.adjustment_id, a.doc_number, to_char(a.doc_date, 'YYYY-MM-DD') AS doc_date, a.status, p.code AS plant_code,
+        `SELECT a.adjustment_id, a.doc_number, to_char(a.doc_date, 'YYYY-MM-DD') AS doc_date, a.status, a.plant_id, p.code AS plant_code,
                 (SELECT count(*)::int FROM stock_adjustment_line l WHERE l.adjustment_id = a.adjustment_id) AS line_count
            FROM stock_adjustment a JOIN plant p ON p.plant_id = a.plant_id
           WHERE a.company_id = $1 ORDER BY a.doc_date DESC, a.doc_number DESC`,
@@ -853,6 +881,8 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       const id = requireUuid(path.split("/")[4], "adjustment id");
       const s = await requirePermission(ctx, "STOCK_ADJ.CREATE");
       return idempotentWrite(ctx, s, path, async (c) => {
+        const gate = await approvalGate(c, s, "STOCK_ADJUSTMENT", id);
+        if (gate && !gate.final) return { status: 200, body: await awaitingBody(c, "STOCK_ADJUSTMENT", id, gate) };
         await c.query(`SELECT approve_and_post_stock_adjustment($1, $2)`, [id, s.userId]);
         const row = (await c.query(
           `SELECT adjustment_id, doc_number, status, approved_by, to_char(approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
@@ -870,7 +900,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "STOCK_TRF.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT t.transfer_id, t.doc_number, to_char(t.doc_date, 'YYYY-MM-DD') AS doc_date, t.status,
+        `SELECT t.transfer_id, t.doc_number, to_char(t.doc_date, 'YYYY-MM-DD') AS doc_date, t.status, t.from_warehouse_id, t.to_warehouse_id,
                 fw.code AS from_code, tw.code AS to_code,
                 (SELECT count(*)::int FROM stock_transfer_line l WHERE l.transfer_id = t.transfer_id) AS line_count
            FROM stock_transfer t
@@ -961,6 +991,10 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       const s = await requirePermission(ctx, action === "approve" ? "STOCK_TRF.CREATE" : "STOCK_TRF.MOVE");
       const fn = action === "approve" ? "approve_stock_transfer" : action === "dispatch" ? "dispatch_stock_transfer" : "receive_stock_transfer";
       return idempotentWrite(ctx, s, path, async (c) => {
+        if (action === "approve") {
+          const gate = await approvalGate(c, s, "STOCK_TRANSFER", id);
+          if (gate && !gate.final) return { status: 200, body: await awaitingBody(c, "STOCK_TRANSFER", id, gate) };
+        }
         await c.query(`SELECT ${fn}($1, $2)`, [id, s.userId]);
         const row = (await c.query(
           `SELECT transfer_id, doc_number, status FROM stock_transfer WHERE transfer_id = $1`,
@@ -977,7 +1011,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "STOCK_COUNT.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT c.count_id, c.doc_number, to_char(c.doc_date, 'YYYY-MM-DD') AS doc_date, c.status, p.code AS plant_code, w.code AS warehouse_code,
+        `SELECT c.count_id, c.doc_number, to_char(c.doc_date, 'YYYY-MM-DD') AS doc_date, c.status, c.plant_id, p.code AS plant_code, w.code AS warehouse_code,
                 (SELECT count(*)::int FROM stock_count_line l WHERE l.count_id = c.count_id) AS line_count
            FROM stock_count c JOIN plant p ON p.plant_id = c.plant_id JOIN warehouse w ON w.warehouse_id = c.warehouse_id
           WHERE c.company_id = $1 ORDER BY c.doc_date DESC, c.doc_number DESC`,
@@ -1025,27 +1059,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       return idempotentWrite(ctx, s, path, async (c) => {
         const wPlant = (await c.query(`SELECT plant_id FROM warehouse WHERE warehouse_id=$1 AND company_id=$2 AND is_active`, [warehouse, s.companyId])).rows[0]?.plant_id;
         if (wPlant !== plant) throw new HttpError(400, "REFERENCE", "the counted store must belong to the chosen plant");
-        const lines: { item: string; counted: string; system: string; cost: string | null }[] = [];
-        for (const [i, raw] of (b.lines as unknown[]).entries()) {
-          const where = `line ${i + 1}`;
-          const l = bodyObject(raw);
-          const item = requireUuid(l.item_id, `${where} item_id`);
-          const counted = (typeof l.counted_qty === "number" ? String(l.counted_qty) : typeof l.counted_qty === "string" ? l.counted_qty : "");
-          if (!/^\d+(\.\d{1,3})?$/.test(counted)) throw new HttpError(400, "VALIDATION", `${where} counted_qty must be a quantity of zero or more, with up to 3 decimals`);
-          const itemOk = (await c.query(`SELECT 1 FROM item WHERE item_id=$1 AND company_id=$2 AND is_active`, [item, s.companyId])).rowCount;
-          if (!itemOk) throw new HttpError(400, "REFERENCE", `${where} item does not exist, or is deactivated, in this company`);
-          const system = (await c.query(`SELECT coalesce(on_hand_qty,0)::text AS q FROM stock_balance WHERE warehouse_id=$1 AND item_id=$2`, [warehouse, item])).rows[0]?.q ?? "0";
-          let cost: string | null = null;
-          if (l.unit_cost !== undefined && l.unit_cost !== null && l.unit_cost !== "") {
-            const uc = String(l.unit_cost);
-            if (!/^\d+(\.\d{1,4})?$/.test(uc)) throw new HttpError(400, "VALIDATION", `${where} unit_cost must be an amount of zero or more`);
-            cost = uc;
-          }
-          if (Number(counted) > Number(system) && cost === null) {
-            throw new HttpError(400, "VALIDATION", `${where} is above the books (${system}), so it needs a unit_cost`);
-          }
-          lines.push({ item, counted, system, cost });
-        }
+        const lines = await countLinesFor(c, s.companyId, warehouse, b.lines);
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'CNT', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
         const id = (await c.query(
           `INSERT INTO stock_count (company_id, plant_id, fy_id, warehouse_id, doc_number, doc_date, remarks, created_by)
@@ -1070,6 +1084,8 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       const id = requireUuid(path.split("/")[4], "count id");
       const s = await requirePermission(ctx, "STOCK_COUNT.CREATE");
       return idempotentWrite(ctx, s, path, async (c) => {
+        const gate = await approvalGate(c, s, "STOCK_COUNT", id);
+        if (gate && !gate.final) return { status: 200, body: await awaitingBody(c, "STOCK_COUNT", id, gate) };
         await c.query(`SELECT approve_and_post_stock_count($1, $2)`, [id, s.userId]);
         const row = (await c.query(
           `SELECT count_id, doc_number, status, approved_by, to_char(approved_at, 'YYYY-MM-DD HH24:MI') AS approved_at
@@ -1187,6 +1203,71 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         `SELECT COALESCE(SUM(variance_amount),0)::numeric(18,2)::text AS total FROM stock_cost_variance WHERE company_id = $1`,
         [s.companyId])).rows[0].total;
       return { status: 200, body: { total_variance: total, rows } };
+    },
+  },
+  // Draft cancel and draft count editing. Posted documents are never changed.
+  {
+    method: "PUT",
+    pattern: /^\/api\/v1\/stock-counts\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_COUNT.CREATE");
+      const id = requireUuid(path.split("/")[4], "count id");
+      const b = bodyObject(ctx.body);
+      if (!Array.isArray(b.lines) || b.lines.length === 0) throw new HttpError(400, "VALIDATION", "at least one counted line is needed");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const head = (await c.query(`SELECT status, warehouse_id FROM stock_count WHERE count_id=$1 AND company_id=$2 FOR UPDATE`, [id, s.companyId])).rows[0];
+        if (!head) throw new HttpError(404, "NOT_FOUND", "stock count not found");
+        if (head.status !== "DRAFT") throw new HttpError(400, "COUNT_NOT_DRAFT", "only a draft count can be changed");
+        const lines = await countLinesFor(c, s.companyId, head.warehouse_id, b.lines);
+        await c.query(`DELETE FROM stock_count_line WHERE count_id=$1`, [id]);
+        for (const [i, l] of lines.entries()) {
+          await c.query(
+            `INSERT INTO stock_count_line (count_id, company_id, line_no, item_id, system_qty, counted_qty, unit_cost)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [id, s.companyId, i + 1, l.item, l.system, l.counted, l.cost],
+          );
+        }
+        return { status: 200, body: { count_id: id, lines: lines.length } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-counts\/[0-9a-fA-F-]{36}\/cancel$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_COUNT.CREATE");
+      const id = requireUuid(path.split("/")[4], "count id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const r = await c.query(`UPDATE stock_count SET status='CANCELLED' WHERE count_id=$1 AND company_id=$2 AND status='DRAFT' RETURNING count_id`, [id, s.companyId]);
+        if (!r.rowCount) throw new HttpError(400, "COUNT_NOT_DRAFT", "only a draft count can be cancelled");
+        return { status: 200, body: { count_id: id, status: "CANCELLED" } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-adjustments\/[0-9a-fA-F-]{36}\/cancel$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_ADJ.CREATE");
+      const id = requireUuid(path.split("/")[4], "adjustment id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const r = await c.query(`UPDATE stock_adjustment SET status='CANCELLED' WHERE adjustment_id=$1 AND company_id=$2 AND status='DRAFT' RETURNING adjustment_id`, [id, s.companyId]);
+        if (!r.rowCount) throw new HttpError(400, "ADJUSTMENT_NOT_DRAFT", "only a draft adjustment can be cancelled");
+        return { status: 200, body: { adjustment_id: id, status: "CANCELLED" } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/stock-transfers\/[0-9a-fA-F-]{36}\/cancel$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STOCK_TRF.CREATE");
+      const id = requireUuid(path.split("/")[4], "transfer id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const r = await c.query(`UPDATE stock_transfer SET status='CANCELLED' WHERE transfer_id=$1 AND company_id=$2 AND status='DRAFT' RETURNING transfer_id`, [id, s.companyId]);
+        if (!r.rowCount) throw new HttpError(400, "TRANSFER_NOT_DRAFT", "only a draft transfer can be cancelled");
+        return { status: 200, body: { transfer_id: id, status: "CANCELLED" } };
+      });
     },
   },
   // Document numbering. Each (plant, financial year, document type) has one sequence.
@@ -1567,7 +1648,9 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
     pattern: /^\/api\/v1\/auth\/me$/,
     handler: async (ctx) => {
       const s = requireSession(ctx);
-      return { status: 200, body: { id: s.userId, username: s.username, companyId: s.companyId } };
+      // plants: the plants this user works in; null means all plants (management).
+      const plants = await plantsAllowed(ctx.db, s);
+      return { status: 200, body: { id: s.userId, username: s.username, companyId: s.companyId, plants } };
     },
   },
 ];
@@ -3302,6 +3385,111 @@ const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 ];
 routes.push(...bulkUserRoutes);
 
+// Approval matrix settings, by section (Stage 9). Management (ADMIN.MANAGE) only.
+const MATRIX_SECTIONS = ["STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT"];
+routes.push({
+  method: "GET",
+  pattern: /^\/api\/v1\/approval-settings$/,
+  handler: async (ctx) => {
+    const s = await requirePermission(ctx, "ADMIN.MANAGE");
+    const rows = (await ctx.db.query(
+      `SELECT section, enabled, threshold_value::text AS threshold_value, levels FROM approval_setting WHERE company_id = $1`,
+      [s.companyId],
+    )).rows;
+    const body = MATRIX_SECTIONS.map((section) => {
+      const r = rows.find((x) => x.section === section);
+      return r ?? { section, enabled: false, threshold_value: "0", levels: 1 };
+    });
+    return { status: 200, body };
+  },
+});
+routes.push({
+  method: "PUT",
+  pattern: /^\/api\/v1\/approval-settings\/[A-Z_]+$/,
+  handler: async (ctx, path) => {
+    const s = await requirePermission(ctx, "ADMIN.MANAGE");
+    const section = path.split("/")[4];
+    if (!MATRIX_SECTIONS.includes(section)) throw new HttpError(400, "VALIDATION", `unknown approval section ${section}`);
+    const b = (ctx.body ?? {}) as Record<string, unknown>;
+    if (typeof b.enabled !== "boolean") throw new HttpError(400, "VALIDATION", "enabled must be true or false");
+    const threshold = typeof b.threshold_value === "number" ? String(b.threshold_value) : String(b.threshold_value ?? "");
+    if (!/^\d{1,16}(\.\d{1,2})?$/.test(threshold)) throw new HttpError(400, "VALIDATION", "threshold_value must be an amount such as 50000 or 50000.50");
+    const levels = Number(b.levels);
+    if (levels !== 1 && levels !== 2) throw new HttpError(400, "VALIDATION", "levels must be 1 or 2");
+    const c = await ctx.db.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query(`SELECT set_config('app.user_id', $1, true)`, [s.userId]);
+      await c.query(
+        `INSERT INTO approval_setting (company_id, section, enabled, threshold_value, levels, updated_by, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now())
+         ON CONFLICT (company_id, section) DO UPDATE SET enabled = EXCLUDED.enabled, threshold_value = EXCLUDED.threshold_value,
+           levels = EXCLUDED.levels, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+        [s.companyId, section, b.enabled, threshold, levels, s.userId],
+      );
+      await c.query(
+        `INSERT INTO audit_log (company_id, user_id, action, entity_type, entity_id, reason) VALUES ($1, $2, 'UPDATE', 'approval_setting', $1, $3)`,
+        [s.companyId, s.userId, `${section}: enabled=${b.enabled}, threshold=${threshold}, levels=${levels}`],
+      );
+      await c.query("COMMIT");
+    } catch (err) {
+      await c.query("ROLLBACK");
+      throw err;
+    } finally {
+      c.release();
+    }
+    const row = (await ctx.db.query(
+      `SELECT section, enabled, threshold_value::text AS threshold_value, levels FROM approval_setting WHERE company_id = $1 AND section = $2`,
+      [s.companyId, section],
+    )).rows[0];
+    return { status: 200, body: row };
+  },
+});
+
+// Owner dashboard (Stage 7 step 4): production status per plant, read only. Management (ADMIN.MANAGE) only.
+routes.push({
+  method: "GET",
+  pattern: /^\/api\/v1\/dashboard\/production$/,
+  handler: async (ctx) => {
+    const s = await requirePermission(ctx, "ADMIN.MANAGE");
+    const db = ctx.db;
+    const plants = (await db.query(
+      `SELECT plant_id, code, name FROM plant WHERE company_id = $1 AND is_active ORDER BY code`,
+      [s.companyId],
+    )).rows;
+    const jobs = (await db.query(
+      `SELECT plant_id, status, count(*)::int AS jobs, sum(qty)::text AS planned_qty, sum(qty - pending_qty)::text AS produced_qty
+         FROM job_card WHERE company_id = $1 AND status <> 'CANCELLED' GROUP BY plant_id, status`,
+      [s.companyId],
+    )).rows;
+    const running = (await db.query(
+      `SELECT j.plant_id, count(*)::int AS n
+         FROM job_card_operation o JOIN job_card j ON j.job_card_id = o.job_card_id
+        WHERE j.company_id = $1 AND o.status = 'RUNNING' GROUP BY j.plant_id`,
+      [s.companyId],
+    )).rows;
+    const pendingNeg = (await db.query(
+      `SELECT plant_id, count(*)::int AS n FROM stock_negative_exception WHERE company_id = $1 AND status = 'REQUESTED' GROUP BY plant_id`,
+      [s.companyId],
+    )).rows;
+    const out = plants.map((p) => {
+      const byStatus: Record<string, { jobs: number; planned_qty: string; produced_qty: string }> = {};
+      for (const j of jobs.filter((x) => x.plant_id === p.plant_id)) {
+        byStatus[j.status] = { jobs: j.jobs, planned_qty: j.planned_qty, produced_qty: j.produced_qty };
+      }
+      return {
+        plant_id: p.plant_id,
+        code: p.code,
+        name: p.name,
+        jobs_by_status: byStatus,
+        operations_running: running.find((x) => x.plant_id === p.plant_id)?.n ?? 0,
+        negative_stock_requests_pending: pendingNeg.find((x) => x.plant_id === p.plant_id)?.n ?? 0,
+      };
+    });
+    return { status: 200, body: { generated_at: new Date().toISOString(), plants: out } };
+  },
+});
+
 // Delete a supplier that has no transactions (032). Suppliers with receipts or returns are deactivated instead.
 const supplierDeleteRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: string) => Promise<Result> }[] = [
   {
@@ -3666,6 +3854,207 @@ async function serveWeb(pathname: string, res: ServerResponse): Promise<void> {
   }
 }
 
+// Plant access (Stage 7, step 1). A user works only in the plants in user_role_plant.
+// Management users (holders of ADMIN.MANAGE: owner and admin) are not restricted.
+// Every write is checked: the plant or warehouse named in the body, and the document named in the path.
+const PLANT_DOCS: Record<string, { table: string; pk: string }> = {
+  "job-cards": { table: "job_card", pk: "job_card_id" },
+  "production-orders": { table: "production_order", pk: "production_order_id" },
+  "sales-orders": { table: "sales_order", pk: "sales_order_id" },
+  "sales-invoices": { table: "sales_invoice", pk: "sales_invoice_id" },
+  "sales-receipts": { table: "sales_receipt", pk: "sales_receipt_id" },
+  "goods-receipts": { table: "goods_receipt", pk: "goods_receipt_id" },
+  "purchase-orders": { table: "purchase_order", pk: "purchase_order_id" },
+  "purchase-returns": { table: "purchase_return", pk: "purchase_return_id" },
+  inspections: { table: "inspection", pk: "inspection_id" },
+  "stock-adjustments": { table: "stock_adjustment", pk: "adjustment_id" },
+  "stock-counts": { table: "stock_count", pk: "count_id" },
+};
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+async function plantsAllowed(db: Pool, s: Session): Promise<string[] | null> {
+  const mgmt = (await db.query(`SELECT user_has_permission($1, 'ADMIN.MANAGE') AS ok`, [s.userId])).rows[0].ok as boolean;
+  if (mgmt) return null;
+  const r = await db.query(
+    `SELECT DISTINCT urp.plant_id FROM user_role_plant urp JOIN plant p ON p.plant_id = urp.plant_id WHERE urp.user_id = $1 AND p.company_id = $2`,
+    [s.userId, s.companyId],
+  );
+  return r.rows.map((x) => x.plant_id as string);
+}
+
+async function enforcePlantAccess(db: Pool, s: Session, path: string, method: string, body: unknown): Promise<void> {
+  if (method !== "POST" && method !== "PUT" && method !== "PATCH") return;
+  const allowed = await plantsAllowed(db, s);
+  if (allowed === null) return;
+  const named: string[] = [];
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const b = body as Record<string, unknown>;
+    if (typeof b.plant_id === "string" && UUID_RE.test(b.plant_id)) named.push(b.plant_id);
+    // Stores are named at the top of the body and on each line of a document.
+    const scopes: Record<string, unknown>[] = [b];
+    for (const v of Object.values(b)) {
+      if (Array.isArray(v)) for (const row of v) if (row && typeof row === "object") scopes.push(row as Record<string, unknown>);
+    }
+    for (const scope of scopes) {
+      for (const [k, v] of Object.entries(scope)) {
+        // The receiving store of a transfer is checked when it is received, not when it is created.
+        if (!k.endsWith("warehouse_id") || k === "to_warehouse_id" || typeof v !== "string" || !UUID_RE.test(v)) continue;
+        const r = await db.query(`SELECT plant_id FROM warehouse WHERE warehouse_id = $1 AND company_id = $2`, [v, s.companyId]);
+        if (r.rows[0]) named.push(r.rows[0].plant_id as string);
+      }
+    }
+  }
+  const m = /^\/api\/v1\/([a-z-]+)\/([^/]+)/.exec(path);
+  if (m && UUID_RE.test(m[2])) {
+    const [, seg, id] = m;
+    const doc = PLANT_DOCS[seg];
+    if (doc) {
+      const r = await db.query(`SELECT plant_id FROM ${doc.table} WHERE ${doc.pk} = $1 AND company_id = $2`, [id, s.companyId]);
+      if (r.rows[0]) named.push(r.rows[0].plant_id as string);
+    } else if (seg === "stock-transfers") {
+      // Receiving is done by the receiving plant; every other step by the sending plant.
+      const side = /\/receive$/.test(path) ? "t.to_warehouse_id" : "t.from_warehouse_id";
+      const r = await db.query(
+        `SELECT w.plant_id FROM stock_transfer t JOIN warehouse w ON w.warehouse_id = ${side} WHERE t.transfer_id = $1 AND t.company_id = $2`,
+        [id, s.companyId],
+      );
+      if (r.rows[0]) named.push(r.rows[0].plant_id as string);
+    }
+  }
+  // A plant that is not in this company is left for the handler to refuse with its own message.
+  const own = named.length
+    ? (await db.query(`SELECT plant_id FROM plant WHERE plant_id = ANY($1::uuid[]) AND company_id = $2`, [named, s.companyId])).rows.map((x) => x.plant_id as string)
+    : [];
+  if (named.some((p) => own.includes(p) && !allowed.includes(p))) {
+    throw new HttpError(403, "PLANT_NOT_ALLOWED", "this user works in a different plant; only management can post here");
+  }
+}
+
+// Approval matrix by section (Stage 9). Off unless set in approval_setting. Approvers are the users granted the section.
+const MATRIX_DOC: Record<string, { table: string; pk: string }> = {
+  STOCK_ADJUSTMENT: { table: "stock_adjustment", pk: "adjustment_id" },
+  STOCK_TRANSFER: { table: "stock_transfer", pk: "transfer_id" },
+  STOCK_COUNT: { table: "stock_count", pk: "count_id" },
+};
+
+/** Value of a document in rupees, using the given cost or the warehouse's average cost. */
+async function sectionDocValue(c: PoolClient, companyId: string, section: string, id: string): Promise<number> {
+  const avg = `CASE WHEN b.on_hand_qty > 0 THEN b.value_amount / b.on_hand_qty ELSE 0 END`;
+  let sql: string;
+  if (section === "STOCK_ADJUSTMENT") {
+    sql = `SELECT COALESCE(SUM(ABS(l.qty) * COALESCE(l.unit_cost, ${avg}, 0)), 0) AS v
+             FROM stock_adjustment_line l LEFT JOIN stock_balance b ON b.warehouse_id = l.warehouse_id AND b.item_id = l.item_id
+            WHERE l.adjustment_id = $1 AND l.company_id = $2`;
+  } else if (section === "STOCK_TRANSFER") {
+    sql = `SELECT COALESCE(SUM(l.qty * COALESCE(${avg}, 0)), 0) AS v
+             FROM stock_transfer_line l JOIN stock_transfer t ON t.transfer_id = l.transfer_id
+             LEFT JOIN stock_balance b ON b.warehouse_id = t.from_warehouse_id AND b.item_id = l.item_id
+            WHERE l.transfer_id = $1 AND l.company_id = $2`;
+  } else {
+    sql = `SELECT COALESCE(SUM(ABS(l.counted_qty - l.system_qty) * COALESCE(l.unit_cost, ${avg}, 0)), 0) AS v
+             FROM stock_count_line l JOIN stock_count h ON h.count_id = l.count_id
+             LEFT JOIN stock_balance b ON b.warehouse_id = h.warehouse_id AND b.item_id = l.item_id
+            WHERE l.count_id = $1 AND l.company_id = $2`;
+  }
+  return Number((await c.query(sql, [id, companyId])).rows[0].v);
+}
+
+/**
+ * Records one approver's signature when the section's matrix applies. Returns null when the document
+ * needs no matrix (off, or below the threshold) and the normal approval runs. Otherwise returns the level
+ * just signed; final is true when that was the last level, and the document is then approved.
+ */
+async function approvalGate(c: PoolClient, s: Session, section: string, id: string): Promise<{ final: boolean; level: number; levels: number } | null> {
+  const doc = MATRIX_DOC[section];
+  const head = (await c.query(`SELECT created_by FROM ${doc.table} WHERE ${doc.pk} = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId])).rows[0];
+  if (!head) return null; // the approval itself reports "not found"
+  const set = (await c.query(
+    `SELECT enabled, threshold_value::text AS threshold, levels FROM approval_setting WHERE company_id = $1 AND section = $2`,
+    [s.companyId, section],
+  )).rows[0];
+  if (!set || !set.enabled) return null;
+  const value = await sectionDocValue(c, s.companyId, section, id);
+  if (value < Number(set.threshold)) return null;
+  if (head.created_by === s.userId) throw new HttpError(400, "SAME_USER_APPROVAL", "the person who made this document cannot approve it");
+  const granted = (await c.query(`SELECT approval_granted($1, $2, $3) AS ok`, [s.userId, s.companyId, section])).rows[0].ok as boolean;
+  if (!granted) throw new HttpError(403, "APPROVAL_NOT_GRANTED", `this user is not in the approval matrix for ${section.replace("_", " ").toLowerCase()}`);
+  const signed = (await c.query(
+    `SELECT count(*)::int AS n, bool_or(approver_id = $3) AS mine FROM approval_record WHERE section = $1 AND doc_id = $2`,
+    [section, id, s.userId],
+  )).rows[0];
+  if (signed.mine) throw new HttpError(400, "ALREADY_APPROVED", "you have already signed this document; a different approver must sign the next level");
+  const level = Number(signed.n) + 1;
+  await c.query(
+    `INSERT INTO approval_record (company_id, section, doc_id, level, approver_id) VALUES ($1, $2, $3, $4, $5)`,
+    [s.companyId, section, id, level, s.userId],
+  );
+  return { final: level >= Number(set.levels), level, levels: Number(set.levels) };
+}
+
+/** Response for a document that still needs more signatures. */
+async function awaitingBody(c: PoolClient, section: string, id: string, gate: { level: number; levels: number }): Promise<Json> {
+  const doc = MATRIX_DOC[section];
+  const row = (await c.query(`SELECT ${doc.pk}, doc_number, status FROM ${doc.table} WHERE ${doc.pk} = $1`, [id])).rows[0];
+  return { ...row, approval: { state: "AWAITING_APPROVAL", signed_level: gate.level, levels: gate.levels } };
+}
+
+/** Plants a read may show: a document by id is refused, and a list keeps only rows the user's plants own. */
+async function plantScopeForRead(db: Pool, s: Session, path: string, body: Json): Promise<Json> {
+  // Plant names, stores, and company settings are shared masters; only transactions are scoped.
+  if (path.startsWith("/api/v1/lookups/") || path === "/api/v1/warehouses" || path === "/api/v1/company" || path.startsWith("/api/v1/auth/")) return body;
+  const allowed = await plantsAllowed(db, s);
+  if (allowed === null) return body;
+  const m = /^\/api\/v1\/([a-z-]+)\/([^/]+)/.exec(path);
+  if (m && UUID_RE.test(m[2])) {
+    const [, seg, id] = m;
+    const doc = PLANT_DOCS[seg];
+    if (doc) {
+      const r = await db.query(`SELECT plant_id FROM ${doc.table} WHERE ${doc.pk} = $1 AND company_id = $2`, [id, s.companyId]);
+      if (r.rows[0] && !allowed.includes(r.rows[0].plant_id as string)) {
+        throw new HttpError(403, "PLANT_NOT_ALLOWED", "this document belongs to another plant");
+      }
+    } else if (seg === "stock-transfers") {
+      const r = await db.query(
+        `SELECT wf.plant_id AS from_plant, wt.plant_id AS to_plant FROM stock_transfer t
+           JOIN warehouse wf ON wf.warehouse_id = t.from_warehouse_id JOIN warehouse wt ON wt.warehouse_id = t.to_warehouse_id
+          WHERE t.transfer_id = $1 AND t.company_id = $2`,
+        [id, s.companyId],
+      );
+      const row = r.rows[0];
+      if (row && !allowed.includes(row.from_plant) && !allowed.includes(row.to_plant)) {
+        throw new HttpError(403, "PLANT_NOT_ALLOWED", "this transfer belongs to another plant");
+      }
+    }
+    return body;
+  }
+  if (!Array.isArray(body)) return body;
+  // Work out each warehouse's plant once for the whole list.
+  const wh = new Set<string>();
+  for (const row of body) {
+    if (!row || typeof row !== "object") continue;
+    const r = row as Record<string, unknown>;
+    for (const k of ["warehouse_id", "from_warehouse_id", "to_warehouse_id"]) if (typeof r[k] === "string") wh.add(r[k] as string);
+  }
+  const plantOf = new Map<string, string>();
+  if (wh.size) {
+    const rows = (await db.query(`SELECT warehouse_id, plant_id FROM warehouse WHERE warehouse_id = ANY($1::uuid[]) AND company_id = $2`, [[...wh], s.companyId])).rows;
+    for (const x of rows) plantOf.set(x.warehouse_id as string, x.plant_id as string);
+  }
+  return body.filter((row) => {
+    if (!row || typeof row !== "object") return true;
+    const r = row as Record<string, unknown>;
+    if (typeof r.plant_id === "string") return allowed.includes(r.plant_id);
+    const from = typeof r.from_warehouse_id === "string" ? plantOf.get(r.from_warehouse_id) : undefined;
+    const to = typeof r.to_warehouse_id === "string" ? plantOf.get(r.to_warehouse_id) : undefined;
+    if (from !== undefined || to !== undefined) return (from !== undefined && allowed.includes(from)) || (to !== undefined && allowed.includes(to));
+    if (typeof r.warehouse_id === "string") {
+      const p = plantOf.get(r.warehouse_id);
+      return p === undefined || allowed.includes(p);
+    }
+    return true; // masters with no plant (items, customers, suppliers) are shared
+  });
+}
+
 export function createApp(db: Pool): Server {
   return createServer(async (req, res) => {
     try {
@@ -3679,7 +4068,7 @@ export function createApp(db: Pool): Server {
         throw new HttpError(404, "NOT_FOUND", `no route for ${req.method} ${url.pathname}`);
       }
       const session = await authenticate(db, bearer(req));
-      const body = req.method === "POST" || req.method === "PATCH" ? await readBody(req) : undefined;
+      const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" ? await readBody(req) : undefined;
       const idemHeader = req.headers["idempotency-key"];
       const idemKey = typeof idemHeader === "string" && idemHeader.trim() ? idemHeader.trim() : undefined;
       // Every write must carry an Idempotency-Key (login and logout are the only exceptions).
@@ -3688,7 +4077,9 @@ export function createApp(db: Pool): Server {
       if (isWrite && !exempt && !idemKey) {
         throw new HttpError(400, "IDEMPOTENCY_KEY_REQUIRED", "the Idempotency-Key header is required on every write");
       }
-      const { status, body: out } = await route.handler({ db, session, body, idemKey }, url.pathname);
+      if (session) await enforcePlantAccess(db, session, url.pathname, req.method ?? "GET", body);
+      const { status, body: out0 } = await route.handler({ db, session, body, idemKey }, url.pathname);
+      const out = req.method === "GET" && session ? await plantScopeForRead(db, session, url.pathname, out0 as Json) : out0;
 
       if (url.pathname === "/api/v1/auth/logout" && status === 204) {
         const t = bearer(req);

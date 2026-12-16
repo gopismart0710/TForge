@@ -33,11 +33,12 @@ interface AppUser { user_id: string; username: string; display_name: string }
 interface Grant { approval_grant_id: string; user_id: string; approval_type: string }
 
 // The approval types a user can be given rights for. The order is the column order on screen.
-type AdminTab = "company" | "stock" | "numbering" | "users" | "resets";
+type AdminTab = "company" | "stock" | "numbering" | "approvals" | "users" | "resets";
 const ADMIN_TABS: [AdminTab, string][] = [
   ["company", "Company profile"],
   ["stock", "Stock and costing"],
   ["numbering", "Document numbering"],
+  ["approvals", "Approval matrix"],
   ["users", "Users and access"],
   ["resets", "Password resets"],
 ];
@@ -382,6 +383,7 @@ export function Admin() {
         </>
       )}
 
+      {tab === "approvals" && <ApprovalMatrix />}
       {tab === "resets" && (
         <>
           <div className="section-head">
@@ -433,5 +435,65 @@ export function Admin() {
       )}
 
     </section>
+  );
+}
+
+interface MatrixRow { section: string; enabled: boolean; threshold_value: string; levels: number }
+const SECTION_NAMES: Record<string, string> = {
+  STOCK_ADJUSTMENT: "Stock adjustments",
+  STOCK_TRANSFER: "Stock transfers (approval step)",
+  STOCK_COUNT: "Stock counts (variance approval)",
+};
+
+/** Approval matrix by section: switch on, the value above which it applies, and how many different approvers sign. */
+function ApprovalMatrix() {
+  const [rows, setRows] = useState<MatrixRow[]>([]);
+  const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => api<MatrixRow[]>("GET", "/approval-settings").then(setRows).catch((e) => setMessage({ kind: "error", text: explain(e) }));
+  useEffect(() => { void load(); }, []);
+
+  function edit(section: string, patch: Partial<MatrixRow>) {
+    setRows((rs) => rs.map((r) => (r.section === section ? { ...r, ...patch } : r)));
+  }
+  async function save(r: MatrixRow) {
+    setBusy(true);
+    try {
+      await api("PUT", `/approval-settings/${r.section}`, { enabled: r.enabled, threshold_value: r.threshold_value, levels: r.levels });
+      setMessage({ kind: "ok", text: `${SECTION_NAMES[r.section]} saved.` });
+      await load();
+    } catch (err) { setMessage({ kind: "error", text: explain(err) }); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div className="card">
+      <h3>Approval matrix</h3>
+      <p className="muted">
+        When a section is on, a document whose value is at or above the threshold needs signatures from the set number of different
+        users. Each approver must hold the section's approval grant (set under Approval grants). The person who made the document cannot sign it.
+        Below the threshold, the document posts on one approval as before.
+      </p>
+      {message && <p className={message.kind === "error" ? "error" : "ok"}>{message.text}</p>}
+      <table>
+        <thead><tr><th>Section</th><th>On</th><th>Threshold (₹)</th><th>Approvers needed</th><th></th></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.section}>
+              <td>{SECTION_NAMES[r.section] ?? r.section}</td>
+              <td><input type="checkbox" checked={r.enabled} onChange={(e) => edit(r.section, { enabled: e.target.checked })} /></td>
+              <td><input value={r.threshold_value} onChange={(e) => edit(r.section, { threshold_value: e.target.value })} inputMode="decimal" /></td>
+              <td>
+                <select value={r.levels} onChange={(e) => edit(r.section, { levels: Number(e.target.value) })}>
+                  <option value={1}>1 approver</option>
+                  <option value={2}>2 different approvers</option>
+                </select>
+              </td>
+              <td><button type="button" onClick={() => void save(r)} disabled={busy}>Save</button></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }

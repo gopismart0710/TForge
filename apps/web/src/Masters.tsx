@@ -38,6 +38,8 @@ const RESOURCES: Resource[] = [
     fields: [
       { name: "code", label: "Code", kind: "text", required: true },
       { name: "name", label: "Name", kind: "text", required: true },
+      { name: "inspection_required", label: "Inspection required", kind: "bool" },
+      { name: "is_subcontract", label: "Sub-contract (done outside)", kind: "bool" },
       { name: "is_active", label: "Active", kind: "bool" },
     ],
   },

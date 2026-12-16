@@ -107,6 +107,14 @@ Authentication, company and user setup, sessions, password reset with a code, th
 - Part 2 (built, 2026-12-15, migration 045): a shortfall posts only against an approved request for the same document, warehouse, item and exact quantity; valued at the item's average cost (last known cost if nothing is on hand; refused if no cost is known); one use per approval; the shortfall is kept as a negative cost layer so layers still agree with the balance. The old negative switch is refused.
 - Part 3 (built, 2026-12-15, migration 046): stock arriving while the balance is negative settles the negative first, covered at the average cost the shortfall was issued at (client decision: option 1). The difference to purchase cost is recorded in the stock cost variance table and leaves stock value. Variance report built (Inventory → Stock adjustments and transfers → Cost variances; needs STOCK_ADJ.VIEW). Open: the variances have to be posted to the accounts in Stage 6.
 
+**Round before go-live (2026-12-16):**
+- Draft cancel for stock counts, adjustments and transfers (migration 047). Posted documents cannot be cancelled.
+- Draft count editing (API): replaces the counted lines of a DRAFT count with a fresh snapshot. No screen yet; cancel and re-enter in the meantime.
+- Operations master: inspection-required and sub-contract ticks now saved (were missing).
+- Warehouse switch step 2: not built. Open question: with warehouses off and more than one plant, which plant do the screens use?
+- Batch and serial checks on counts: not built. Tracking is a company setting only; enforcement is not built on any screen yet.
+- Client walkthrough: docs/CLIENT-WALKTHROUGH.md.
+
 **To review after the accounting journal (Stage 6) is built:** go through the stock adjustment and transfer scenarios again, and check that each posting creates the right journal entry (increase, decrease, write-off, transfer in transit, transfer received). Include the open gaps above in that review.
 
 
@@ -148,12 +156,34 @@ Authentication, company and user setup, sessions, password reset with a code, th
 
 **Exit:** every report total matches the ledger on the test data, and each print matches its document.
 
-## Stage 9: Multi-plant hardening — Planned
+## Stage 9: Multi-plant hardening — In progress (2026-12-16)
 
-- Plant selector in the sidebar; every screen works in the chosen plant.
-- Lists and document numbers filtered by plant; a user sees only assigned plants, enforced in the API.
-- Inter-plant transfer (from Stage 5) with both plants' ledgers agreeing.
-- Per-plant rates, approvals and reports.
+Client decisions (2026-12-16), replacing the earlier plan selector:
+- Each user works in the plants assigned to them in user_role_plant. The plant comes from the login, not a dropdown.
+- Management (owner and admin, holders of ADMIN.MANAGE) works in all plants.
+- Inter-plant transfers go through an approval matrix (rules still to be given by the client).
+
+Built this round (local, not committed):
+- Step 1, plant access: the API refuses any write whose plant, store or document belongs to another plant (403 PLANT_NOT_ALLOWED). Checked in the request dispatcher, so it covers every write route. Management is exempt. Tests: apps/api/test/plant-access.test.ts.
+- Step 1 fix: document numbers were not unique across plants (two plants could both issue ADJ/2026-27/0001). Migration 048 adds the plant code as a prefix once a company has more than one active plant. Test DB only so far; not applied to the live server.
+- Step 2, inter-plant transfer: create and approve and dispatch are checked against the sending plant; receive is checked against the receiving plant. The transfer screen limits the sending store to the user's plant.
+- Inward screen: no plant dropdown. Stores are limited to the user's plant (all for management), and a single store is picked automatically. GET /auth/me now returns the user's plants.
+- Step 4, owner dashboard: GET /dashboard/production (management only, read only) and an Owner menu screen. Installable as a PWA: manifest, service worker (shell only, no data cached), icons, and start page /?screen=owner.
+
+Round 2 (2026-12-16, client answers applied):
+- Plant access confirmed: one plant per user; only owner and admin see all plants. Document numbers in multi-plant companies use the plant code, e.g. U1-ADJ/2026-27/0001 (the client's plant codes are U1, U2 and so on).
+- Read side: lists keep only the user's plant's transactions; a document by id from another plant is refused. Masters, stores and plant names stay shared, so the transfer screen can show the receiving plant's stores.
+- Approval matrix by section (migration 049, Admin tab "Approval matrix"): for stock adjustments, stock transfers (approve step) and stock counts (approval). Each section has on/off, a threshold in rupees (document value at or above it needs signatures), and 1 or 2 different approvers. Approvers must hold the section's grant; the maker cannot sign. Partial signatures show "approver 1 of 2". Purchase orders, BOMs and invoices keep their existing approval. Receiving a transfer stays a single confirmation.
+- Owner dashboard: quantities only, no money values; owner only.
+- Draft stock count can be edited (PUT) from the Counts screen; book quantities are refreshed from stock on save.
+
+Still open in this stage:
+- Batch and serial tracking is NOT built. The company setting exists, but items have no tracking flags and stock is not kept by batch or serial. Needs its own design: lot balances, allocation on every issue path (job issue, dispatch, transfer, adjustment), and serial status. Proposed as the next step after the matrix is tested on the live server.
+- Approval matrix for purchase orders, BOMs and invoices (thresholds by value) is not yet configurable here.
+- Per-plant rates and reports.
+- Migrations 047, 048 and 049 are on the test database only. Apply to the live server at the next push, after a backup.
+
+**Exit:** two plants run side by side on the test company without any figure crossing between them unless it is a transfer.
 
 **Exit:** two plants run side by side on the test company without any figure crossing between them unless it is a transfer.
 
@@ -179,6 +209,7 @@ Authentication, company and user setup, sessions, password reset with a code, th
 
 - Negative stock exception: admin role only (to be built in Stage 5).
 - Daily automatic reconciliation: parked for now.
+- Stage 6 integrations: Tally Prime only. No SAP or other ERP link (2026-12-15).
 
 ## Decisions needed from the client
 

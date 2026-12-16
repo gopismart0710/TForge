@@ -6,6 +6,7 @@ import { PurchaseReturns } from "./PurchaseReturns";
 import { Jobs } from "./Jobs";
 import { StockMoves } from "./StockMoves";
 import { JobCost } from "./JobCost";
+import { OwnerDashboard } from "./OwnerDashboard";
 import { Masters, MASTER_TABS } from "./Masters";
 import { Admin } from "./Admin";
 import { Boms } from "./Boms";
@@ -13,11 +14,12 @@ import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
 import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
+type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
-  const [screen, setScreen] = useState<Screen>("inspections");
+  // The installed owner app opens straight to the dashboard (start_url /?screen=owner).
+  const [screen, setScreen] = useState<Screen>(() => (new URLSearchParams(window.location.search).get("screen") === "owner" ? "owner" : "inspections"));
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [masterKey, setMasterKey] = useState(MASTER_TABS[0].key);
   // Warehouses are hidden for companies that switch them off (Admin → company). Loaded at sign-in.
@@ -43,6 +45,7 @@ export function App() {
   // The menu follows the module groups of the plan. A group opens and closes; "coming soon" items are shown but cannot be opened.
   const groups: { name: string; items: { label: string; screen?: Screen; soon?: boolean }[]; masters?: boolean }[] = [
     { name: "Masters", items: [], masters: true },
+    { name: "Owner", items: [{ label: "Production status", screen: "owner" }] },
     { name: "Purchase", items: [
       { label: "Inward (goods receipt)", screen: "inward" },
       { label: "Purchase orders", screen: "orders" },
@@ -122,7 +125,7 @@ export function App() {
         </div>
       </aside>
       <main>
-        {screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
+        {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
           : screen === "jobs" ? <Jobs /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
