@@ -72,6 +72,71 @@ export function ProductionOrders({ perms }: { perms: Set<string> }) {
 
 // Plan: per product, what customers want, the reserve wanted, what is available and in production, and what
 // still has to be produced. A planner raises the order from here, against a customer order line or for reserve.
+type QueueRow = {
+  sales_order_line_id: string; sales_order_no: string; order_date: string; customer: string; plant_code: string;
+  item_code: string; item_description: string; ordered_qty: string; dispatched_qty: string; allocated_qty: string;
+  open_qty: string; in_production_qty: string; free_stock_qty: string; allocated_in_plant_qty: string;
+};
+
+// Customer orders as the planner sees them: what is open, what is allocated to each order, and what is still free.
+function OrderQueue({ perms }: { perms: Set<string> }) {
+  const [rows, setRows] = useState<QueueRow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [qty, setQty] = useState<Record<string, string>>({});
+  const canPlan = perms.has("PRODUCTION.PLAN");
+  const load = () => api<{ queue: QueueRow[] }>("GET", "/order-planning").then((r) => setRows(r.queue)).catch((e) => setError(explain(e)));
+  useEffect(() => { load(); }, []);
+  async function change(line: string, action: "allocate" | "release") {
+    const value = qty[line] ?? "";
+    if (!QTY.test(value) || Number(value) <= 0) { setError("Enter a quantity greater than zero."); return; }
+    setError(null);
+    try {
+      await api("POST", `/sales-order-lines/${line}/${action}`, { qty: value }, { idempotencyKey: newKey() });
+      setQty((q) => ({ ...q, [line]: "" }));
+      load();
+    } catch (e) { setError(explain(e)); }
+  }
+  if (error && !rows) return <p className="error" role="alert">{error}</p>;
+  if (!rows) return <p>Loading…</p>;
+  if (rows.length === 0) return <p className="muted">No open customer orders.</p>;
+  return (
+    <>
+      <h3>Customer orders</h3>
+      {error && <p className="error" role="alert">{error}</p>}
+      <table>
+        <thead>
+          <tr><th>Order</th><th>Customer</th><th>Plant</th><th>Product</th><th>Open</th><th>In production</th><th>Allocated</th><th>Free in plant</th><th>Allocate / release</th></tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.sales_order_line_id}>
+              <td>{r.sales_order_no}</td>
+              <td>{r.customer}</td>
+              <td>{r.plant_code}</td>
+              <td>{r.item_code}</td>
+              <td>{r.open_qty}</td>
+              <td>{r.in_production_qty}</td>
+              <td><strong>{r.allocated_qty}</strong></td>
+              <td>{r.free_stock_qty}</td>
+              <td>
+                {canPlan ? (
+                  <span>
+                    <input size={6} inputMode="decimal" aria-label={`Quantity for ${r.sales_order_no}`} value={qty[r.sales_order_line_id] ?? ""}
+                      onChange={(e) => setQty((q) => ({ ...q, [r.sales_order_line_id]: e.target.value }))} />{" "}
+                    <button type="button" className="link" onClick={() => change(r.sales_order_line_id, "allocate")}>Allocate</button>{" "}
+                    {Number(r.allocated_qty) > 0 && <button type="button" className="link" onClick={() => change(r.sales_order_line_id, "release")}>Release</button>}
+                  </span>
+                ) : "—"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted">Allocated stock is held for that order line; other orders cannot take it. Use Raise order below to produce against an order line or for reserve.</p>
+    </>
+  );
+}
+
 function PlanTab({ perms, onOrderRaised }: { perms: Set<string>; onOrderRaised: () => void }) {
   const [rows, setRows] = useState<PlanRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,6 +157,8 @@ function PlanTab({ perms, onOrderRaised }: { perms: Set<string>; onOrderRaised: 
   if (rows.length === 0) return <p className="muted">No product has an approved bill of materials yet, so there is nothing to plan.</p>;
   return (
     <>
+      <OrderQueue perms={perms} />
+      <h3>Products to produce</h3>
       {error && <p className="error" role="alert">{error}</p>}
       <table>
         <thead>

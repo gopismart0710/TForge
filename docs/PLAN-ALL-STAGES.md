@@ -205,11 +205,20 @@ Round 5 (2026-12-17, routes per product, stage 1 of the process plan; local, not
 - Tests: apps/api/test/routes.test.ts (5 tests). Full suite: 16 calc, 60 db, 305 api.
 - Not yet built (later stages): one job card per step; semi-finished output moving to the next plant by transfer; a step waiting for its input; costs by step; machines and labour.
 
+Round 6 (2026-12-17, order-first planning, stage 2; local, not committed):
+- Decisions: the planner allocates free finished stock to a customer order line (yes). The planner decides the sequence. Work is split across plants by availability: either quantity across two plants, or the process across two plants with final finishing in one plant (one job card per step; the job-card split is stage 3).
+- Migration 053: sales_order_line.allocated_qty (>= 0). Allocation is not checked by a DB constraint, so short close and dispatch keep working.
+- API: GET /order-planning (PRODUCTION.VIEW): open customer lines with ordered, dispatched, allocated, in production, free in plant, and reserve products with free unallocated stock. POST /sales-order-lines/{id}/allocate and /release (PRODUCTION.PLAN): allocation cannot exceed the line's open quantity or the plant's unallocated free finished stock.
+- Dispatch: a line can take only the free finished stock not held for other lines in that plant (refused with BUSINESS_RULE "held for other orders"). A larger dispatch than the store still gives R2_STOCK_SHORT. Short close releases the line's allocation. Dispatch reduces the allocation.
+- Screens: Production orders → Plan tab shows Customer orders first (allocate / release per line), then Products to produce (reserve and raise order as before).
+- Tests: apps/api/test/order-allocation.test.ts (7 tests). Full suite: 16 calc, 60 db, 312 api. Web typecheck and build pass.
+- Not yet built: per-step job cards (stage 3); semi-finished transfer between plants through the approval matrix; a "Raise order" button directly on a customer line (today the planner picks the line in the order form).
+
 Still open in this stage:
 - Batch and serial tracking is NOT built. The company setting exists, but items have no tracking flags and stock is not kept by batch or serial. Needs its own design: lot balances, allocation on every issue path (job issue, dispatch, transfer, adjustment), and serial status. Proposed as the next step after the matrix is tested on the live server.
 - Approval matrix for purchase orders, BOMs and invoices (thresholds by value) is not yet configurable here.
 - Per-plant rates and reports.
-- Migrations 047, 048 and 049 are on the test database only. Apply to the live server at the next push, after a backup.
+- Migrations 047, 048, 049 (and 053 for order allocation) are on the test database only. Apply to the live server at the next push, after a backup.
 
 **Exit:** two plants run side by side on the test company without any figure crossing between them unless it is a transfer.
 

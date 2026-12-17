@@ -2471,6 +2471,117 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     },
   },
   {
+    // Order-first planning: each open customer order line with what is allocated, in production and still to produce.
+    // Then the reserve, which comes only after the customer orders.
+    method: "GET",
+    pattern: /^\/api\/v1\/order-planning$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const plants = await plantsAllowed(ctx.db, s);
+      const queue = (await ctx.db.query(
+        `SELECT sol.sales_order_line_id, so.doc_number AS sales_order_no, so.doc_date::text AS order_date, so.customer_po_no,
+                cu.name AS customer, p.code AS plant_code, i.code AS item_code, i.description AS item_description,
+                sol.ordered_qty::text, sol.dispatched_qty::text, sol.allocated_qty::text,
+                (sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty)::text AS open_qty,
+                COALESCE((SELECT sum(po.planned_qty - po.produced_qty) FROM production_order po
+                           WHERE po.sales_order_line_id = sol.sales_order_line_id AND po.status IN ('APPROVED','PARTIALLY_COMPLETED')), 0)::text AS in_production_qty,
+                (SELECT COALESCE(sum(sb.on_hand_qty - sb.reserved_qty), 0) FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+                  WHERE sb.company_id = $1 AND sb.plant_id = so.plant_id AND sb.item_id = sol.item_id AND w.kind = 'FINISHED')::text AS free_stock_qty,
+                (SELECT COALESCE(sum(sol2.allocated_qty), 0) FROM sales_order_line sol2 JOIN sales_order so2 ON so2.sales_order_id = sol2.sales_order_id
+                  WHERE so2.company_id = $1 AND so2.plant_id = so.plant_id AND sol2.item_id = sol.item_id)::text AS allocated_in_plant_qty
+           FROM sales_order_line sol
+           JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+           JOIN customer cu ON cu.customer_id = so.customer_id
+           JOIN plant p ON p.plant_id = so.plant_id
+           JOIN item i ON i.item_id = sol.item_id
+          WHERE so.company_id = $1 AND so.status IN ('APPROVED','PARTIALLY_COMPLETED')
+            AND sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty > 0
+            AND ($2::uuid[] IS NULL OR so.plant_id = ANY($2::uuid[]))
+          ORDER BY so.doc_date, so.doc_number, sol.line_no`,
+        [s.companyId, plants])).rows;
+      const reserve = (await ctx.db.query(
+        `WITH products AS (
+           SELECT DISTINCT bh.parent_item_id AS item_id FROM bom_header bh JOIN bom_version bv USING (bom_id)
+            WHERE bh.company_id = $1 AND bv.status = 'APPROVED')
+         SELECT i.code AS item_code, i.description AS item_description, COALESCE(rt.target_qty, 0)::text AS reserve_target,
+                ((SELECT COALESCE(sum(sb.on_hand_qty - sb.reserved_qty), 0) FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+                   WHERE sb.company_id = $1 AND sb.item_id = i.item_id AND w.kind = 'FINISHED'
+                     AND ($2::uuid[] IS NULL OR sb.plant_id = ANY($2::uuid[])))
+                 - (SELECT COALESCE(sum(sol.allocated_qty), 0) FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+                     WHERE so.company_id = $1 AND sol.item_id = i.item_id AND ($2::uuid[] IS NULL OR so.plant_id = ANY($2::uuid[]))))::text AS free_unallocated_qty,
+                COALESCE((SELECT sum(po.planned_qty - po.produced_qty) FROM production_order po
+                           WHERE po.company_id = $1 AND po.item_id = i.item_id AND po.source_type = 'RESERVE'
+                             AND po.status IN ('APPROVED','PARTIALLY_COMPLETED') AND ($2::uuid[] IS NULL OR po.plant_id = ANY($2::uuid[]))), 0)::text AS in_production_reserve_qty
+           FROM products pr JOIN item i ON i.item_id = pr.item_id
+           LEFT JOIN production_reserve_target rt ON rt.item_id = i.item_id AND rt.company_id = $1
+          ORDER BY i.code`,
+        [s.companyId, plants])).rows;
+      return { status: 200, body: { queue, reserve } };
+    },
+  },
+  {
+    // The planner allocates free finished stock to one customer order line. Allocated stock is held for that line.
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/allocate$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const line = (await c.query(
+          `SELECT sol.item_id, sol.ordered_qty, sol.dispatched_qty, sol.cancelled_qty, sol.allocated_qty, so.plant_id, so.status, i.code AS item_code
+             FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id JOIN item i ON i.item_id = sol.item_id
+            WHERE sol.sales_order_line_id = $1 AND so.company_id = $2 FOR UPDATE OF sol`, [id, s.companyId])).rows[0];
+        if (!line) throw new HttpError(404, "NOT_FOUND", "order line not found");
+        if (line.status !== "APPROVED" && line.status !== "PARTIALLY_COMPLETED") {
+          throw new HttpError(400, "BUSINESS_RULE", `only lines on approved orders can be allocated (this order is ${line.status})`);
+        }
+        const open = Dec.parse(line.ordered_qty as string).sub(Dec.parse(line.dispatched_qty as string)).sub(Dec.parse(line.cancelled_qty as string));
+        const allocated = Dec.parse(line.allocated_qty as string);
+        const canAddToLine = open.sub(allocated);
+        if (Dec.parse(qty).cmp(canAddToLine) > 0) throw new HttpError(400, "BUSINESS_RULE", `only ${canAddToLine.toString()} more can be allocated on this line`);
+        const freeStock = (await c.query(
+          `SELECT COALESCE(sum(sb.on_hand_qty - sb.reserved_qty), 0)::text AS q
+             FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+            WHERE sb.company_id = $1 AND sb.plant_id = $2 AND sb.item_id = $3 AND w.kind = 'FINISHED'`,
+          [s.companyId, line.plant_id, line.item_id])).rows[0].q as string;
+        const allAllocated = (await c.query(
+          `SELECT COALESCE(sum(sol2.allocated_qty), 0)::text AS q
+             FROM sales_order_line sol2 JOIN sales_order so2 ON so2.sales_order_id = sol2.sales_order_id
+            WHERE so2.company_id = $1 AND so2.plant_id = $2 AND sol2.item_id = $3`,
+          [s.companyId, line.plant_id, line.item_id])).rows[0].q as string;
+        const unallocated = Dec.parse(freeStock).sub(Dec.parse(allAllocated));
+        if (Dec.parse(qty).cmp(unallocated) > 0) {
+          throw new HttpError(400, "BUSINESS_RULE", `only ${unallocated.toString()} of ${line.item_code} is free and not allocated in this plant`);
+        }
+        await c.query(`UPDATE sales_order_line SET allocated_qty = allocated_qty + $2 WHERE sales_order_line_id = $1`, [id, qty]);
+        return { status: 200, body: { sales_order_line_id: id, allocated_qty: allocated.add(Dec.parse(qty)).toString() } };
+      });
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/release$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const line = (await c.query(
+          `SELECT sol.allocated_qty::text AS allocated_qty FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+            WHERE sol.sales_order_line_id = $1 AND so.company_id = $2 FOR UPDATE OF sol`, [id, s.companyId])).rows[0];
+        if (!line) throw new HttpError(404, "NOT_FOUND", "order line not found");
+        if (Dec.parse(qty).cmp(Dec.parse(line.allocated_qty as string)) > 0) {
+          throw new HttpError(400, "BUSINESS_RULE", `only ${line.allocated_qty} is allocated on this line`);
+        }
+        await c.query(`UPDATE sales_order_line SET allocated_qty = allocated_qty - $2 WHERE sales_order_line_id = $1`, [id, qty]);
+        return { status: 200, body: { sales_order_line_id: id, released: qty } };
+      });
+    },
+  },
+  {
     // Planning: per finished product, what customers want, what reserve is wanted, what is available
     // and in production, and how much still has to be produced. Plant users see only their plants.
     method: "GET",
@@ -3213,6 +3324,7 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
             WHERE sales_order_id = $1`,
           [id, reason, s.userId],
         );
+        await c.query(`UPDATE sales_order_line SET allocated_qty = 0 WHERE sales_order_id = $1`, [id]);
         const saved = (await c.query(
           `SELECT sales_order_id, doc_number, status, short_close_reason, short_closed_at FROM sales_order WHERE sales_order_id = $1`,
           [id],
@@ -3327,8 +3439,10 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         for (const [i, l] of lines.entries()) {
           const sol = (await c.query(
             `SELECT sol.sales_order_line_id, sol.item_id, sol.ordered_qty::text, sol.dispatched_qty::text, sol.rate::text,
-                    sol.discount_pct::text, sol.tax_rate_pct::text, i.code AS item_code, i.hsn_code
+                    sol.discount_pct::text, sol.tax_rate_pct::text, sol.allocated_qty::text AS allocated_qty,
+                    so.plant_id, i.code AS item_code, i.hsn_code
                FROM sales_order_line sol JOIN item i ON i.item_id = sol.item_id
+               JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
               WHERE sol.sales_order_line_id = $1 AND sol.sales_order_id = $2 FOR UPDATE OF sol`,
             [l.sol, orderId],
           )).rows[0];
@@ -3336,6 +3450,23 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
           const open = Dec.parse(sol.ordered_qty as string).sub(Dec.parse(sol.dispatched_qty as string));
           if (Dec.parse(l.qty).cmp(open) > 0) {
             throw new HttpError(400, "BUSINESS_RULE", `only ${open.toString()} of ${sol.item_code} can still be dispatched on ${order.doc_number}`);
+          }
+          // Stock allocated to other order lines is held for them; this line can take the rest of the finished stock.
+          const freeNow = (await c.query(
+            `SELECT COALESCE(sum(sb.on_hand_qty - sb.reserved_qty), 0)::text AS q
+               FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+              WHERE sb.company_id = $1 AND sb.plant_id = $2 AND sb.item_id = $3 AND w.kind = 'FINISHED'`,
+            [s.companyId, sol.plant_id, sol.item_id])).rows[0].q as string;
+          const heldForOthers = (await c.query(
+            `SELECT COALESCE(sum(sol2.allocated_qty), 0)::text AS q
+               FROM sales_order_line sol2 JOIN sales_order so2 ON so2.sales_order_id = sol2.sales_order_id
+              WHERE so2.company_id = $1 AND so2.plant_id = $2 AND sol2.item_id = $3 AND sol2.sales_order_line_id <> $4`,
+            [s.companyId, sol.plant_id, sol.item_id, sol.sales_order_line_id])).rows[0].q as string;
+          let allowedHere = Dec.parse(freeNow).sub(Dec.parse(heldForOthers));
+          if (allowedHere.cmp(Dec.zero(0)) < 0) allowedHere = Dec.zero(0);
+          // Only when the store has the stock: a larger dispatch falls through to the stock check (R2_STOCK_SHORT).
+          if (Dec.parse(l.qty).cmp(Dec.parse(freeNow)) <= 0 && Dec.parse(l.qty).cmp(allowedHere) > 0) {
+            throw new HttpError(400, "BUSINESS_RULE", `only ${allowedHere.toString()} of ${sol.item_code} can go to this line: the rest is held for other orders`);
           }
           planned.push({ ...(sol as object), qty: l.qty } as (typeof planned)[number]);
         }
@@ -3406,7 +3537,8 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
               sp.cgst.toString(), sp.sgst.toString(), sp.igst.toString()],
           );
           await c.query(
-            `UPDATE sales_order_line SET dispatched_qty = dispatched_qty + $2, invoiced_qty = invoiced_qty + $2 WHERE sales_order_line_id = $1`,
+            `UPDATE sales_order_line SET dispatched_qty = dispatched_qty + $2, invoiced_qty = invoiced_qty + $2,
+                    allocated_qty = GREATEST(0, allocated_qty - $2) WHERE sales_order_line_id = $1`,
             [planned[i].sales_order_line_id, planned[i].qty],
           );
         }
