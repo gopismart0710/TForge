@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, explain, newKey, type Warehouse } from "./api";
 import { Modal } from "./Modal";
+import { RoutesTab, RouteCheckPanel, type RouteRow } from "./Routes";
 
 const QTY = /^\d+(\.\d{1,3})?$/;
 
@@ -44,7 +45,7 @@ type Run = (fn: () => Promise<unknown>, ok: string) => Promise<void>;
 
 export function ProductionOrders({ perms }: { perms: Set<string> }) {
   const [openId, setOpenId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"plan" | "plants" | "orders">("plan");
+  const [tab, setTab] = useState<"plan" | "plants" | "orders" | "routes">("plan");
   const [creating, setCreating] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   if (openId) return <OrderDetail orderId={openId} perms={perms} onBack={() => setOpenId(null)} />;
@@ -58,10 +59,12 @@ export function ProductionOrders({ perms }: { perms: Set<string> }) {
         <button type="button" role="tab" className={tab === "plan" ? "tab active" : "tab"} onClick={() => setTab("plan")}>Plan</button>
         <button type="button" role="tab" className={tab === "plants" ? "tab active" : "tab"} onClick={() => setTab("plants")}>By plant</button>
         <button type="button" role="tab" className={tab === "orders" ? "tab active" : "tab"} onClick={() => setTab("orders")}>All orders</button>
+        <button type="button" role="tab" className={tab === "routes" ? "tab active" : "tab"} onClick={() => setTab("routes")}>Routes</button>
       </div>
       {tab === "plan" && <PlanTab perms={perms} onOrderRaised={() => setTab("orders")} />}
       {tab === "plants" && <LiveByPlant onOpen={setOpenId} />}
       {tab === "orders" && <AllOrders perms={perms} onOpen={setOpenId} reloadKey={reloadKey} />}
+      {tab === "routes" && <RoutesTab perms={perms} />}
       {creating && <NewOrderModal onClose={() => setCreating(false)} onDone={() => { setCreating(false); setReloadKey((k) => k + 1); }} />}
     </>
   );
@@ -201,13 +204,16 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
   const [due, setDue] = useState("");
   const [source, setSource] = useState("RESERVE");
   const [qty, setQty] = useState(prefill ? prefill.to_produce_qty : "");
+  const [routes, setRoutes] = useState<RouteRow[]>([]);
+  const [routeId, setRouteId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const lines = prefill?.open_lines ?? [];
   useEffect(() => {
-    Promise.all([api<BomHead[]>("GET", "/boms"), api<PlantOpt[]>("GET", "/lookups/plants")]).then(([b, p]) => {
+    Promise.all([api<BomHead[]>("GET", "/boms"), api<PlantOpt[]>("GET", "/lookups/plants"), api<RouteRow[]>("GET", "/routes")]).then(([b, p, rt]) => {
       const approved = b.filter((x) => x.approved_revision !== null);
       setBoms(approved);
+      setRoutes(rt.filter((r) => r.is_active));
       const match = prefill ? approved.find((x) => x.parent_code === prefill.item_code) : undefined;
       setBom(match?.bom_id ?? approved[0]?.bom_id ?? "");
       setPlants(p);
@@ -227,6 +233,7 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
       if (!approved) throw new Error("This BOM has no approved version.");
       const body: Record<string, unknown> = { bom_version_id: approved.bom_version_id, plant_id: plant, doc_date: date, qty };
       if (source !== "RESERVE") body.sales_order_line_id = source;
+      if (routeId) body.route_id = routeId;
       if (due) body.due_date = due;
       await api("POST", "/production-orders", body, { idempotencyKey: newKey() });
       onDone();
@@ -257,7 +264,16 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
           </select>
         </label>
         <label>Due date <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label>
+        <label>Route
+          <select value={routeId} onChange={(e) => setRouteId(e.target.value)}>
+            <option value="">No route (bill of materials only)</option>
+            {routes.filter((r) => r.item_code === boms.find((b) => b.bom_id === bom)?.parent_code).map((r) => (
+              <option key={r.route_id} value={r.route_id}>{r.code} – {r.name}</option>
+            ))}
+          </select>
+        </label>
         <label>Quantity <input value={qty} onChange={(e) => setQty(e.target.value)} inputMode="decimal" /></label>
+        {routeId && <RouteCheckPanel routeId={routeId} qty={qty} />}
         {error && <p className="error full" role="alert">{error}</p>}
         <button type="submit" disabled={busy || !bom || !plant}>Create production order</button>
       </form>

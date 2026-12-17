@@ -2264,12 +2264,13 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         `SELECT po.production_order_id, po.doc_number, po.doc_date::text, po.plant_id, po.bom_version_id, po.status,
                 i.code AS item_code, i.description AS item_description,
                 po.planned_qty::text, po.produced_qty::text,
-                po.source_type, po.due_date::text, so.doc_number AS sales_order_no, cu.name AS customer_name,
+                po.source_type, po.due_date::text, so.doc_number AS sales_order_no, cu.name AS customer_name, rh.code AS route_code,
                 (planned_qty - COALESCE((SELECT sum(jc.qty) FROM job_card jc WHERE jc.production_order_id = po.production_order_id), 0))::text AS unplanned_qty
            FROM production_order po JOIN item i ON i.item_id = po.item_id
            LEFT JOIN sales_order_line sol ON sol.sales_order_line_id = po.sales_order_line_id
            LEFT JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
            LEFT JOIN customer cu ON cu.customer_id = so.customer_id
+           LEFT JOIN route_header rh ON rh.route_id = po.route_id
           WHERE po.company_id = $1 ORDER BY po.doc_date DESC, po.doc_number DESC`, [s.companyId])).rows;
       return { status: 200, body: rows };
     },
@@ -2306,6 +2307,14 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
           if (line.status !== "APPROVED" && line.status !== "PARTIALLY_COMPLETED") throw new HttpError(400, "BUSINESS_RULE", `the sales order is ${line.status}; only approved orders can have production raised against them`);
           if (Number(line.open_qty) <= 0) throw new HttpError(400, "BUSINESS_RULE", "the sales order line has nothing left to deliver");
         }
+        let routeId: string | null = null;
+        if (b.route_id !== undefined && b.route_id !== null && b.route_id !== "") {
+          routeId = requireUuid(b.route_id, "route_id");
+          const rt = (await c.query(`SELECT item_id, is_active FROM route_header WHERE route_id = $1 AND company_id = $2`, [routeId, s.companyId])).rows[0];
+          if (!rt) throw new HttpError(400, "REFERENCE", "route does not exist in this company");
+          if (rt.item_id !== bv.parent_item_id) throw new HttpError(400, "BUSINESS_RULE", "the route is for a different product than this bill of materials");
+          if (!rt.is_active) throw new HttpError(400, "BUSINESS_RULE", "this route is switched off");
+        }
         let dueDate: string | null = null;
         if (b.due_date !== undefined && b.due_date !== null && b.due_date !== "") {
           if (typeof b.due_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.due_date)) throw new HttpError(400, "VALIDATION", "due_date must be a date (YYYY-MM-DD)");
@@ -2319,11 +2328,145 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'PRD', NULL) AS n`, [s.companyId, plant, fy.fy_id])).rows[0].n as string;
         const id = (await c.query(
           `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by,
-                                         sales_order_line_id, source_type, due_date)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12) RETURNING production_order_id`,
+                                         sales_order_line_id, source_type, due_date, route_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12,$13) RETURNING production_order_id`,
           [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId,
-           salesLine, salesLine ? "SALES" : "RESERVE", dueDate])).rows[0].production_order_id as string;
+           salesLine, salesLine ? "SALES" : "RESERVE", dueDate, routeId])).rows[0].production_order_id as string;
         return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate } };
+      });
+    },
+  },
+  {
+    // Routes per finished product: ordered steps, each with a process, a plant, materials and an output item.
+    method: "GET",
+    pattern: /^\/api\/v1\/routes$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "BOM.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT rh.route_id, rh.code, rh.name, rh.is_active, i.code AS item_code, i.description AS item_description,
+                (SELECT count(*)::int FROM route_step rs WHERE rs.route_id = rh.route_id) AS step_count
+           FROM route_header rh JOIN item i ON i.item_id = rh.item_id
+          WHERE rh.company_id = $1 ORDER BY i.code, rh.code`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/routes\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.VIEW");
+      const detail = await readRoute(ctx.db, s.companyId, path.split("/")[4]);
+      if (!detail) throw new HttpError(404, "NOT_FOUND", "route not found");
+      return { status: 200, body: detail };
+    },
+  },
+  {
+    // Planning check: for each step, the materials it needs for this quantity, what is free in that step's plant,
+    // and how much live work that plant already has. Shortages are warnings; the planner can still raise the order.
+    method: "GET",
+    pattern: /^\/api\/v1\/routes\/[0-9a-fA-F-]{36}\/check\/[0-9.]+$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const parts = path.split("/");
+      const qty = requireQty(parts[6], "quantity");
+      const detail = await readRoute(ctx.db, s.companyId, parts[4]);
+      if (!detail) throw new HttpError(404, "NOT_FOUND", "route not found");
+      const steps = [];
+      let shortCount = 0;
+      for (const st of detail.steps) {
+        const live = (await ctx.db.query(
+          `SELECT count(*)::int AS n FROM production_order WHERE company_id = $1 AND plant_id = $2 AND status IN ('APPROVED','PARTIALLY_COMPLETED')`,
+          [s.companyId, st.plant_id])).rows[0].n as number;
+        const inputs = [];
+        for (const inp of st.inputs) {
+          const required = (Number(inp.qty_per_unit) * Number(qty)).toFixed(3);
+          const stock = (await ctx.db.query(
+            `SELECT COALESCE(sum(sb.on_hand_qty - sb.reserved_qty), 0)::text AS q
+               FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+              WHERE sb.company_id = $1 AND sb.plant_id = $2 AND sb.item_id = $3 AND w.kind = 'RAW'`,
+            [s.companyId, st.plant_id, inp.component_item_id])).rows[0].q as string;
+          const pending = (await ctx.db.query(
+            `SELECT COALESCE(sum(jcm.required_qty - jcm.issued_qty), 0)::text AS q
+               FROM job_card_material jcm
+               JOIN job_card jc ON jc.job_card_id = jcm.job_card_id
+               JOIN production_order po ON po.production_order_id = jc.production_order_id
+              WHERE po.company_id = $1 AND jc.plant_id = $2 AND jcm.component_item_id = $3
+                AND po.status IN ('APPROVED','PARTIALLY_COMPLETED') AND jc.status IN ('DRAFT','RELEASED','IN_PROGRESS')`,
+            [s.companyId, st.plant_id, inp.component_item_id])).rows[0].q as string;
+          const available = (Number(stock) - Number(pending)).toFixed(3);
+          const short = Number(required) > Number(available);
+          if (short) shortCount += 1;
+          inputs.push({ component_code: inp.component_code, uom_id: inp.uom_id, required, available, short });
+        }
+        steps.push({ step_no: st.step_no, operation_code: st.operation_code, operation_name: st.operation_name,
+                     plant_code: st.plant_code, output_item_code: st.output_item_code, live_orders: live, inputs });
+      }
+      return { status: 200, body: { route_id: detail.route_id, code: detail.code, name: detail.name, qty, short_count: shortCount, steps,
+                                    note: "Each step is checked for the full quantity, with no yield allowance. Shortages are warnings only." } };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/routes$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.CREATE");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const item = requireUuid(b.item_id, "item_id");
+        const code = typeof b.code === "string" ? b.code.trim() : "";
+        const name = typeof b.name === "string" ? b.name.trim() : "";
+        if (!code || !name) throw new HttpError(400, "VALIDATION", "route code and name are required");
+        const steps = Array.isArray(b.steps) ? b.steps : [];
+        if (steps.length === 0) throw new HttpError(400, "VALIDATION", "a route needs at least one step");
+        await requireSameCompany(c, "item", "item_id", item, s.companyId, "item");
+        const routeId = (await c.query(
+          `INSERT INTO route_header (company_id, item_id, code, name, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING route_id`,
+          [s.companyId, item, code, name, s.userId])).rows[0].route_id as string;
+        for (let i = 0; i < steps.length; i++) {
+          const st = (steps[i] ?? {}) as Record<string, unknown>;
+          const op = requireUuid(st.operation_id, `steps[${i + 1}].operation_id`);
+          const plant = requireUuid(st.plant_id, `steps[${i + 1}].plant_id`);
+          await requireSameCompany(c, "operation", "operation_id", op, s.companyId, "process");
+          await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+          let output: string | null = null;
+          if (st.output_item_id) {
+            output = requireUuid(st.output_item_id, `steps[${i + 1}].output_item_id`);
+            await requireSameCompany(c, "item", "item_id", output, s.companyId, "output item");
+          }
+          const stepId = (await c.query(
+            `INSERT INTO route_step (route_id, step_no, operation_id, plant_id, output_item_id) VALUES ($1,$2,$3,$4,$5) RETURNING route_step_id`,
+            [routeId, i + 1, op, plant, output])).rows[0].route_step_id as string;
+          const inputs = Array.isArray(st.inputs) ? st.inputs : [];
+          const seen = new Set<string>();
+          for (let j = 0; j < inputs.length; j++) {
+            const inp = (inputs[j] ?? {}) as Record<string, unknown>;
+            const comp = requireUuid(inp.component_item_id, `steps[${i + 1}].inputs[${j + 1}].component_item_id`);
+            if (seen.has(comp)) throw new HttpError(400, "VALIDATION", `step ${i + 1} lists the same material twice`);
+            seen.add(comp);
+            const qty = requireQty(inp.qty_per_unit, `steps[${i + 1}] quantity per unit`);
+            await requireSameCompany(c, "item", "item_id", comp, s.companyId, "material");
+            const uom = (await c.query(`SELECT base_uom_id FROM item WHERE item_id = $1`, [comp])).rows[0].base_uom_id as string;
+            await c.query(
+              `INSERT INTO route_step_input (route_step_id, component_item_id, uom_id, qty_per_unit) VALUES ($1,$2,$3,$4)`,
+              [stepId, comp, uom, qty]);
+          }
+        }
+        return { status: 201, body: await readRoute(c, s.companyId, routeId) };
+      });
+    },
+  },
+  {
+    method: "PUT",
+    pattern: /^\/api\/v1\/routes\/[0-9a-fA-F-]{36}\/active$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "BOM.EDIT");
+      const id = requireUuid(path.split("/")[4], "route id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        if (typeof b.is_active !== "boolean") throw new HttpError(400, "VALIDATION", "is_active must be true or false");
+        const r = await c.query(`UPDATE route_header SET is_active = $3 WHERE route_id = $1 AND company_id = $2 RETURNING route_id`, [id, s.companyId, b.is_active]);
+        if (r.rowCount === 0) throw new HttpError(404, "NOT_FOUND", "route not found");
+        return { status: 200, body: { route_id: id, is_active: b.is_active } };
       });
     },
   },
@@ -4354,6 +4497,32 @@ const PLANT_DOCS: Record<string, { table: string; pk: string }> = {
   "material-return-requests": { table: "material_return_request", pk: "return_request_id" },
 };
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+type RouteDb = Pool | PoolClient;
+async function readRoute(db: RouteDb, companyId: string, routeId: string) {
+  const head = (await db.query(
+    `SELECT rh.route_id, rh.item_id, rh.code, rh.name, rh.is_active, i.code AS item_code
+       FROM route_header rh JOIN item i ON i.item_id = rh.item_id
+      WHERE rh.route_id = $1 AND rh.company_id = $2`, [routeId, companyId])).rows[0];
+  if (!head) return null;
+  const steps = (await db.query(
+    `SELECT rs.route_step_id, rs.step_no, rs.operation_id, o.code AS operation_code, o.name AS operation_name,
+            rs.plant_id, p.code AS plant_code, rs.output_item_id, oi.code AS output_item_code
+       FROM route_step rs
+       JOIN operation o ON o.operation_id = rs.operation_id
+       JOIN plant p ON p.plant_id = rs.plant_id
+       LEFT JOIN item oi ON oi.item_id = rs.output_item_id
+      WHERE rs.route_id = $1 ORDER BY rs.step_no`, [routeId])).rows;
+  const out = [];
+  for (const st of steps) {
+    const inputs = (await db.query(
+      `SELECT rsi.component_item_id, rsi.uom_id, rsi.qty_per_unit::text, i.code AS component_code, i.description AS component_description
+         FROM route_step_input rsi JOIN item i ON i.item_id = rsi.component_item_id
+        WHERE rsi.route_step_id = $1 ORDER BY i.code`, [st.route_step_id])).rows;
+    out.push({ ...st, inputs });
+  }
+  return { route_id: head.route_id, item_id: head.item_id, item_code: head.item_code, code: head.code, name: head.name, is_active: head.is_active, steps: out };
+}
 
 async function plantsAllowed(db: Pool, s: Session): Promise<string[] | null> {
   const mgmt = (await db.query(`SELECT user_has_permission($1, 'ADMIN.MANAGE') AS ok`, [s.userId])).rows[0].ok as boolean;

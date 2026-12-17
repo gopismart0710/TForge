@@ -197,6 +197,14 @@ Round 4 (2026-12-17, production planning; local, not committed):
 - Tests: apps/api/test/production-order-planning.test.ts (5 tests). Full suite passing: 16 calc, 60 db, 300 api.
 - Not yet built: the planner does not stop raising more than the open order quantity (the planner may choose); reserve targets are not in the audit log; the demo company on the live server needs migration 051 and a fresh demo.
 
+Round 5 (2026-12-17, routes per product, stage 1 of the process plan; local, not committed):
+- Decisions: the planner picks the route on each order; a shortage is a warning, not a block; machines and labour are not in the system (manual for now).
+- Migration 052: route_header (per product, several routes allowed), route_step (ordered: process, plant, optional output item), route_step_input (materials per step, unit taken from the material). production_order.route_id.
+- API: GET /routes, GET /routes/{id}, POST /routes (BOM.CREATE), PUT /routes/{id}/active (BOM.EDIT), GET /routes/{id}/check/{qty} (PRODUCTION.VIEW): per step, needed vs free raw material in that step's plant (free = on hand minus reserved minus still to issue on live jobs), and live orders in that plant. POST /production-orders accepts route_id (must be for the same product and switched on).
+- Screens: Production orders → Routes tab (list, view, switch on/off, new route with steps and materials). The order form has a Route choice and "Check materials for this route".
+- Tests: apps/api/test/routes.test.ts (5 tests). Full suite: 16 calc, 60 db, 305 api.
+- Not yet built (later stages): one job card per step; semi-finished output moving to the next plant by transfer; a step waiting for its input; costs by step; machines and labour.
+
 Still open in this stage:
 - Batch and serial tracking is NOT built. The company setting exists, but items have no tracking flags and stock is not kept by batch or serial. Needs its own design: lot balances, allocation on every issue path (job issue, dispatch, transfer, adjustment), and serial status. Proposed as the next step after the matrix is tested on the live server.
 - Approval matrix for purchase orders, BOMs and invoices (thresholds by value) is not yet configurable here.
