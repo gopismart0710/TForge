@@ -144,7 +144,7 @@ export function Boms() {
         <div className="card">
           <h3>Revision {detail.revision}: {detail.status}</h3>
           <table>
-            <thead><tr><th>Component</th><th>Operation</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
+            <thead><tr><th>Component</th><th>Process</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
             <tbody>
               {lines.map((l, i) => (
                 <tr key={i}>
@@ -195,7 +195,7 @@ export function Boms() {
               {items.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
             </select>
             <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
-              <option value="">No operation</option>
+              <option value="">No process</option>
               {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
             </select>
             <input value={l.qty_per_unit} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} />

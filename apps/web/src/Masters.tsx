@@ -34,7 +34,7 @@ const RESOURCES: Resource[] = [
     ],
   },
   {
-    key: "operations", title: "Operations", path: "operations", idField: "operation_id",
+    key: "operations", title: "Processes", path: "operations", idField: "operation_id",
     fields: [
       { name: "code", label: "Code", kind: "text", required: true },
       { name: "name", label: "Name", kind: "text", required: true },

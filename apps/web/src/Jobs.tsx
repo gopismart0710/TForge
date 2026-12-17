@@ -252,12 +252,12 @@ export function Jobs() {
     setMessage(null);
     try {
       if (kind === "send") {
-        if (!subOp) throw new Error("This job has no sub-contract operation.");
+        if (!subOp) throw new Error("This job has no sub-contract process.");
         await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-issues`,
           { item_id: vItem, qty: q, raw_warehouse_id: raw, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
         setMessage({ kind: "ok", text: `${q} sent to the vendor. It stays on the job until used or returned.` });
       } else if (kind === "receive") {
-        if (!subOp) throw new Error("This job has no sub-contract operation.");
+        if (!subOp) throw new Error("This job has no sub-contract process.");
         await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-receipts`,
           { qty: q, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
         setMessage({ kind: "ok", text: `${q} received back from the vendor. Material used at the vendor is charged to the job.` });
@@ -470,11 +470,11 @@ export function Jobs() {
 
       {ops.length > 0 && (
         <div className="card">
-          <h3>Operations</h3>
-          <p className="muted">Run one operation at a time, in order. Material for an operation can only be issued while it runs.</p>
+          <h3>Processes</h3>
+          <p className="muted">Run one process at a time, in order. Material for an operation can only be issued while it runs.</p>
           <table>
             <thead>
-              <tr><th>#</th><th>Operation</th><th>Status</th><th className="num">Passed in</th><th className="num">Inspected</th><th className="num">Good</th><th className="num">Rejected</th><th className="num">Scrap</th><th className="num">In process</th><th>Actions</th></tr>
+              <tr><th>#</th><th>Process</th><th>Status</th><th className="num">Passed in</th><th className="num">Inspected</th><th className="num">Good</th><th className="num">Rejected</th><th className="num">Scrap</th><th className="num">In process</th><th>Actions</th></tr>
             </thead>
             <tbody>
               {ops.map((o) => {
@@ -517,7 +517,7 @@ export function Jobs() {
               })}
             </tbody>
           </table>
-          <p className="muted">The last operation posts finished goods in the output section below.</p>
+          <p className="muted">The last process posts finished goods in the output section below.</p>
         </div>
       )}
 

@@ -35,7 +35,7 @@ export function JobCost() {
     <section>
       <div className="page-head">
         <h2>Job cost report</h2>
-        <p className="muted">Material cost for each job. Select a job to see the cost by operation.</p>
+        <p className="muted">Material cost for each job. Select a job to see the cost by process.</p>
       </div>
       {error && <p className="error">{error}</p>}
       {!rows && !error && <p className="muted">Loading…</p>}
@@ -63,11 +63,11 @@ export function JobCost() {
                   {open === r.job_card_id && (
                     <tr>
                       <td colSpan={12}>
-                        {!ops && <p className="muted">Loading operations…</p>}
+                        {!ops && <p className="muted">Loading processes…</p>}
                         {ops && (
                           <table>
                             <thead>
-                              <tr><th>Operation</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">Consumed</th><th className="num">At shop floor</th></tr>
+                              <tr><th>Process</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">Consumed</th><th className="num">At shop floor</th></tr>
                             </thead>
                             <tbody>
                               {ops.operations.map((o, i) => (

@@ -72,7 +72,7 @@ export function App() {
     ] },
     { name: "Production", items: [
       { label: "Production orders", screen: "prod-orders" },
-      { label: "Routed operations", screen: "jobs" },
+      { label: "Routed processes", screen: "jobs" },
       { label: "Job cost report", screen: "job-cost" },
       { label: "BOMs", screen: "boms" },
     ] },
