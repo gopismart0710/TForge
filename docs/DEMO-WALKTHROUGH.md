@@ -44,13 +44,19 @@ Everything in production belongs to a **production order**. Open one and you fin
 1. Open **Production → BOMs**.
 2. Find **HV-100**. It has an approved revision: 2 steel rods and 1 bearing per valve.
 
-### Step P3: Create a production order for 10 valves
+### Step P3: Plan, then raise the production order
 
-1. Open **Production → Production orders → All orders**.
-2. Click **New production order**.
-3. Choose the bill of materials **HV-100**, the plant **U1**, Quantity **10**, and today's date.
-4. Click **Create production order**. The order now appears under **By plant**, as live.
+1. Open **Production → Production orders → Plan**. Each finished product is listed with:
+   - **Customer orders (open):** what customers have ordered and not yet had delivered (none in this demo at this point);
+   - **Reserve wanted:** the stock the company wants to keep in finished goods. Type **30** for HV-100 and click **Save**;
+   - **Available:** finished goods in stock (20 for HV-100);
+   - **In production:** quantity still to make on live orders (none yet);
+   - **To produce:** the amount to make, which is 30 + 0 − 20 − 0 = **10**.
+2. Click **Raise order** on the HV-100 line. The form opens with the quantity filled in (10).
+3. Choose **For: Reserve stock**, plant **U1**, and a **Due date** a few weeks ahead.
+4. Click **Create production order**. The order appears under **By plant** as live, and under **All orders** with its due date and "Reserve stock" as its source.
 
+A customer order is handled the same way: on the Plan tab, choose the customer's order line from the **For** list (it shows the sales order number and customer), so the production order and its finished valves are tied to that customer.
 ### Step P4: Cut the job card, release it and start it
 
 1. Open the order (**By plant → Open**). The **Job cards** tab opens.

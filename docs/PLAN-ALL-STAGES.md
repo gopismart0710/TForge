@@ -188,6 +188,15 @@ Round 3 (2026-12-17, production order hierarchy; local, not committed):
 - Demo: new store keeper login; the walkthrough guide and test follow the new flow (9 of 10, short close, store confirmation, owner's financial report). Live DEMO company was seeded before this round: it needs migration 050 and a fresh demo (node scripts/seed-demo.ts DEMO2) to get the store login.
 - Tests: apps/api/test/production-hierarchy.test.ts (11 tests); demo walkthrough updated. Full suite: 16 calc, 60 db, 295 api, all passing.
 
+Round 4 (2026-12-17, production planning; local, not committed):
+- Migration 051: each production order is against a customer order line (SALES) or for reserve stock (RESERVE); optional due date; per-product reserve target (production_reserve_target). A SALES order must point at an open line of an approved sales order for the same product.
+- GET /production-planning: per finished product with an approved BOM: open customer order quantity, reserve wanted, available finished goods (on hand minus reserved), in production, and to produce = max(0, open orders + reserve − available − in production). Plant users see only their plants. Open order lines are listed for raising an order.
+- PUT /production-reserve-targets/{item} (PRODUCTION.PLAN) sets the reserve. POST /production-orders accepts sales_order_line_id and due_date; the order list shows the source, sales order, customer and due date.
+- Screens: Production orders → Plan tab (set reserve, raise order); order form has For (customer line or reserve stock) and Due date.
+- Planner chooses the plant for each order. One order is one plant.
+- Tests: apps/api/test/production-order-planning.test.ts (5 tests). Full suite passing: 16 calc, 60 db, 300 api.
+- Not yet built: the planner does not stop raising more than the open order quantity (the planner may choose); reserve targets are not in the audit log; the demo company on the live server needs migration 051 and a fresh demo.
+
 Still open in this stage:
 - Batch and serial tracking is NOT built. The company setting exists, but items have no tracking flags and stock is not kept by batch or serial. Needs its own design: lot balances, allocation on every issue path (job issue, dispatch, transfer, adjustment), and serial status. Proposed as the next step after the matrix is tested on the live server.
 - Approval matrix for purchase orders, BOMs and invoices (thresholds by value) is not yet configurable here.

@@ -8,7 +8,12 @@ const QTY = /^\d+(\.\d{1,3})?$/;
 
 interface LiveOrder { production_order_id: string; doc_number: string; doc_date: string; status: string; item_code: string; planned_qty: string; produced_qty: string }
 interface PlantLive { plant_id: string; plant_code: string; plant_name: string; live_count: number; orders: LiveOrder[] }
-interface OrderRow extends LiveOrder { item_description: string; plant_id: string; unplanned_qty: string }
+interface OrderRow extends LiveOrder { item_description: string; plant_id: string; unplanned_qty: string; source_type: "SALES" | "RESERVE"; due_date: string | null; sales_order_no: string | null; customer_name: string | null }
+interface OpenLine { sales_order_line_id: string; sales_order_no: string; customer: string; open_qty: string }
+interface PlanRow {
+  item_id: string; item_code: string; item_description: string; open_so_qty: string; reserve_target: string;
+  available_qty: string; in_production_qty: string; to_produce_qty: string; open_lines: OpenLine[] | null;
+}
 interface BomHead { bom_id: string; parent_code: string; approved_revision: number | null }
 interface BomVersion { bom_version_id: string; revision: number; status: string }
 interface PlantOpt { plant_id: string; code: string; name: string }
@@ -39,17 +44,80 @@ type Run = (fn: () => Promise<unknown>, ok: string) => Promise<void>;
 
 export function ProductionOrders({ perms }: { perms: Set<string> }) {
   const [openId, setOpenId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"plants" | "orders">("plants");
+  const [tab, setTab] = useState<"plan" | "plants" | "orders">("plan");
   if (openId) return <OrderDetail orderId={openId} perms={perms} onBack={() => setOpenId(null)} />;
   return (
     <>
       <div className="section-head"><h3>Production orders</h3></div>
       <div className="tabs-row" role="tablist">
+        <button type="button" role="tab" className={tab === "plan" ? "tab active" : "tab"} onClick={() => setTab("plan")}>Plan</button>
         <button type="button" role="tab" className={tab === "plants" ? "tab active" : "tab"} onClick={() => setTab("plants")}>By plant</button>
         <button type="button" role="tab" className={tab === "orders" ? "tab active" : "tab"} onClick={() => setTab("orders")}>All orders</button>
       </div>
-      {tab === "plants" ? <LiveByPlant onOpen={setOpenId} /> : <AllOrders perms={perms} onOpen={setOpenId} />}
+      {tab === "plan" && <PlanTab perms={perms} onOrderRaised={() => setTab("orders")} />}
+      {tab === "plants" && <LiveByPlant onOpen={setOpenId} />}
+      {tab === "orders" && <AllOrders perms={perms} onOpen={setOpenId} />}
     </>
+  );
+}
+
+// Plan: per product, what customers want, the reserve wanted, what is available and in production, and what
+// still has to be produced. A planner raises the order from here, against a customer order line or for reserve.
+function PlanTab({ perms, onOrderRaised }: { perms: Set<string>; onOrderRaised: () => void }) {
+  const [rows, setRows] = useState<PlanRow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [raise, setRaise] = useState<PlanRow | null>(null);
+  const load = () => api<PlanRow[]>("GET", "/production-planning").then(setRows).catch((e) => setError(explain(e)));
+  useEffect(() => { load(); }, []);
+  const canPlan = perms.has("PRODUCTION.PLAN");
+  async function saveReserve(itemId: string, value: string) {
+    if (!QTY.test(value)) { setError("Reserve must be zero or a positive number with up to 3 decimals."); return; }
+    setError(null);
+    try {
+      await api("PUT", `/production-reserve-targets/${itemId}`, { target_qty: value }, { idempotencyKey: newKey() });
+      load();
+    } catch (e) { setError(explain(e)); }
+  }
+  if (error && !rows) return <p className="error" role="alert">{error}</p>;
+  if (!rows) return <p>Loading…</p>;
+  if (rows.length === 0) return <p className="muted">No product has an approved bill of materials yet, so there is nothing to plan.</p>;
+  return (
+    <>
+      {error && <p className="error" role="alert">{error}</p>}
+      <table>
+        <thead>
+          <tr><th>Product</th><th>Customer orders (open)</th><th>Reserve wanted</th><th>Available</th><th>In production</th><th>To produce</th><th /></tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.item_id}>
+              <td>{r.item_code} <span className="muted">{r.item_description}</span></td>
+              <td>{r.open_so_qty}{r.open_lines && r.open_lines.length > 0 && <span className="muted"> · {r.open_lines.map((l) => `${l.sales_order_no} ${l.open_qty}`).join(", ")}</span>}</td>
+              <td>
+                {canPlan ? <ReserveInput value={r.reserve_target} onSave={(v) => saveReserve(r.item_id, v)} /> : r.reserve_target}
+              </td>
+              <td>{r.available_qty}</td>
+              <td>{r.in_production_qty}</td>
+              <td><strong>{r.to_produce_qty}</strong></td>
+              <td>{canPlan && Number(r.to_produce_qty) > 0 && <button type="button" className="link" onClick={() => setRaise(r)}>Raise order</button>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted">To produce = customer orders still to deliver + reserve wanted − available − in production. Only products with an approved bill of materials appear here.</p>
+      {raise && <NewOrderModal prefill={raise} onClose={() => setRaise(null)} onDone={() => { setRaise(null); onOrderRaised(); }} />}
+    </>
+  );
+}
+
+function ReserveInput({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  return (
+    <span>
+      <input value={v} onChange={(e) => setV(e.target.value)} inputMode="decimal" size={6} aria-label="Reserve wanted" />{" "}
+      {v !== value && <button type="button" className="link" onClick={() => onSave(v)}>Save</button>}
+    </span>
   );
 }
 
@@ -104,11 +172,13 @@ function AllOrders({ perms, onOpen }: { perms: Set<string>; onOpen: (id: string)
         <p className="muted">No production orders yet. Create one from an approved BOM, then cut job cards from it.</p>
       ) : (
         <table>
-          <thead><tr><th>Order</th><th>Date</th><th>Item</th><th>Planned</th><th>Good</th><th>Status</th><th /></tr></thead>
+          <thead><tr><th>Order</th><th>Date</th><th>For</th><th>Due</th><th>Item</th><th>Planned</th><th>Good</th><th>Status</th><th /></tr></thead>
           <tbody>
             {rows.map((o) => (
               <tr key={o.production_order_id}>
-                <td>{o.doc_number}</td><td>{o.doc_date}</td><td>{o.item_code}</td>
+                <td>{o.doc_number}</td><td>{o.doc_date}</td>
+                <td>{o.source_type === "SALES" ? `${o.sales_order_no ?? ""}${o.customer_name ? ` · ${o.customer_name}` : ""}` : "Reserve stock"}</td>
+                <td>{o.due_date ?? "–"}</td><td>{o.item_code}</td>
                 <td>{o.planned_qty}</td><td>{o.produced_qty}</td><td>{o.status}</td>
                 <td><button type="button" className="link" onClick={() => onOpen(o.production_order_id)}>Open</button></td>
               </tr>
@@ -121,33 +191,43 @@ function AllOrders({ perms, onOpen }: { perms: Set<string>; onOpen: (id: string)
   );
 }
 
-function NewOrderModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClose: () => void; onDone: () => void }) {
   const [boms, setBoms] = useState<BomHead[]>([]);
   const [plants, setPlants] = useState<PlantOpt[]>([]);
   const [bom, setBom] = useState("");
   const [plant, setPlant] = useState("");
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
-  const [qty, setQty] = useState("");
+  const [due, setDue] = useState("");
+  const [source, setSource] = useState("RESERVE");
+  const [qty, setQty] = useState(prefill ? prefill.to_produce_qty : "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const lines = prefill?.open_lines ?? [];
   useEffect(() => {
     Promise.all([api<BomHead[]>("GET", "/boms"), api<PlantOpt[]>("GET", "/lookups/plants")]).then(([b, p]) => {
       const approved = b.filter((x) => x.approved_revision !== null);
       setBoms(approved);
-      setBom(approved[0]?.bom_id ?? "");
+      const match = prefill ? approved.find((x) => x.parent_code === prefill.item_code) : undefined;
+      setBom(match?.bom_id ?? approved[0]?.bom_id ?? "");
       setPlants(p);
       setPlant(p[0]?.plant_id ?? "");
+      if (lines.length > 0) setSource(lines[0].sales_order_line_id);
     }).catch((e) => setError(explain(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!QTY.test(qty) || Number(qty) <= 0) { setError("Quantity must be a positive number with up to 3 decimals."); return; }
+    if (due && due < date) { setError("The due date cannot be before the order date."); return; }
     setBusy(true);
     try {
       const versions = await api<BomVersion[]>("GET", `/boms/${bom}/versions`);
       const approved = versions.find((v) => v.status === "APPROVED");
       if (!approved) throw new Error("This BOM has no approved version.");
-      await api("POST", "/production-orders", { bom_version_id: approved.bom_version_id, plant_id: plant, doc_date: date, qty }, { idempotencyKey: newKey() });
+      const body: Record<string, unknown> = { bom_version_id: approved.bom_version_id, plant_id: plant, doc_date: date, qty };
+      if (source !== "RESERVE") body.sales_order_line_id = source;
+      if (due) body.due_date = due;
+      await api("POST", "/production-orders", body, { idempotencyKey: newKey() });
       onDone();
     } catch (err) {
       setError(err instanceof Error && !("status" in err) ? err.message : explain(err));
@@ -169,6 +249,13 @@ function NewOrderModal({ onClose, onDone }: { onClose: () => void; onDone: () =>
           </select>
         </label>
         <label>Date <input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+        <label>For
+          <select value={source} onChange={(e) => setSource(e.target.value)}>
+            {lines.map((l) => <option key={l.sales_order_line_id} value={l.sales_order_line_id}>{l.sales_order_no} · {l.customer} · open {l.open_qty}</option>)}
+            <option value="RESERVE">Reserve stock</option>
+          </select>
+        </label>
+        <label>Due date <input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></label>
         <label>Quantity <input value={qty} onChange={(e) => setQty(e.target.value)} inputMode="decimal" /></label>
         {error && <p className="error full" role="alert">{error}</p>}
         <button type="submit" disabled={busy || !bom || !plant}>Create production order</button>

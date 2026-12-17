@@ -2264,8 +2264,12 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         `SELECT po.production_order_id, po.doc_number, po.doc_date::text, po.plant_id, po.bom_version_id, po.status,
                 i.code AS item_code, i.description AS item_description,
                 po.planned_qty::text, po.produced_qty::text,
+                po.source_type, po.due_date::text, so.doc_number AS sales_order_no, cu.name AS customer_name,
                 (planned_qty - COALESCE((SELECT sum(jc.qty) FROM job_card jc WHERE jc.production_order_id = po.production_order_id), 0))::text AS unplanned_qty
            FROM production_order po JOIN item i ON i.item_id = po.item_id
+           LEFT JOIN sales_order_line sol ON sol.sales_order_line_id = po.sales_order_line_id
+           LEFT JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+           LEFT JOIN customer cu ON cu.customer_id = so.customer_id
           WHERE po.company_id = $1 ORDER BY po.doc_date DESC, po.doc_number DESC`, [s.companyId])).rows;
       return { status: 200, body: rows };
     },
@@ -2289,16 +2293,119 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         if (!bv) throw new HttpError(400, "REFERENCE", "BOM version does not exist in this company");
         if (bv.status !== "APPROVED") throw new HttpError(400, "BUSINESS_RULE", "a production order needs an approved BOM version");
         await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
+        // Against a customer order line (must be this product, open, on an approved order) or for reserve stock.
+        let salesLine: string | null = null;
+        if (b.sales_order_line_id !== undefined && b.sales_order_line_id !== null && b.sales_order_line_id !== "") {
+          salesLine = requireUuid(b.sales_order_line_id, "sales_order_line_id");
+          const line = (await c.query(
+            `SELECT sol.item_id, so.status, sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty AS open_qty
+               FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+              WHERE sol.sales_order_line_id = $1 AND so.company_id = $2`, [salesLine, s.companyId])).rows[0];
+          if (!line) throw new HttpError(400, "REFERENCE", "sales order line does not exist in this company");
+          if (line.item_id !== bv.parent_item_id) throw new HttpError(400, "BUSINESS_RULE", "the sales order line is for a different product than this bill of materials");
+          if (line.status !== "APPROVED" && line.status !== "PARTIALLY_COMPLETED") throw new HttpError(400, "BUSINESS_RULE", `the sales order is ${line.status}; only approved orders can have production raised against them`);
+          if (Number(line.open_qty) <= 0) throw new HttpError(400, "BUSINESS_RULE", "the sales order line has nothing left to deliver");
+        }
+        let dueDate: string | null = null;
+        if (b.due_date !== undefined && b.due_date !== null && b.due_date !== "") {
+          if (typeof b.due_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(b.due_date)) throw new HttpError(400, "VALIDATION", "due_date must be a date (YYYY-MM-DD)");
+          if (b.due_date < b.doc_date) throw new HttpError(400, "VALIDATION", "due date cannot be before the order date");
+          dueDate = b.due_date;
+        }
         const fy = (await c.query(
           `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
           [s.companyId, b.doc_date])).rows[0];
         if (!fy) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'PRD', NULL) AS n`, [s.companyId, plant, fy.fy_id])).rows[0].n as string;
         const id = (await c.query(
-          `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9) RETURNING production_order_id`,
-          [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId])).rows[0].production_order_id as string;
-        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED" } };
+          `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by,
+                                         sales_order_line_id, source_type, due_date)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12) RETURNING production_order_id`,
+          [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId,
+           salesLine, salesLine ? "SALES" : "RESERVE", dueDate])).rows[0].production_order_id as string;
+        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate } };
+      });
+    },
+  },
+  {
+    // Planning: per finished product, what customers want, what reserve is wanted, what is available
+    // and in production, and how much still has to be produced. Plant users see only their plants.
+    method: "GET",
+    pattern: /^\/api\/v1\/production-planning$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const plants = await plantsAllowed(ctx.db, s);
+      const rows = (await ctx.db.query(
+        `WITH products AS (
+           SELECT DISTINCT bh.parent_item_id AS item_id
+             FROM bom_header bh JOIN bom_version bv USING (bom_id)
+            WHERE bh.company_id = $1 AND bv.status = 'APPROVED'
+         ),
+         open_so AS (
+           SELECT sol.item_id, sum(sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty) AS qty
+             FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+            WHERE so.company_id = $1 AND so.status IN ('APPROVED','PARTIALLY_COMPLETED')
+              AND ($2::uuid[] IS NULL OR so.plant_id = ANY($2::uuid[]))
+            GROUP BY sol.item_id
+         ),
+         stock AS (
+           SELECT sb.item_id, sum(sb.on_hand_qty - sb.reserved_qty) AS qty
+             FROM stock_balance sb JOIN warehouse w ON w.warehouse_id = sb.warehouse_id
+            WHERE sb.company_id = $1 AND w.kind = 'FINISHED'
+              AND ($2::uuid[] IS NULL OR sb.plant_id = ANY($2::uuid[]))
+            GROUP BY sb.item_id
+         ),
+         live AS (
+           SELECT po.item_id, sum(po.planned_qty - po.produced_qty) AS qty
+             FROM production_order po
+            WHERE po.company_id = $1 AND po.status IN ('APPROVED','PARTIALLY_COMPLETED')
+              AND ($2::uuid[] IS NULL OR po.plant_id = ANY($2::uuid[]))
+            GROUP BY po.item_id
+         )
+         SELECT i.item_id, i.code AS item_code, i.description AS item_description,
+                COALESCE(os.qty, 0)::text AS open_so_qty,
+                COALESCE(rt.target_qty, 0)::text AS reserve_target,
+                COALESCE(st.qty, 0)::text AS available_qty,
+                COALESCE(lv.qty, 0)::text AS in_production_qty,
+                GREATEST(0, COALESCE(os.qty, 0) + COALESCE(rt.target_qty, 0) - COALESCE(st.qty, 0) - COALESCE(lv.qty, 0))::text AS to_produce_qty,
+                (SELECT json_agg(json_build_object('sales_order_line_id', sol.sales_order_line_id, 'sales_order_no', so.doc_number,
+                                                   'customer', cu.name, 'open_qty', (sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty)::text)
+                                 ORDER BY so.doc_date, so.doc_number)
+                   FROM sales_order_line sol
+                   JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+                   JOIN customer cu ON cu.customer_id = so.customer_id
+                  WHERE sol.item_id = i.item_id AND so.company_id = $1
+                    AND so.status IN ('APPROVED','PARTIALLY_COMPLETED')
+                    AND sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty > 0
+                    AND ($2::uuid[] IS NULL OR so.plant_id = ANY($2::uuid[]))) AS open_lines
+           FROM products p
+           JOIN item i ON i.item_id = p.item_id
+           LEFT JOIN open_so os ON os.item_id = i.item_id
+           LEFT JOIN production_reserve_target rt ON rt.item_id = i.item_id AND rt.company_id = $1
+           LEFT JOIN stock st ON st.item_id = i.item_id
+           LEFT JOIN live lv ON lv.item_id = i.item_id
+          ORDER BY i.code`,
+        [s.companyId, plants])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    // Reserve target: the quantity of a finished product to keep in finished goods stock.
+    method: "PUT",
+    pattern: /^\/api\/v1\/production-reserve-targets\/[^/]+$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const item = requireUuid(path.split("/")[4], "item id");
+      const b = bodyObject(ctx.body);
+      const raw = String(b.target_qty ?? "");
+      if (!/^\d+(\.\d{1,3})?$/.test(raw)) throw new HttpError(400, "VALIDATION", "reserve quantity must be zero or a positive number with up to 3 decimals");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        await requireSameCompany(c, "item", "item_id", item, s.companyId, "item");
+        await c.query(
+          `INSERT INTO production_reserve_target (company_id, item_id, target_qty, updated_by) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (company_id, item_id) DO UPDATE SET target_qty = EXCLUDED.target_qty, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+          [s.companyId, item, raw, s.userId]);
+        return { status: 200, body: { item_id: item, target_qty: raw } };
       });
     },
   },
