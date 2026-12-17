@@ -409,7 +409,6 @@ export function Jobs() {
       <h2>Shop floor</h2>
       <div className="card">
         <div className="actions">
-          <button onClick={() => openPlanModal("order")} disabled={busy}>New production order</button>
           <button className="secondary" onClick={() => openPlanModal("job")} disabled={busy || orders.length === 0}>New job card</button>
         </div>
         {orders.length === 0 ? (
@@ -428,31 +427,6 @@ export function Jobs() {
           </table>
         )}
       </div>
-
-      {planModal === "order" && (
-        <Modal title="New production order" onClose={() => setPlanModal(null)}>
-          <form className="grid" onSubmit={createOrder}>
-            <label>BOM (finished item)
-              <select value={poBom} onChange={(e) => setPoBom(e.target.value)} required>
-                <option value="">Choose</option>
-                {boms.map((b) => <option key={b.bom_id} value={b.bom_id}>{b.parent_code}</option>)}
-              </select>
-            </label>
-            <label>Plant
-              <select value={poPlant} onChange={(e) => setPoPlant(e.target.value)} required>
-                {plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} – {p.name}</option>)}
-              </select>
-            </label>
-            <label>Order date
-              <input type="date" value={poDate} onChange={(e) => setPoDate(e.target.value)} required />
-            </label>
-            <label>Quantity to make
-              <input inputMode="decimal" value={poQty} onChange={(e) => setPoQty(e.target.value)} required />
-            </label>
-            <div className="actions full"><button type="submit" disabled={busy || !poBom || !poPlant}>Create production order</button></div>
-          </form>
-        </Modal>
-      )}
 
       {planModal === "job" && (
         <Modal title="New job card" onClose={() => setPlanModal(null)}>

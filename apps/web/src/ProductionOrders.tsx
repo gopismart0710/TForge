@@ -45,10 +45,15 @@ type Run = (fn: () => Promise<unknown>, ok: string) => Promise<void>;
 export function ProductionOrders({ perms }: { perms: Set<string> }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [tab, setTab] = useState<"plan" | "plants" | "orders">("plan");
+  const [creating, setCreating] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   if (openId) return <OrderDetail orderId={openId} perms={perms} onBack={() => setOpenId(null)} />;
   return (
     <>
-      <div className="section-head"><h3>Production orders</h3></div>
+      <div className="section-head">
+        <h3>Production orders</h3>
+        {perms.has("PRODUCTION.PLAN") && <button type="button" onClick={() => setCreating(true)}>New production order</button>}
+      </div>
       <div className="tabs-row" role="tablist">
         <button type="button" role="tab" className={tab === "plan" ? "tab active" : "tab"} onClick={() => setTab("plan")}>Plan</button>
         <button type="button" role="tab" className={tab === "plants" ? "tab active" : "tab"} onClick={() => setTab("plants")}>By plant</button>
@@ -56,7 +61,8 @@ export function ProductionOrders({ perms }: { perms: Set<string> }) {
       </div>
       {tab === "plan" && <PlanTab perms={perms} onOrderRaised={() => setTab("orders")} />}
       {tab === "plants" && <LiveByPlant onOpen={setOpenId} />}
-      {tab === "orders" && <AllOrders perms={perms} onOpen={setOpenId} />}
+      {tab === "orders" && <AllOrders perms={perms} onOpen={setOpenId} reloadKey={reloadKey} />}
+      {creating && <NewOrderModal onClose={() => setCreating(false)} onDone={() => { setCreating(false); setReloadKey((k) => k + 1); }} />}
     </>
   );
 }
@@ -156,17 +162,13 @@ function LiveByPlant({ onOpen }: { onOpen: (id: string) => void }) {
   );
 }
 
-function AllOrders({ perms, onOpen }: { perms: Set<string>; onOpen: (id: string) => void }) {
+function AllOrders({ perms, onOpen, reloadKey }: { perms: Set<string>; onOpen: (id: string) => void; reloadKey: number }) {
   const [rows, setRows] = useState<OrderRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const load = () => api<OrderRow[]>("GET", "/production-orders").then(setRows).catch((e) => setError(explain(e)));
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [reloadKey]);
   return (
     <>
-      {perms.has("PRODUCTION.PLAN") && (
-        <div className="section-head"><span /><button type="button" onClick={() => setCreating(true)}>New production order</button></div>
-      )}
       {error && <p className="error" role="alert">{error}</p>}
       {!rows ? <p>Loading…</p> : rows.length === 0 ? (
         <p className="muted">No production orders yet. Create one from an approved BOM, then cut job cards from it.</p>
@@ -186,7 +188,6 @@ function AllOrders({ perms, onOpen }: { perms: Set<string>; onOpen: (id: string)
           </tbody>
         </table>
       )}
-      {creating && <NewOrderModal onClose={() => setCreating(false)} onDone={() => { setCreating(false); load(); }} />}
     </>
   );
 }
