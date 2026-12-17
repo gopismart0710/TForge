@@ -24,9 +24,12 @@ export function App() {
   const [masterKey, setMasterKey] = useState(MASTER_TABS[0].key);
   // Warehouses are hidden for companies that switch them off (Admin → company). Loaded at sign-in.
   const [useWarehouses, setUseWarehouses] = useState(true);
+  // The signed-in user's name, shown under Sign out. Loaded at sign-in.
+  const [username, setUsername] = useState<string | null>(null);
   useEffect(() => {
     if (!signedIn) return;
     api<{ use_warehouses: boolean }>("GET", "/company").then((c) => setUseWarehouses(c.use_warehouses)).catch(() => setUseWarehouses(true));
+    api<{ username: string }>("GET", "/auth/me").then((me) => setUsername(me.username)).catch(() => setUsername(null));
   }, [signedIn]);
 
   if (!signedIn) {
@@ -77,7 +80,13 @@ export function App() {
     <div className="shell">
       <aside className="side">
         <div className="brand-block">
-          <div className="brand"><span className="brand-t">T</span><span className="brand-name">Forge</span></div>
+          <div className="brand">
+            <svg className="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 21V10l5 3V10l5 3V7h4v14z" />
+              <path d="M2 21h20" />
+            </svg>
+            <span className="brand-t">T</span><span className="brand-name">Forge</span>
+          </div>
           <div className="brand-rule" />
           <div className="brand-sub">PRODUCTION ERP</div>
         </div>
@@ -118,9 +127,12 @@ export function App() {
           })}
         </nav>
         <button className="link side-out" onClick={signOut}>Sign out</button>
+        <div className="side-user">{username ?? ""}</div>
         <div className="side-foot">
-          <span className="powered">POWERED BY</span>
-          <span className="tl-pill"><b>Trust</b><span>line</span></span>
+          <div className="powered-row">
+            <span className="powered">POWERED BY</span>
+            <span className="tl-pill"><b>Trust</b><span>line</span></span>
+          </div>
           <span className="build">build 2026-12-14</span>
         </div>
       </aside>

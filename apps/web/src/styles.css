@@ -16,7 +16,10 @@ h3 { font-size: 16px; margin: 0 0 8px; }
 .side-item { text-align: left; background: transparent; color: #aab4c8; border: 0; padding: 9px 10px; border-radius: 6px; cursor: pointer; }
 .side-item.active { background: #2b5cb8; color: #fff; }
 .side-out { margin-top: auto; text-align: left; color: #aab4c8; }
+.side-user { font-size: 12px; color: #7d879b; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-foot { border-top: 1px solid #2c3750; padding-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.powered-row { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.brand-icon { width: 26px; height: 26px; fill: none; stroke: #7fb6ff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; margin-right: 8px; align-self: center; flex: none; }
 .powered { font-size: 11px; letter-spacing: 1px; color: #e53935; font-weight: 600; }
 .tl-pill { background: #fff; border-radius: 999px; padding: 3px 12px; font-size: 14px; color: #05111f; }
 .tl-pill b { font-weight: 700; }
