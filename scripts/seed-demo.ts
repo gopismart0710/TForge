@@ -106,7 +106,7 @@ export async function seedDemo(db: pg.Pool, code = "DEMO"): Promise<DemoIds | nu
 
     // Roles and logins: owner (all rights, including the dashboard), sales clerk, and approver.
     const roles: Record<string, string> = {};
-    for (const [roleCode, name] of [["OWNER", "Owner"], ["SALES", "Sales clerk"], ["APPROVER", "Sales approver"], ["PRODUCTION", "Production planner"]]) {
+    for (const [roleCode, name] of [["OWNER", "Owner"], ["SALES", "Sales clerk"], ["APPROVER", "Sales approver"], ["PRODUCTION", "Production planner"], ["STORE", "Store keeper"]]) {
       roles[roleCode] = (await c.query(`INSERT INTO role (company_id, code, name) VALUES ($1, $2, $3) RETURNING role_id`, [companyId, roleCode, name])).rows[0].role_id as string;
     }
     await c.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission`, [roles.OWNER]);
@@ -123,12 +123,25 @@ export async function seedDemo(db: pg.Pool, code = "DEMO"): Promise<DemoIds | nu
 
     await c.query(
       `INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN
-         ('PRODUCTION.VIEW','PRODUCTION.PLAN','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.PRODUCE','PRODUCTION.RETURN','BOM.VIEW')`,
+         ('PRODUCTION.VIEW','PRODUCTION.PLAN','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.PRODUCE','PRODUCTION.RETURN','PRODUCTION.CLOSE','BOM.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
       [roles.PRODUCTION],
+    );
+    // Store keeper: confirms material returned from the shop floor, and reads stores and items.
+    await c.query(
+      `INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN
+         ('STORE.CONFIRM','PRODUCTION.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
+      [roles.STORE],
+    );
+    // Remark reasons for short output (the same list migration 050 seeds for existing companies).
+    await c.query(
+      `INSERT INTO production_remark_reason (company_id, code, label) VALUES
+         ($1, 'MATERIAL_DEFECT', 'Material defect'), ($1, 'MACHINE_BREAKDOWN', 'Machine breakdown'),
+         ($1, 'OPERATOR_ERROR', 'Operator error'), ($1, 'SHORT_MATERIAL', 'Short material'), ($1, 'OTHER', 'Other (see remark)')`,
+      [companyId],
     );
 
     const logins: DemoLogin[] = [];
-    for (const [roleCode, username, display] of [["OWNER", "owner", "Demo owner"], ["SALES", "sales", "Demo sales clerk"], ["APPROVER", "approver", "Demo approver"], ["PRODUCTION", "production", "Demo production planner"]] as const) {
+    for (const [roleCode, username, display] of [["OWNER", "owner", "Demo owner"], ["SALES", "sales", "Demo sales clerk"], ["APPROVER", "approver", "Demo approver"], ["PRODUCTION", "production", "Demo production planner"], ["STORE", "store", "Demo store keeper"]] as const) {
       const pw = password();
       const userId = (await c.query(
         `INSERT INTO app_user (company_id, username, display_name, password_hash) VALUES ($1, $2, $3, $4) RETURNING user_id`,
@@ -175,13 +188,15 @@ if (process.argv[1]?.endsWith("seed-demo.ts")) {
     process.exit(1);
   }
   const db = new pg.Pool({ connectionString: url });
-  const result = await seedDemo(db);
+  // Optional company code: node scripts/seed-demo.ts DEMO2 creates a second demo beside DEMO.
+  const code = (process.argv[2] ?? "DEMO").trim().toUpperCase() || "DEMO";
+  const result = await seedDemo(db, code);
   if (!result) {
-    console.log("The DEMO company already exists. Nothing was changed.");
+    console.log(`The ${code} company already exists. Nothing was changed.`);
   } else {
-    console.log("Demo company DEMO created. Save these logins now; they are shown only once.");
+    console.log(`Demo company ${code} created. Save these logins now; they are shown only once.`);
     for (const l of result.logins) console.log(`${l.role.padEnd(9)} username: ${l.username}   password: ${l.password}`);
-    console.log("Company code for login: DEMO. Owner dashboard: open the app with /?screen=owner at the end of its web address.");
+    console.log(`Company code for login: ${code}. Owner dashboard: open the app with /?screen=owner at the end of its web address.`);
   }
   await db.end();
 }

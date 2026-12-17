@@ -1,15 +1,16 @@
-# Demo walkthrough: production, then customer order to sales invoice
+# Demo walkthrough: production order, then customer order to sales invoice
 
 This uses the **DEMO** company. It is separate from the client's company, so nothing here changes the client's data.
 
 ## Before you start
 
-The demo has four logins. They were printed once when the demo was created. Keep them somewhere safe.
+The demo has five logins. They were printed once when the demo was created. Keep them somewhere safe.
 
 | Role | Username | What the user can do |
 |---|---|---|
-| Owner | owner | Everything, including the production dashboard |
-| Production planner | production | Create production orders, cut and release job cards, issue material, record output |
+| Owner | owner | Everything, including the financial report and the owner dashboard |
+| Production planner | production | Create production orders, cut and release job cards, issue material, record output, close orders |
+| Store keeper | store | Confirm or decline material returned from the shop floor |
 | Sales clerk | sales | Create orders and dispatch them |
 | Approver | approver | Approve sales orders |
 
@@ -23,6 +24,14 @@ The demo company has:
 - two finished products: **HV-100** (opening stock 20 at 1,200 each) and **GB-20 Gear box** (opening stock 20 at 2,500 each);
 - two customers: **Coimbatore Auto Parts** (same state as the plant, so CGST and SGST) and **Bengaluru Motors** (another state, so IGST).
 
+## How production is organised
+
+Everything in production belongs to a **production order**. Open one and you find its job cards, material issues, recorded production, material returns and (for owners and users given the right) its financial report.
+
+- **Production → Production orders → By plant** lists the live orders in each plant. Live means approved and not yet closed. Click **Open** to drill down.
+- **All orders** lists every order, including closed ones.
+- **Routed operations** is the older screen for jobs that have operations. Use it only for routed jobs.
+
 ## Part A: Production
 
 ### Step P1: Log in as the production planner
@@ -32,39 +41,73 @@ The demo company has:
 
 ### Step P2: Look at the bill of materials
 
-1. Open **Production** → **BOMs**.
-2. Find **HV-100**. It has an approved revision. This says what one valve needs: 2 steel rods and 1 bearing.
+1. Open **Production → BOMs**.
+2. Find **HV-100**. It has an approved revision: 2 steel rods and 1 bearing per valve.
 
 ### Step P3: Create a production order for 10 valves
 
-1. Open **Production** → **Shop floor**.
+1. Open **Production → Production orders → All orders**.
 2. Click **New production order**.
-3. Choose the bill of materials for **HV-100**, the plant **U1**, Qty **10**, and today's date.
-4. Click **Create production order**.
+3. Choose the bill of materials **HV-100**, the plant **U1**, Quantity **10**, and today's date.
+4. Click **Create production order**. The order now appears under **By plant**, as live.
 
-### Step P4: Cut the job card and release it
+### Step P4: Cut the job card, release it and start it
 
-1. On the production order, click **Cut job card**. Quantity 10 is taken from the order.
-2. The materials are copied from the bill of materials, with the scrap allowance added: 20 steel rods and 10 bearings.
-3. Click **Release job**. The job card is released to the shop floor.
-4. Start the job (the **Start** button). It is now running.
+1. Open the order (**By plant → Open**). The **Job cards** tab opens.
+2. Quantity to cut is 10. Click **Cut job card**.
+3. Click **Release**, then **Start**. The job is running.
+
+The materials are copied from the bill of materials: 20 steel rods and 10 bearings.
 
 ### Step P5: Issue the materials to the shop floor
 
-1. Issue **20 × STL-ROD** from RM-STORE to WIP-STORE.
-2. Issue **10 × BRG-6204** from RM-STORE to WIP-STORE.
+1. On the order, open the **Material issue** tab.
+2. Issue **20 × STL-ROD** from RM-STORE to WIP-STORE.
+3. Issue **10 × BRG-6204** from RM-STORE to WIP-STORE.
 
-Material leaves the raw store and is charged to the job at its stock cost. The raw store goes down: rods 200 → 180, bearings 60 → 50.
+The raw store goes down: rods 200 → 180, bearings 60 → 50. The tab shows what was issued, consumed and is still at the shop floor.
 
-### Step P6: Record the production output
+### Step P6: Record production (9 good, one short)
 
-1. Record **10 good** valves (Produced) into the finished goods store, FG-STORE.
-2. Finished goods for HV-100 go from 20 to **30**.
+1. Open the **Recorded production** tab.
+2. Output: **Good**. Quantity: **9**. Remark: `one valve short, bearing fitting`.
+3. WIP store: WIP-STORE. Finished goods store: FG-STORE.
+4. Click **Record production**. The line appears in the list with the remark.
+5. Try to record 2 more. It is refused, because only 1 is still to produce on this job card.
 
-### Step P7: Check the job cost
+Finished goods for HV-100 go from 20 to **29**.
 
-1. Open **Production** → **Job cost report**.
-2. The cost of the job is **3,100**: 20 rods at 80 (1,600) plus 10 bearings at 150 (1,500).
+### Step P7: Complete the job card
+
+1. Back on the **Job cards** tab, click **Complete**.
+
+### Step P8: Close the order short
+
+1. Click **Close order** at the top of the order.
+2. Reason: **Short material**. Remark: `one valve short, bearing fitting`.
+3. Click **Close order**.
+
+The order closes at **9 of 10**. The material still at the shop floor (2 steel rods and 1 bearing) goes to the store as a return request. Nothing moves until the store confirms it.
+
+If you try to close before completing the job card, or without a reason and remark, the close is refused.
+
+### Step P9: The store confirms the return
+
+1. Log out. Log in as `store`, with company code `DEMO`.
+2. Open **Production → Production orders → All orders**, and open the order.
+3. Open the **Material return** tab. Choose the raw store RM-STORE and the WIP store WIP-STORE.
+4. Click **Confirm return**. The material goes back to RM-STORE: 2 steel rods and 1 bearing. The raw store goes back to rods 182 and bearings 51.
+
+The store keeper can **Decline** a return with a reason instead. The material then stays at the shop floor until it is handled.
+
+### Step P10: The owner checks the financial report
+
+1. Log out. Log in as `owner`.
+2. Open the order and the **Financial report** tab.
+3. Material issued **3,100**, returned **310**, consumed **2,790** (9 valves × (2 rods × 80 + 1 bearing × 150)), still at the shop floor **0**.
+4. Material cost per good unit **310.00**. Labour and overhead are not included yet.
+
+Only users whose role has the financial report right see this tab. The owner sets that under **Admin → Roles and rights**.
 
 ## Part B: Customer order to sales invoice
 
@@ -74,7 +117,7 @@ Material leaves the raw store and is charged to the job at its stock cost. The r
 
 ### Step 2: Enter the customer order
 
-1. Open **Sales** → **Sales orders**.
+1. Open **Sales → Sales orders**.
 2. Click **New sales order**.
 3. Choose the customer **CUST-CBE – Coimbatore Auto Parts**.
 4. Choose the plant **U1**.
@@ -88,7 +131,7 @@ The order total shows with GST: 5 × 1,500 = 7,500, plus 18% = 1,350, so **8,850
 ### Step 3: Approve the order
 
 1. Log out. Log in as `approver`, with the same company code.
-2. Open **Sales** → **Sales orders**, and open the order from step 2.
+2. Open **Sales → Sales orders**, and open the order from step 2.
 3. Click **Approve**.
 
 The order status changes from Draft to Approved. Only an approved order can be dispatched. The clerk who made the order cannot approve it, but the approver is a different user.
@@ -118,9 +161,9 @@ The message shows the challan number and the invoice number, for example `SI/202
 
 ### Step 6: Check the invoice
 
-1. Open **Sales** → **Invoices and returns**.
+1. Open **Sales → Invoices and returns**.
 2. The invoice appears with the order number, the customer and the net value 8,850.00.
-3. The finished goods stock goes down automatically: HV-100 goes from 30 to **25**. A stock report screen to show this is still to be built.
+3. The finished goods stock goes down automatically: HV-100 goes from 29 to **24**. A stock report screen to show this is still to be built.
 
 ### Step 7: Same order for the other-state customer (IGST)
 
@@ -142,15 +185,22 @@ The dashboard shows, for Unit 1: the operations running now, and the jobs by sta
 
 | Check | Expected |
 |---|---|
-| Production order for 10 HV-100 | Job card cut for 10, released and started |
+| Production order for 10 HV-100 under By plant while live | Listed as live for U1 |
+| Job card cut for 10, released and started | Status In progress |
 | Materials issued | 20 steel rods and 10 bearings moved to WIP |
-| Output recorded | 10 valves into FG-STORE |
-| Job cost | 3,100 (20 × 80 + 10 × 150) |
+| Output recorded | 9 good valves into FG-STORE, with the remark |
+| Recording 2 more | Refused: only 1 still to produce |
+| Closing before the job is complete | Refused |
+| Closing short without a reason or remark | Refused |
+| Order closed short | Closed at 9 of 10, one return request for 2 rods and 1 bearing |
+| Store confirms the return | Rods 182 and bearings 51 in RM-STORE |
+| Owner's financial report | Issued 3,100, returned 310, consumed 2,790, cost per good unit 310.00 |
+| Production planner's financial report | Not shown |
+| HV-100 in the finished goods store | 29 after production (20 + 9), 24 after the sale of 5 |
 | Order CBE, 5 × 1,500 at 18% | Taxable 7,500, tax 1,350, net 8,850 |
 | Invoice CBE | CGST 675 and SGST 675 |
-| HV-100 left in the finished goods store | 25 (20 opening + 10 made − 5 sold) |
 | Order BLR, 2 × 2,500 at 18% | Taxable 5,000, IGST 900, net 5,900 |
 | Invoice BLR | IGST 900; no CGST or SGST |
 | Owner dashboard | Unit 1 shown, no money figures |
 
-The automated test (`apps/api/test/demo-walkthrough.test.ts`) runs these API steps and checks every number above. The screen labels in this guide come from the program code; a quick click-through on the demo server should confirm them.
+The automated tests (`apps/api/test/demo-walkthrough.test.ts` and `apps/api/test/production-hierarchy.test.ts`) run these steps and check the numbers above. The screen labels in this guide come from the program code; a quick click-through on the demo server should confirm them.

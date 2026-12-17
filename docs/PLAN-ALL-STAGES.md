@@ -177,6 +177,17 @@ Round 2 (2026-12-16, client answers applied):
 - Owner dashboard: quantities only, no money values; owner only.
 - Draft stock count can be edited (PUT) from the Counts screen; book quantities are refreshed from stock on save.
 
+Round 3 (2026-12-17, production order hierarchy; local, not committed):
+- Migration 050: finance report permission (REPORT.FINANCIAL), store confirm permission (STORE.CONFIRM), close permission (PRODUCTION.CLOSE); close fields on the production order; remark reasons per company (Admin tab "Short-output reasons"); remark per recorded output (its own table, because production_entry is append-only); material return requests and lines.
+- Hierarchy: GET /production-orders/{id}/detail returns the job cards, materials, recorded production and returns of one order. The Production screen opens an order and shows tabs: Job cards, Material issue, Recorded production, Material return, and Financial report (only with REPORT.FINANCIAL).
+- Live orders: GET /dashboard/live-orders groups approved, not yet closed orders by plant (plant access applies). The "By plant" tab drills down to an order.
+- Quantity rules: output is refused above what is still pending on the job card, so good, rejected and scrap together cannot exceed the job quantity (existing rule, now shown in the screen). A short order (good below planned) needs a reason and a remark on close.
+- Close: POST /production-orders/{id}/close needs every job card completed. Material still at the shop floor becomes a return request, one per job card. The store confirms it (POST /material-return-requests/{id}/confirm, STORE.CONFIRM), which posts the return to the raw store; or declines it with a reason.
+- Admin: "Roles and rights" tab (role by role, owner locked; the signed-in user's own admin right cannot be removed). /auth/me returns the user's permission codes, so screens show only what the user may do.
+- Old "Shop floor" screen replaced by Production orders. The old screen remains as "Routed operations" for jobs with operations.
+- Demo: new store keeper login; the walkthrough guide and test follow the new flow (9 of 10, short close, store confirmation, owner's financial report). Live DEMO company was seeded before this round: it needs migration 050 and a fresh demo (node scripts/seed-demo.ts DEMO2) to get the store login.
+- Tests: apps/api/test/production-hierarchy.test.ts (11 tests); demo walkthrough updated. Full suite: 16 calc, 60 db, 295 api, all passing.
+
 Still open in this stage:
 - Batch and serial tracking is NOT built. The company setting exists, but items have no tracking flags and stock is not kept by batch or serial. Needs its own design: lot balances, allocation on every issue path (job issue, dispatch, transfer, adjustment), and serial status. Proposed as the next step after the matrix is tested on the live server.
 - Approval matrix for purchase orders, BOMs and invoices (thresholds by value) is not yet configurable here.

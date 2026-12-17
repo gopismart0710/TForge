@@ -76,7 +76,7 @@ after(async () => {
 });
 
 test("demo logins exist; the owner sees the production dashboard, the sales clerk does not", async () => {
-  assert.equal(logins.length, 4);
+  assert.equal(logins.length, 5);
   const owner = await call("GET", "/dashboard/production", tokens.owner);
   assert.equal(owner.status, 200, JSON.stringify(owner.body));
   assert.equal(owner.body.plants.length, 1);
@@ -90,8 +90,9 @@ test("production: plan -> cut the job card -> release -> issue materials -> prod
   // 1. Plan: 10 HV-100 from the approved bill of materials.
   const po = await call("POST", "/production-orders", t, { bom_version_id: bomVersion, plant_id: plantId, qty: "10", doc_date: today });
   assert.equal(po.status, 201, JSON.stringify(po.body));
+  const poId = po.body.production_order_id as string;
   // 2. Cut a job card for all 10 units.
-  const jc = await call("POST", "/job-cards", t, { production_order_id: po.body.production_order_id, qty: "10" });
+  const jc = await call("POST", "/job-cards", t, { production_order_id: poId, qty: "10" });
   assert.equal(jc.status, 201, JSON.stringify(jc.body));
   const jobId = jc.body.job_card_id;
   // 3. Release the job card to the shop floor.
@@ -105,16 +106,28 @@ test("production: plan -> cut the job card -> release -> issue materials -> prod
   assert.equal(iss1.status, 201, JSON.stringify(iss1.body));
   const iss2 = await call("POST", `/job-cards/${jobId}/issues`, t, { raw_warehouse_id: rawStore, wip_warehouse_id: wipStore, item_id: bearing, qty: "10" });
   assert.equal(iss2.status, 201, JSON.stringify(iss2.body));
-  // 5. Produce 10 good valves into the finished goods store.
-  const out = await call("POST", `/job-cards/${jobId}/outputs`, t, { output_type: "PRODUCED", qty: "10", wip_warehouse_id: wipStore, fg_warehouse_id: fgStore });
+  // 5. Record 9 good valves (one short of the order) with a remark, then complete the job card.
+  const out = await call("POST", `/job-cards/${jobId}/outputs`, t, { output_type: "PRODUCED", qty: "9", wip_warehouse_id: wipStore, fg_warehouse_id: fgStore, remark: "one valve short, bearing fitting" });
   assert.equal(out.status, 201, JSON.stringify(out.body));
-  // 6. Finished goods: 20 opening + 10 made = 30 for HV-100.
+  assert.equal((await call("POST", `/job-cards/${jobId}/entries`, t, { entry_type: "COMPLETE" })).status, 201);
+  // 6. Finished goods: 20 opening + 9 made = 29 for HV-100.
   const fg = (await db.query(`SELECT on_hand_qty::text AS q FROM stock_balance WHERE warehouse_id = $1 AND item_id = (SELECT item_id FROM item WHERE company_id = $2 AND code = 'HV-100')`, [fgStore, companyId])).rows[0];
-  assert.equal(fg.q, "30.000");
-  // 7. Cost of the job: 20 rods at 80 and 10 bearings at 150.
-  const cost = await call("GET", `/job-cards/${jobId}/cost`, t);
-  assert.equal(cost.status, 200, JSON.stringify(cost.body));
-  assert.ok(JSON.stringify(cost.body).includes("3100"), `job cost should include 3100: ${JSON.stringify(cost.body)}`);
+  assert.equal(fg.q, "29.000");
+  // 7. Close the order short: a reason and a remark are needed. Leftover material becomes a return request.
+  const short = await call("POST", `/production-orders/${poId}/close`, t, { reason_code: "SHORT_MATERIAL", remark: "one valve short, bearing fitting" });
+  assert.equal(short.status, 200, JSON.stringify(short.body));
+  assert.equal(short.body.status, "CLOSED");
+  // 8. The store confirms the return of 2 rods and 1 bearing from the shop floor.
+  const returnId = (await db.query(`SELECT return_request_id FROM material_return_request WHERE production_order_id = $1`, [poId])).rows[0].return_request_id;
+  const confirm = await call("POST", `/material-return-requests/${returnId}/confirm`, tokens.store, { raw_warehouse_id: rawStore, wip_warehouse_id: wipStore });
+  assert.equal(confirm.status, 200, JSON.stringify(confirm.body));
+  // 9. Owner's financial report: 9 valves used 18 rods and 9 bearings (2790). Issued 3100, returned 310.
+  const fin = await call("GET", `/production-orders/${poId}/financial`, tokens.owner);
+  assert.equal(fin.status, 200, JSON.stringify(fin.body));
+  assert.equal(fin.body.order.material_issued, "3100.00");
+  assert.equal(fin.body.order.material_returned, "310.00");
+  assert.equal(fin.body.order.material_consumed, "2790.00");
+  assert.equal(fin.body.order.material_at_shop_floor, "0.00");
 });
 
 test("the walkthrough: order (same state) -> approve -> dispatch -> sales invoice", async () => {
@@ -151,9 +164,9 @@ test("the walkthrough: order (same state) -> approve -> dispatch -> sales invoic
   assert.ok(inv, "invoice listed");
   assert.equal(inv.order_number, order.body.doc_number);
 
-  // 5. Stock: 30 valves in the store (20 opening + 10 made), 5 sent out, 25 left.
+  // 5. Stock: 29 valves in the store (20 opening + 9 made), 5 sent out, 24 left.
   const bal = (await db.query(`SELECT on_hand_qty::text FROM stock_balance WHERE warehouse_id = $1 AND item_id = $2`, [fgStore, hv])).rows[0];
-  assert.equal(bal.on_hand_qty, "25.000");
+  assert.equal(bal.on_hand_qty, "24.000");
 });
 
 test("the other-state customer gets IGST, not CGST and SGST", async () => {

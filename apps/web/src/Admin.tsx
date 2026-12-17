@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { api, explain } from "./api";
 import { Modal } from "./Modal";
+import { RolesAccess, ShortReasonsAdmin } from "./AdminAccess";
 
 interface Company {
   name: string;
@@ -33,7 +34,7 @@ interface AppUser { user_id: string; username: string; display_name: string }
 interface Grant { approval_grant_id: string; user_id: string; approval_type: string }
 
 // The approval types a user can be given rights for. The order is the column order on screen.
-type AdminTab = "company" | "stock" | "numbering" | "approvals" | "users" | "resets";
+type AdminTab = "company" | "stock" | "numbering" | "approvals" | "users" | "resets" | "roles" | "reasons";
 const ADMIN_TABS: [AdminTab, string][] = [
   ["company", "Company profile"],
   ["stock", "Stock and costing"],
@@ -41,6 +42,8 @@ const ADMIN_TABS: [AdminTab, string][] = [
   ["approvals", "Approval matrix"],
   ["users", "Users and access"],
   ["resets", "Password resets"],
+  ["roles", "Roles and rights"],
+  ["reasons", "Short-output reasons"],
 ];
 
 const APPROVAL_LABELS: [string, string][] = [
@@ -384,6 +387,8 @@ export function Admin() {
       )}
 
       {tab === "approvals" && <ApprovalMatrix />}
+      {tab === "roles" && <RolesAccess />}
+      {tab === "reasons" && <ShortReasonsAdmin />}
       {tab === "resets" && (
         <>
           <div className="section-head">

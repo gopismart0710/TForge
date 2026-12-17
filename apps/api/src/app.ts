@@ -1650,7 +1650,369 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
       const s = requireSession(ctx);
       // plants: the plants this user works in; null means all plants (management).
       const plants = await plantsAllowed(ctx.db, s);
-      return { status: 200, body: { id: s.userId, username: s.username, companyId: s.companyId, plants } };
+      // permissions: the codes this user holds through any role, so the screens can show or hide tabs.
+      const perms = (await ctx.db.query(
+        `SELECT DISTINCT p.code FROM user_role_plant urp
+           JOIN role_permission rp ON rp.role_id = urp.role_id
+           JOIN permission p ON p.permission_id = rp.permission_id
+          WHERE urp.user_id = $1`, [s.userId])).rows.map((r: { code: string }) => r.code);
+      return { status: 200, body: { id: s.userId, username: s.username, companyId: s.companyId, plants, permissions: perms } };
+    },
+  },
+  // Production order hierarchy: live orders by plant.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/dashboard\/live-orders$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const allowed = await plantsAllowed(ctx.db, s);
+      const rows = (await ctx.db.query(
+        `SELECT p.plant_id, p.code AS plant_code, p.name AS plant_name,
+                po.production_order_id, po.doc_number, po.doc_date::text, po.status,
+                i.code AS item_code, po.planned_qty::text, po.produced_qty::text
+           FROM production_order po
+           JOIN plant p ON p.plant_id = po.plant_id
+           JOIN item i ON i.item_id = po.item_id
+          WHERE po.company_id = $1
+            AND po.status IN ('APPROVED', 'PARTIALLY_COMPLETED')
+            AND ($2::uuid[] IS NULL OR po.plant_id = ANY($2::uuid[]))
+          ORDER BY p.code, po.doc_date DESC, po.doc_number DESC`,
+        [s.companyId, allowed])).rows;
+      const byPlant = new Map<string, { plant_id: string; plant_code: string; plant_name: string; live_count: number; orders: unknown[] }>();
+      for (const r of rows) {
+        let p = byPlant.get(r.plant_id);
+        if (!p) {
+          p = { plant_id: r.plant_id, plant_code: r.plant_code, plant_name: r.plant_name, live_count: 0, orders: [] };
+          byPlant.set(r.plant_id, p);
+        }
+        p.live_count += 1;
+        p.orders.push({ production_order_id: r.production_order_id, doc_number: r.doc_number, doc_date: r.doc_date,
+          status: r.status, item_code: r.item_code, planned_qty: r.planned_qty, produced_qty: r.produced_qty });
+      }
+      return { status: 200, body: [...byPlant.values()] };
+    },
+  },
+  // One production order with everything that belongs to it.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/production-orders\/[^/]+\/detail$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const orderId = requireUuid(path.split("/")[4], "production order id");
+      const head = (await ctx.db.query(
+        `SELECT po.production_order_id, po.doc_number, po.doc_date::text, po.status, po.plant_id,
+                p.code AS plant_code, p.name AS plant_name, i.code AS item_code, i.description AS item_description,
+                po.planned_qty::text, po.produced_qty::text, po.close_reason, po.close_remark, po.closed_at::text
+           FROM production_order po
+           JOIN plant p ON p.plant_id = po.plant_id
+           JOIN item i ON i.item_id = po.item_id
+          WHERE po.production_order_id = $1 AND po.company_id = $2`, [orderId, s.companyId])).rows[0];
+      if (!head) throw new HttpError(404, "NOT_FOUND", "production order not found");
+      const jobs = (await ctx.db.query(
+        `SELECT job_card_id, doc_number, status, qty::text, pending_qty::text
+           FROM job_card WHERE production_order_id = $1 ORDER BY doc_number`, [orderId])).rows;
+      const materials = (await ctx.db.query(
+        `SELECT jc.job_card_id, jc.doc_number AS job_doc, m.job_card_material_id, m.component_item_id, i.code AS item_code,
+                i.description AS item_description, m.required_qty::text, m.issued_qty::text, m.returned_qty::text,
+                m.consumed_qty::text, (m.issued_qty - m.returned_qty - m.consumed_qty)::text AS at_shop_floor
+           FROM job_card_material m
+           JOIN job_card jc ON jc.job_card_id = m.job_card_id
+           JOIN item i ON i.item_id = m.component_item_id
+          WHERE jc.production_order_id = $1
+          ORDER BY jc.doc_number, i.code`, [orderId])).rows;
+      const recorded = (await ctx.db.query(
+        `SELECT e.production_entry_id, e.entry_type, e.qty::text, e.reason_code, rm.remark, e.entered_at::text,
+                jc.doc_number AS job_doc, u.username AS operator
+           FROM production_entry e
+           JOIN job_card jc ON jc.job_card_id = e.job_card_id
+           LEFT JOIN production_entry_remark rm ON rm.production_entry_id = e.production_entry_id
+           LEFT JOIN app_user u ON u.user_id = e.operator_id
+          WHERE e.production_order_id = $1 AND e.entry_type IN ('PRODUCED', 'REJECTED', 'SCRAP')
+          ORDER BY e.entered_at, e.production_entry_id`, [orderId])).rows;
+      const returns = (await ctx.db.query(
+        `SELECT r.return_request_id, r.job_card_id, jc.doc_number AS job_doc, r.status, r.created_at::text,
+                r.decided_at::text, r.decision_remark,
+                COALESCE((SELECT json_agg(json_build_object('item_code', i.code, 'item_description', i.description, 'qty', l.qty::text) ORDER BY i.code)
+                            FROM material_return_line l JOIN item i ON i.item_id = l.item_id
+                           WHERE l.return_request_id = r.return_request_id), '[]'::json) AS lines
+           FROM material_return_request r
+           JOIN job_card jc ON jc.job_card_id = r.job_card_id
+          WHERE r.production_order_id = $1
+          ORDER BY r.created_at`, [orderId])).rows;
+      return { status: 200, body: { order: head, job_cards: jobs, materials, recorded, returns } };
+    },
+  },
+  // Close the order. Every job card must be completed. A short order needs a reason and a remark.
+  // Material still at the shop floor goes into return requests for the store to confirm.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/production-orders\/[^/]+\/close$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.CLOSE");
+      const orderId = requireUuid(path.split("/")[4], "production order id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const order = (await c.query(
+          `SELECT status, planned_qty::text, plant_id FROM production_order
+            WHERE production_order_id = $1 AND company_id = $2 FOR UPDATE`, [orderId, s.companyId])).rows[0];
+        if (!order) throw new HttpError(404, "NOT_FOUND", "production order not found");
+        if (order.status !== "APPROVED" && order.status !== "PARTIALLY_COMPLETED") {
+          throw new HttpError(400, "BUSINESS_RULE", `this order is already ${order.status}`);
+        }
+        const jobs = (await c.query(
+          `SELECT job_card_id, doc_number, status FROM job_card WHERE production_order_id = $1 ORDER BY doc_number FOR UPDATE`, [orderId])).rows;
+        if (jobs.length === 0) throw new HttpError(400, "BUSINESS_RULE", "cut a job card before closing this order");
+        const open = jobs.find((j: { status: string }) => j.status !== "COMPLETED");
+        if (open) throw new HttpError(400, "BUSINESS_RULE", `complete job card ${open.doc_number} first (it is ${open.status})`);
+        const good = (await c.query(
+          `SELECT COALESCE(SUM(qty), 0)::text AS q FROM production_entry WHERE production_order_id = $1 AND entry_type = 'PRODUCED'`,
+          [orderId])).rows[0].q as string;
+        const short = Number(good) < Number(order.planned_qty);
+        const reasonCode = typeof b.reason_code === "string" ? b.reason_code : "";
+        const remark = typeof b.remark === "string" ? b.remark.trim() : "";
+        if (short) {
+          if (!reasonCode) throw new HttpError(400, "REASON_REQUIRED", `only ${good} of ${order.planned_qty} is good, so a reason is needed`);
+          if (!remark) throw new HttpError(400, "REASON_REQUIRED", "write a remark explaining the shortfall");
+          const reason = (await c.query(
+            `SELECT 1 FROM production_remark_reason WHERE company_id = $1 AND code = $2 AND is_active`, [s.companyId, reasonCode])).rowCount;
+          if (!reason) throw new HttpError(400, "VALIDATION", "unknown or inactive reason");
+        }
+        let requests = 0;
+        for (const job of jobs) {
+          const lines = (await c.query(
+            `SELECT job_card_material_id, component_item_id, (issued_qty - returned_qty - consumed_qty)::text AS outstanding
+               FROM job_card_material
+              WHERE job_card_id = $1 AND issued_qty - returned_qty - consumed_qty > 0`, [job.job_card_id])).rows;
+          if (lines.length === 0) continue;
+          const req = (await c.query(
+            `INSERT INTO material_return_request (company_id, plant_id, production_order_id, job_card_id, created_by)
+             VALUES ($1, $2, $3, $4, $5) RETURNING return_request_id`,
+            [s.companyId, order.plant_id, orderId, job.job_card_id, s.userId])).rows[0].return_request_id as string;
+          for (const l of lines) {
+            await c.query(
+              `INSERT INTO material_return_line (return_request_id, job_card_material_id, item_id, qty) VALUES ($1, $2, $3, $4)`,
+              [req, l.job_card_material_id, l.component_item_id, l.outstanding]);
+          }
+          requests += 1;
+        }
+        const status = short ? "CLOSED" : "COMPLETED";
+        await c.query(
+          `UPDATE production_order SET status = $2, close_reason = $3, close_remark = $4, closed_by = $5, closed_at = now()
+            WHERE production_order_id = $1`,
+          [orderId, status, short ? reasonCode : null, short ? remark : null, s.userId]);
+        return { status: 200, body: { production_order_id: orderId, status, produced_qty: good,
+          planned_qty: order.planned_qty, material_return_requests: requests } };
+      });
+    },
+  },
+  // Return requests for an order (plant-scoped by the list filter).
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/material-return-requests$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT r.return_request_id, r.plant_id, r.production_order_id, po.doc_number AS order_doc, jc.doc_number AS job_doc,
+                r.status, r.created_at::text, r.decision_remark
+           FROM material_return_request r
+           JOIN production_order po ON po.production_order_id = r.production_order_id
+           JOIN job_card jc ON jc.job_card_id = r.job_card_id
+          WHERE r.company_id = $1 ORDER BY r.created_at DESC`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  // Store confirms a return: the material goes from the shop floor back to the raw store.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/material-return-requests\/[^/]+\/confirm$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STORE.CONFIRM");
+      const reqId = requireUuid(path.split("/")[4], "return request id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+        const req = (await c.query(
+          `SELECT job_card_id, plant_id, status FROM material_return_request WHERE return_request_id = $1 AND company_id = $2 FOR UPDATE`,
+          [reqId, s.companyId])).rows[0];
+        if (!req) throw new HttpError(404, "NOT_FOUND", "return request not found");
+        if (req.status !== "PENDING") throw new HttpError(400, "BUSINESS_RULE", `this return is already ${req.status}`);
+        const rw = (await c.query(`SELECT kind, plant_id FROM warehouse WHERE warehouse_id = $1 AND company_id = $2`, [raw, s.companyId])).rows[0];
+        if (!rw || rw.kind !== "RAW" || rw.plant_id !== req.plant_id) {
+          throw new HttpError(400, "VALIDATION", "the raw store must be a RAW store of this plant");
+        }
+        const ww = (await c.query(`SELECT kind, plant_id FROM warehouse WHERE warehouse_id = $1 AND company_id = $2`, [wip, s.companyId])).rows[0];
+        if (!ww || ww.kind !== "WIP" || ww.plant_id !== req.plant_id) {
+          throw new HttpError(400, "VALIDATION", "the WIP store must be a WIP store of this plant");
+        }
+        const lines = (await c.query(
+          `SELECT item_id, qty::text FROM material_return_line WHERE return_request_id = $1`, [reqId])).rows;
+        for (const l of lines) {
+          await c.query(`SELECT post_shop_return($1, $2, $3, $4, $5, $6)`, [req.job_card_id, wip, raw, l.item_id, l.qty, s.userId]);
+        }
+        await c.query(
+          `UPDATE material_return_request SET status = 'POSTED', decided_by = $2, decided_at = now() WHERE return_request_id = $1`,
+          [reqId, s.userId]);
+        return { status: 200, body: { return_request_id: reqId, status: "POSTED", lines: lines.length } };
+      });
+    },
+  },
+  // Store declines a return with a remark. The material stays at the shop floor until it is handled.
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/material-return-requests\/[^/]+\/reject$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STORE.CONFIRM");
+      const reqId = requireUuid(path.split("/")[4], "return request id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const remark = typeof b.remark === "string" ? b.remark.trim() : "";
+        if (!remark) throw new HttpError(400, "REASON_REQUIRED", "write the reason for declining");
+        const req = (await c.query(
+          `SELECT status FROM material_return_request WHERE return_request_id = $1 AND company_id = $2 FOR UPDATE`,
+          [reqId, s.companyId])).rows[0];
+        if (!req) throw new HttpError(404, "NOT_FOUND", "return request not found");
+        if (req.status !== "PENDING") throw new HttpError(400, "BUSINESS_RULE", `this return is already ${req.status}`);
+        await c.query(
+          `UPDATE material_return_request SET status = 'REJECTED', decided_by = $2, decided_at = now(), decision_remark = $3
+            WHERE return_request_id = $1`, [reqId, s.userId, remark]);
+        return { status: 200, body: { return_request_id: reqId, status: "REJECTED" } };
+      });
+    },
+  },
+  // Financial report for one order. Owner only (REPORT.FINANCIAL).
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/production-orders\/[^/]+\/financial$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "REPORT.FINANCIAL");
+      const orderId = requireUuid(path.split("/")[4], "production order id");
+      const order = (await ctx.db.query(
+        `SELECT po.doc_number, po.status, po.planned_qty::text, p.code AS plant_code
+           FROM production_order po JOIN plant p ON p.plant_id = po.plant_id
+          WHERE po.production_order_id = $1 AND po.company_id = $2`, [orderId, s.companyId])).rows[0];
+      if (!order) throw new HttpError(404, "NOT_FOUND", "production order not found");
+      const totals = (await ctx.db.query(
+        `WITH m AS (
+            SELECT COALESCE(SUM(m.issued_value), 0) AS issued, COALESCE(SUM(m.returned_value), 0) AS returned,
+                   COALESCE(SUM(m.consumed_value), 0) AS consumed
+              FROM job_card_material m JOIN job_card jc ON jc.job_card_id = m.job_card_id
+             WHERE jc.production_order_id = $1),
+         f AS (
+            SELECT COALESCE(SUM(sl.value_amount), 0) AS finished
+              FROM stock_ledger sl JOIN job_card jc ON jc.job_card_id = sl.source_doc_id
+             WHERE sl.source_doc_type = 'JOB_CARD_OUTPUT' AND sl.movement_type = 'RECEIPT_FG' AND jc.production_order_id = $1),
+         g AS (
+            SELECT COALESCE(SUM(qty) FILTER (WHERE entry_type = 'PRODUCED'), 0) AS good,
+                   COALESCE(SUM(qty) FILTER (WHERE entry_type = 'REJECTED'), 0) AS rejected,
+                   COALESCE(SUM(qty) FILTER (WHERE entry_type = 'SCRAP'), 0) AS scrap
+              FROM production_entry WHERE production_order_id = $1)
+         SELECT m.issued::text AS material_issued, m.returned::text AS material_returned, m.consumed::text AS material_consumed,
+                (m.issued - m.returned - m.consumed)::text AS material_at_shop_floor, f.finished::text AS finished_goods_value,
+                g.good::text AS good_qty, g.rejected::text AS rejected_qty, g.scrap::text AS scrap_qty,
+                CASE WHEN g.good > 0 THEN ROUND(m.consumed / g.good, 2)::text ELSE NULL END AS material_cost_per_good_unit
+           FROM m, f, g`, [orderId])).rows[0];
+      const jobs = (await ctx.db.query(
+        `SELECT jc.doc_number, jc.status,
+                COALESCE((SELECT SUM(issued_value) FROM job_card_material WHERE job_card_id = jc.job_card_id), 0)::text AS material_issued,
+                COALESCE((SELECT SUM(consumed_value) FROM job_card_material WHERE job_card_id = jc.job_card_id), 0)::text AS material_consumed,
+                COALESCE((SELECT SUM(value_amount) FROM stock_ledger sl
+                           WHERE sl.source_doc_type = 'JOB_CARD_OUTPUT' AND sl.source_doc_id = jc.job_card_id AND sl.movement_type = 'RECEIPT_FG'), 0)::text AS finished_goods_value
+           FROM job_card jc WHERE jc.production_order_id = $1 ORDER BY jc.doc_number`, [orderId])).rows;
+      return { status: 200, body: { order: { ...order, ...totals }, jobs } };
+    },
+  },
+  // Remark reasons for short output. Admin manages them.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/remark-reasons$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT reason_id, code, label, is_active FROM production_remark_reason WHERE company_id = $1 ORDER BY label`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/v1\/remark-reasons$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "ADMIN.MANAGE");
+      return idempotentWrite(ctx, s, "/api/v1/remark-reasons", async (c) => {
+        const b = bodyObject(ctx.body);
+        const code = typeof b.code === "string" ? b.code.trim().toUpperCase().replace(/\s+/g, "_") : "";
+        const label = typeof b.label === "string" ? b.label.trim() : "";
+        if (!code || !label) throw new HttpError(400, "VALIDATION", "code and label are required");
+        const row = (await c.query(
+          `INSERT INTO production_remark_reason (company_id, code, label) VALUES ($1, $2, $3) RETURNING reason_id, code, label, is_active`,
+          [s.companyId, code, label])).rows[0];
+        return { status: 201, body: row };
+      });
+    },
+  },
+  {
+    method: "PUT",
+    pattern: /^\/api\/v1\/remark-reasons\/[^/]+$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "ADMIN.MANAGE");
+      const reasonId = requireUuid(path.split("/")[4], "reason id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const label = typeof b.label === "string" ? b.label.trim() : null;
+        const active = typeof b.is_active === "boolean" ? b.is_active : null;
+        const row = (await c.query(
+          `UPDATE production_remark_reason SET label = COALESCE($3, label), is_active = COALESCE($4, is_active)
+            WHERE reason_id = $1 AND company_id = $2 RETURNING reason_id, code, label, is_active`,
+          [reasonId, s.companyId, label, active])).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "reason not found");
+        return { status: 200, body: row };
+      });
+    },
+  },
+  // Roles and what each role may do. Admin sets these; the owner role keeps every right.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/roles$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "ADMIN.MANAGE");
+      const roles = (await ctx.db.query(
+        `SELECT r.role_id, r.code, r.name,
+                COALESCE((SELECT json_agg(p.code ORDER BY p.code) FROM role_permission rp JOIN permission p ON p.permission_id = rp.permission_id
+                           WHERE rp.role_id = r.role_id), '[]'::json) AS permissions
+           FROM role r WHERE r.company_id = $1 ORDER BY r.code`, [s.companyId])).rows;
+      const permissions = (await ctx.db.query(`SELECT code, module, action FROM permission ORDER BY code`)).rows;
+      return { status: 200, body: { roles, permissions } };
+    },
+  },
+  {
+    method: "PUT",
+    pattern: /^\/api\/v1\/roles\/[^/]+\/permissions$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "ADMIN.MANAGE");
+      const roleId = requireUuid(path.split("/")[4], "role id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        if (!Array.isArray(b.permissions) || !b.permissions.every((p) => typeof p === "string")) {
+          throw new HttpError(400, "VALIDATION", "permissions must be a list of permission codes");
+        }
+        const codes = [...new Set(b.permissions as string[])];
+        const role = (await c.query(`SELECT code FROM role WHERE role_id = $1 AND company_id = $2 FOR UPDATE`, [roleId, s.companyId])).rows[0];
+        if (!role) throw new HttpError(404, "NOT_FOUND", "role not found");
+        if (role.code === "OWNER") throw new HttpError(400, "BUSINESS_RULE", "the owner role keeps every right");
+        const known = (await c.query(`SELECT code FROM permission WHERE code = ANY($1::text[])`, [codes])).rows.map((r: { code: string }) => r.code);
+        if (known.length !== codes.length) throw new HttpError(400, "VALIDATION", "one or more permission codes are unknown");
+        // Keep the signed-in user's own access to this screen.
+        const ownRole = (await c.query(
+          `SELECT 1 FROM user_role_plant WHERE user_id = $1 AND role_id = $2`, [s.userId, roleId])).rowCount;
+        if (ownRole && !codes.includes("ADMIN.MANAGE")) {
+          throw new HttpError(400, "BUSINESS_RULE", "you cannot remove admin rights from your own role");
+        }
+        await c.query(`DELETE FROM role_permission WHERE role_id = $1`, [roleId]);
+        await c.query(
+          `INSERT INTO role_permission (role_id, permission_id)
+           SELECT $1, permission_id FROM permission WHERE code = ANY($2::text[])`, [roleId, codes]);
+        return { status: 200, body: { role_id: roleId, permissions: codes } };
+      });
     },
   },
 ];
@@ -2052,16 +2414,29 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
           throw new HttpError(400, "VALIDATION", "output_type must be PRODUCED, REJECTED or SCRAP");
         }
         const qty = requireQty(b.qty, "qty");
+        // Remark for this output, kept on the production entry (shown in Recorded production).
+        const remark = typeof b.remark === "string" ? b.remark.trim().slice(0, 500) : "";
         const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
         if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        const attachRemark = async () => {
+          if (!remark) return;
+          await c.query(
+            `INSERT INTO production_entry_remark (production_entry_id, remark)
+             VALUES ((SELECT production_entry_id FROM production_entry
+                       WHERE job_card_id = $1 AND entry_type = $2
+                       ORDER BY entered_at DESC, production_entry_id DESC LIMIT 1), $3)`,
+            [jobId, type, remark]);
+        };
         if (type === "PRODUCED") {
           const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
           const fg = requireUuid(b.fg_warehouse_id, "fg_warehouse_id");
           const value = (await c.query(`SELECT post_production_output($1,$2,$3,$4,$5,$6)::text AS v`,
             [jobId, type, qty, wip, fg, s.userId])).rows[0].v as string;
+          await attachRemark();
           return { status: 201, body: { job_card_id: jobId, output_type: type, qty, material_value: value } };
         }
         await c.query(`SELECT post_production_output($1,$2,$3,NULL,NULL,$4)`, [jobId, type, qty, s.userId]);
+        await attachRemark();
         return { status: 201, body: { job_card_id: jobId, output_type: type, qty, material_value: "0.00" } };
       });
     },
@@ -3869,6 +4244,7 @@ const PLANT_DOCS: Record<string, { table: string; pk: string }> = {
   inspections: { table: "inspection", pk: "inspection_id" },
   "stock-adjustments": { table: "stock_adjustment", pk: "adjustment_id" },
   "stock-counts": { table: "stock_count", pk: "count_id" },
+  "material-return-requests": { table: "material_return_request", pk: "return_request_id" },
 };
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 

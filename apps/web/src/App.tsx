@@ -4,6 +4,7 @@ import { Login } from "./Login";
 import { Inspections } from "./Inspections";
 import { PurchaseReturns } from "./PurchaseReturns";
 import { Jobs } from "./Jobs";
+import { ProductionOrders } from "./ProductionOrders";
 import { StockMoves } from "./StockMoves";
 import { JobCost } from "./JobCost";
 import { OwnerDashboard } from "./OwnerDashboard";
@@ -14,7 +15,7 @@ import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
 import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
+type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "prod-orders" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -26,10 +27,14 @@ export function App() {
   const [useWarehouses, setUseWarehouses] = useState(true);
   // The signed-in user's name, shown under Sign out. Loaded at sign-in.
   const [username, setUsername] = useState<string | null>(null);
+  // What this user may do, from /auth/me. Screens hide tabs and buttons the user lacks.
+  const [perms, setPerms] = useState<Set<string>>(new Set());
   useEffect(() => {
     if (!signedIn) return;
     api<{ use_warehouses: boolean }>("GET", "/company").then((c) => setUseWarehouses(c.use_warehouses)).catch(() => setUseWarehouses(true));
-    api<{ username: string }>("GET", "/auth/me").then((me) => setUsername(me.username)).catch(() => setUsername(null));
+    api<{ username: string; permissions: string[] }>("GET", "/auth/me")
+      .then((me) => { setUsername(me.username); setPerms(new Set(me.permissions)); })
+      .catch(() => { setUsername(null); setPerms(new Set()); });
   }, [signedIn]);
 
   if (!signedIn) {
@@ -66,7 +71,8 @@ export function App() {
       { label: "Invoices and returns", screen: "invoices" },
     ] },
     { name: "Production", items: [
-      { label: "Shop floor", screen: "jobs" },
+      { label: "Production orders", screen: "prod-orders" },
+      { label: "Routed operations", screen: "jobs" },
       { label: "Job cost report", screen: "job-cost" },
       { label: "BOMs", screen: "boms" },
     ] },
@@ -138,7 +144,7 @@ export function App() {
       </aside>
       <main>
         {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
+          : screen === "jobs" ? <Jobs /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
       </main>
