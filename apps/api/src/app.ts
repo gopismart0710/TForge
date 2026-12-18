@@ -516,7 +516,9 @@ function columnList(res: Resource): string {
 }
 
 async function listRecords(ctx: Ctx, res: Resource): Promise<Result> {
-  const s = await requirePermission(ctx, `${res.permission}.VIEW`);
+  // Processes are shared reference data: every signed-in user of the company can see them. Creating or
+  // changing a process still needs its own right (OPERATION.CREATE / OPERATION.EDIT).
+  const s = res.table === "operation" ? requireSession(ctx) : await requirePermission(ctx, `${res.permission}.VIEW`);
   const cols = columnList(res);
   const rows = (await ctx.db.query(
     `SELECT ${cols} FROM ${res.table} WHERE company_id = $1 ORDER BY ${res.fields[0].name}`,

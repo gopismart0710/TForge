@@ -148,7 +148,7 @@ function toBody(res: Resource, form: Form): Record<string, unknown> {
 export const MASTER_TABS: { key: string; title: string }[] = RESOURCES.map((r) => ({ key: r.key, title: r.title }));
 
 // The sub-screen is chosen in the sidebar, under Masters.
-export function Masters({ resKey }: { resKey: string }) {
+export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string> }) {
   const res = RESOURCES.find((r) => r.key === resKey) ?? RESOURCES[0];
   const [rows, setRows] = useState<Row[]>([]);
   const [refs, setRefs] = useState<Record<string, Row[]>>({});
@@ -288,7 +288,7 @@ export function Masters({ resKey }: { resKey: string }) {
 
       <div className="row">
         <h2>{res.title}</h2>
-        <button onClick={() => startEdit(null)}>New</button>
+        {(resKey !== "operations" || perms?.has("OPERATION.CREATE")) && <button onClick={() => startEdit(null)}>New</button>}
       </div>
 
       {error && <p className="error">{error}</p>}

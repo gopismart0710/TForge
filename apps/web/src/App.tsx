@@ -144,7 +144,7 @@ export function App() {
       </aside>
       <main>
         {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} /> : screen === "admin" ? <Admin />
+          : screen === "jobs" ? <Jobs /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
       </main>
