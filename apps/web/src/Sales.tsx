@@ -29,7 +29,7 @@ function useLookups(): Lookups | null {
       api<Customer[]>("GET", "/customers"),
       api<Plant[]>("GET", "/lookups/plants"),
       api<Uom[]>("GET", "/uoms"),
-      api<Item[]>("GET", "/items"),
+      api<Item[]>("GET", "/items/finished"),
       api<Fy[]>("GET", "/financial-years"),
     ])
       .then(([customers, plants, uoms, items, years]) => setData({ customers, plants, uoms, items, years }))

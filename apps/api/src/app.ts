@@ -2741,6 +2741,24 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     },
   },
   {
+    // Finished-goods items only (item category class FINISHED): the item list for customer order lines.
+    method: "GET",
+    pattern: /^\/api\/v1\/items\/finished$/,
+    handler: async (ctx) => {
+      // Sales clerks enter customer orders, so SALES_ORDER.VIEW is enough as well as ITEM.VIEW.
+      const s = requireSession(ctx);
+      if (!(await can(ctx.db, s, "SALES_ORDER.VIEW")) && !(await can(ctx.db, s, "ITEM.VIEW"))) {
+        throw new HttpError(403, "FORBIDDEN", "permission SALES_ORDER.VIEW is required");
+      }
+      const rows = (await ctx.db.query(
+        `SELECT i.item_id, i.code, i.description, i.base_uom_id
+           FROM item i JOIN item_category c ON c.category_id = i.category_id
+          WHERE i.company_id = $1 AND c.item_class = 'FINISHED' AND i.is_active
+          ORDER BY i.code`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
     // Planning: per finished product, what customers want, what reserve is wanted, what is available
     // and in production, and how much still has to be produced. Plant users see only their plants.
     method: "GET",
