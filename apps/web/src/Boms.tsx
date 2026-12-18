@@ -21,6 +21,8 @@ export function Boms() {
   const [newOpen, setNewOpen] = useState(false);
   const [boms, setBoms] = useState<BomRow[]>([]);
   const [items, setItems] = useState<Item[]>([]);
+  const [finishedItems, setFinishedItems] = useState<Item[]>([]);
+  const [componentItems, setComponentItems] = useState<Item[]>([]);
   const [uoms, setUoms] = useState<Uom[]>([]);
   const [operations, setOperations] = useState<Operation[]>([]);
   const [bomId, setBomId] = useState<string | null>(null);
@@ -35,6 +37,8 @@ export function Boms() {
     try {
       setBoms(await api<BomRow[]>("GET", "/boms"));
       setItems(await api<Item[]>("GET", "/items"));
+      setFinishedItems(await api<Item[]>("GET", "/items/finished"));
+      setComponentItems(await api<Item[]>("GET", "/items/components"));
       setUoms(await api<Uom[]>("GET", "/uoms"));
       setOperations((await api<Operation[]>("GET", "/operations")).filter((o) => o.is_active !== false));
     } catch (err) { setError(explain(err)); }
@@ -151,7 +155,7 @@ export function Boms() {
                   <td>{editable ? (
                     <select value={l.component_item_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
                       <option value="">-</option>
-                      {items.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+                      {componentItems.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
                     </select>) : itemName(l.component_item_id)}</td>
                   <td>{editable ? (
                     <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
@@ -186,13 +190,13 @@ export function Boms() {
         <label className="field"><span>Parent item</span>
           <select value={parent} required onChange={(e) => setParent(e.target.value)}>
             <option value="">-</option>
-            {items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}
+            {finishedItems.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}
           </select></label>
         {lines.map((l, i) => (
           <div key={i} className="row">
             <select value={l.component_item_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
               <option value="">Component</option>
-              {items.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+              {componentItems.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
             </select>
             <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
               <option value="">No process</option>

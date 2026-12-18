@@ -40,3 +40,13 @@ test("the finished-goods list has finished goods and no raw materials", async ()
   assert.ok(!codes.includes("STL-ROD"), "raw material STL-ROD must not be listed");
   assert.ok(!codes.includes("BRG-6204"), "raw material BRG-6204 must not be listed");
 });
+
+test("the component list has raw materials and no finished goods", async () => {
+  const res = await fetch(base + "/items/components", { headers: { authorization: `Bearer ${sales}` } });
+  assert.equal(res.status, 200, await res.clone().text());
+  const codes = ((await res.json()) as { code: string }[]).map((i) => i.code);
+  assert.ok(codes.includes("STL-ROD"), `expected STL-ROD in ${codes}`);
+  assert.ok(codes.includes("BRG-6204"), `expected BRG-6204 in ${codes}`);
+  assert.ok(!codes.includes("HV-100"), "finished good HV-100 must not be a component");
+  assert.ok(!codes.includes("GB-20"), "finished good GB-20 must not be a component");
+});

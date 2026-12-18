@@ -515,6 +515,19 @@ function columnList(res: Resource): string {
   return [res.idColumn, ...res.fields.map((f) => (f.kind === "date" ? `to_char(${f.name}, 'YYYY-MM-DD') AS ${f.name}` : f.name))].join(", ");
 }
 
+/** Active items whose category class is in `classes`. Readable with ITEM.VIEW, SALES_ORDER.VIEW or BOM.VIEW. */
+async function listItemsByClass(ctx: Ctx, classes: string[]): Promise<Result> {
+  const s = requireSession(ctx);
+  const allowed = (await can(ctx.db, s, "ITEM.VIEW")) || (await can(ctx.db, s, "SALES_ORDER.VIEW")) || (await can(ctx.db, s, "BOM.VIEW"));
+  if (!allowed) throw new HttpError(403, "FORBIDDEN", "permission ITEM.VIEW is required");
+  const rows = (await ctx.db.query(
+    `SELECT i.item_id, i.code, i.description, i.base_uom_id
+       FROM item i JOIN item_category c ON c.category_id = i.category_id
+      WHERE i.company_id = $1 AND c.item_class = ANY($2::text[]) AND i.is_active
+      ORDER BY i.code`, [s.companyId, classes])).rows;
+  return { status: 200, body: rows };
+}
+
 async function listRecords(ctx: Ctx, res: Resource): Promise<Result> {
   // Processes are shared reference data: every signed-in user of the company can see them. Creating or
   // changing a process still needs its own right (OPERATION.CREATE / OPERATION.EDIT).
@@ -2741,22 +2754,16 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     },
   },
   {
-    // Finished-goods items only (item category class FINISHED): the item list for customer order lines.
+    // Items by category class, for the item pickers: finished goods (sales lines, BOM parent) and
+    // components (BOM lines). Sales clerks and BOM users can read these lists.
     method: "GET",
     pattern: /^\/api\/v1\/items\/finished$/,
-    handler: async (ctx) => {
-      // Sales clerks enter customer orders, so SALES_ORDER.VIEW is enough as well as ITEM.VIEW.
-      const s = requireSession(ctx);
-      if (!(await can(ctx.db, s, "SALES_ORDER.VIEW")) && !(await can(ctx.db, s, "ITEM.VIEW"))) {
-        throw new HttpError(403, "FORBIDDEN", "permission SALES_ORDER.VIEW is required");
-      }
-      const rows = (await ctx.db.query(
-        `SELECT i.item_id, i.code, i.description, i.base_uom_id
-           FROM item i JOIN item_category c ON c.category_id = i.category_id
-          WHERE i.company_id = $1 AND c.item_class = 'FINISHED' AND i.is_active
-          ORDER BY i.code`, [s.companyId])).rows;
-      return { status: 200, body: rows };
-    },
+    handler: (ctx) => listItemsByClass(ctx, ["FINISHED"]),
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/items\/components$/,
+    handler: (ctx) => listItemsByClass(ctx, ["RAW", "SEMI_FINISHED", "PACKING", "CONSUMABLE"]),
   },
   {
     // Planning: per finished product, what customers want, what reserve is wanted, what is available
