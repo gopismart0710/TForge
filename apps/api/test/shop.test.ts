@@ -58,7 +58,7 @@ before(async () => {
 
   const hash = await hashPassword(PASSWORD);
   const shopRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'SHOP','Shop') RETURNING role_id`, [company])).rows[0].role_id;
-  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.ISSUE','PRODUCTION.RETURN')`, [shopRole]);
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.ISSUE','STORE.ISSUE','PRODUCTION.RETURN')`, [shopRole]);
   const viewerRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'VIEWER','Viewer') RETURNING role_id`, [company])).rows[0].role_id;
   const shopUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'shop','Shop','${hash}') RETURNING user_id`, [company])).rows[0].user_id;
   const viewerUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'viewer','Viewer','${hash}') RETURNING user_id`, [company])).rows[0].user_id;

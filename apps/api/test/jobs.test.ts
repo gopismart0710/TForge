@@ -59,7 +59,7 @@ before(async () => {
 
   const hash = await hashPassword(PASSWORD);
   const shopRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'SHOP','Shop') RETURNING role_id`, [company])).rows[0].role_id;
-  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','ITEM.VIEW')`, [shopRole]);
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','JOB_COST.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','STORE.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','ITEM.VIEW')`, [shopRole]);
   const viewerRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'VIEWER','Viewer') RETURNING role_id`, [company])).rows[0].role_id;
   await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = 'PRODUCTION.VIEW'`, [viewerRole]);
   const shopUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'shop','Shop',$2) RETURNING user_id`, [company, hash])).rows[0].user_id;
@@ -104,7 +104,7 @@ test("shop flow: start, issue 200, pause; issue while paused is refused; the bal
   assert.equal(paused.status, 400);
   assert.equal(paused.body.code, "PROCESS_NOT_RUNNING");
 
-  const mats = await call("GET", `/job-cards/${job}/materials`, viewerToken);
+  const mats = await call("GET", `/job-cards/${job}/materials`, token);
   assert.equal(mats.status, 200);
   assert.equal(mats.body[0].outstanding_qty, "200.000");
   assert.equal(mats.body[0].issued_value, "400.00");
@@ -126,7 +126,7 @@ test("output: resume, produce 60 (180 consumed at 2.00 = 360.00); the cost summa
     { output_type: "PRODUCED", qty: "60", wip_warehouse_id: wip, fg_warehouse_id: fgStore }, { "idempotency-key": randomUUID() });
   assert.equal(out.status, 201);
   assert.equal(out.body.material_value, "360.00");
-  const cost = await call("GET", `/job-cards/${job}/cost`, viewerToken);
+  const cost = await call("GET", `/job-cards/${job}/cost`, token);
   assert.equal(cost.status, 200);
   assert.equal(cost.body.material_consumed, "360.00");
   assert.equal(cost.body.finished_goods_value, "360.00");

@@ -78,7 +78,7 @@ before(async () => {
 
   const hash = await hashPassword(PASSWORD);
   const shopRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'SHOP','Shop') RETURNING role_id`, [company])).rows[0].role_id;
-  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','ITEM.VIEW')`, [shopRole]);
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN ('PRODUCTION.VIEW','JOB_COST.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','STORE.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','ITEM.VIEW')`, [shopRole]);
   const viewerRole = (await db.query(`INSERT INTO role (company_id,code,name) VALUES ($1,'VIEWER','Viewer') RETURNING role_id`, [company])).rows[0].role_id;
   await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = 'PRODUCTION.VIEW'`, [viewerRole]);
   const shopUser = (await db.query(`INSERT INTO app_user (company_id,username,display_name,password_hash) VALUES ($1,'shop','Shop',$2) RETURNING user_id`, [company, hash])).rows[0].user_id;
@@ -200,7 +200,7 @@ test("ASSEMBLY produces 7 units: material 91.00 (A 14 x 5 + B 7 x 3); finishing 
 });
 
 test("material totals: A consumed 20 units for 100.00 and nothing is left at the shop; B consumed 8 for 24.00", async () => {
-  const mats = (await call("GET", `/job-cards/${job}/materials`, viewerToken)).body;
+  const mats = (await call("GET", `/job-cards/${job}/materials`, token)).body;
   const a = find(mats, "RM-A");
   const b = find(mats, "RM-B");
   assert.equal(a.consumed_qty, "20.000");

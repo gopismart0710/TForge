@@ -21,7 +21,7 @@ async function main(): Promise<void> {
   await db.query(`INSERT INTO role_permission (role_id, permission_id)
       SELECT r.role_id, p.permission_id FROM role r, permission p
        WHERE r.company_id=$1 AND r.code='SAMPLE_BUYER'
-         AND p.code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','WAREHOUSE.VIEW','ITEM.VIEW')
+         AND p.code IN ('PRODUCTION.VIEW','PRODUCTION.ENTRY','PRODUCTION.ISSUE','STORE.ISSUE','PRODUCTION.RETURN','PRODUCTION.PRODUCE','WAREHOUSE.VIEW','ITEM.VIEW')
        ON CONFLICT DO NOTHING`, [company]);
   if ((await db.query(`SELECT 1 FROM job_card WHERE company_id=$1 AND doc_number='SAMPLE-JC-1'`, [company])).rowCount) {
     console.log("Sample job SAMPLE-JC-1 already exists; permissions and stores checked.");

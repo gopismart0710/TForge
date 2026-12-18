@@ -31,11 +31,14 @@ export function JobCost() {
     catch (e) { setError(explain(e)); }
   }
 
+  // Material cost is shown only to users with the Job cost right (Owner and Admin). Others get the job list.
+  const costVisible = rows !== null && rows.length > 0 && "material_issued" in rows[0];
+
   return (
     <section>
       <div className="page-head">
         <h2>Job cost report</h2>
-        <p className="muted">Material cost for each job. Select a job to see the cost by process.</p>
+        <p className="muted">{costVisible ? "Click a job number to see its material cost by process." : "Jobs and quantities. Material cost is shown to Owner and Admin only."}</p>
       </div>
       {error && <p className="error">{error}</p>}
       {!rows && !error && <p className="muted">Loading…</p>}
@@ -45,22 +48,27 @@ export function JobCost() {
           <table>
             <thead>
               <tr>
-                <th>Job</th><th>Production order</th><th>Item</th><th>Status</th><th className="num">Job qty</th>
-                <th className="num">Finished</th><th className="num">Material issued</th><th className="num">Returned</th>
-                <th className="num">Consumed</th><th className="num">At shop floor</th><th className="num">Finished value</th><th className="num">Material per unit</th>
+                <th>Job</th><th>Production order</th><th>Item</th><th>Status</th><th className="num">Job qty</th><th className="num">Finished</th>
+                {costVisible && (<>
+                  <th className="num">Material issued</th><th className="num">Returned</th>
+                  <th className="num">Consumed</th><th className="num">At shop floor</th><th className="num">Finished value</th><th className="num">Material per unit</th>
+                </>)}
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => (
                 <Fragment key={r.job_card_id}>
-                  <tr onClick={() => toggle(r.job_card_id)} style={{ cursor: "pointer" }}>
-                    <td>{r.doc_number}</td><td>{r.production_order}</td><td>{r.item_code}</td><td>{r.status}</td>
+                  <tr>
+                    <td>{costVisible ? <button type="button" className="link" onClick={() => toggle(r.job_card_id)}>{r.doc_number}</button> : r.doc_number}</td>
+                    <td>{r.production_order}</td><td>{r.item_code}</td><td>{r.status}</td>
                     <td className="num">{r.job_qty}</td><td className="num">{r.finished_qty}</td>
-                    <td className="num">{r.material_issued}</td><td className="num">{r.material_returned}</td>
-                    <td className="num">{r.material_consumed}</td><td className="num">{r.material_at_shop_floor}</td>
-                    <td className="num">{r.finished_goods_value}</td><td className="num">{r.material_cost_per_finished_unit ?? "—"}</td>
+                    {costVisible && (<>
+                      <td className="num">{r.material_issued}</td><td className="num">{r.material_returned}</td>
+                      <td className="num">{r.material_consumed}</td><td className="num">{r.material_at_shop_floor}</td>
+                      <td className="num">{r.finished_goods_value}</td><td className="num">{r.material_cost_per_finished_unit ?? "—"}</td>
+                    </>)}
                   </tr>
-                  {open === r.job_card_id && (
+                  {costVisible && open === r.job_card_id && (
                     <tr>
                       <td colSpan={12}>
                         {!ops && <p className="muted">Loading processes…</p>}

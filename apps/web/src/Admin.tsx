@@ -56,6 +56,7 @@ const APPROVAL_LABELS: [string, string][] = [
   ["STOCK_ADJUSTMENT", "Stock adjustment"],
   ["STOCK_TRANSFER", "Stock transfer"],
   ["STOCK_COUNT", "Stock count"],
+  ["MATERIAL_REQUEST", "Material request"],
 ];
 
 interface IssuedCode {
@@ -448,6 +449,7 @@ const SECTION_NAMES: Record<string, string> = {
   STOCK_ADJUSTMENT: "Stock adjustments",
   STOCK_TRANSFER: "Stock transfers (approval step)",
   STOCK_COUNT: "Stock counts (variance approval)",
+  MATERIAL_REQUEST: "Material requests to the shop floor",
 };
 
 /** Approval matrix by section: switch on, the value above which it applies, and how many different approvers sign. */

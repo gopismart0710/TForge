@@ -123,13 +123,13 @@ export async function seedDemo(db: pg.Pool, code = "DEMO"): Promise<DemoIds | nu
 
     await c.query(
       `INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN
-         ('PRODUCTION.VIEW','PRODUCTION.PLAN','PRODUCTION.ENTRY','PRODUCTION.ISSUE','PRODUCTION.PRODUCE','PRODUCTION.RETURN','PRODUCTION.CLOSE','BOM.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
+         ('PRODUCTION.VIEW','PRODUCTION.PLAN','PRODUCTION.ENTRY','PRODUCTION.ISSUE','STORE.ISSUE','PRODUCTION.PRODUCE','PRODUCTION.RETURN','PRODUCTION.CLOSE','BOM.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
       [roles.PRODUCTION],
     );
     // Store keeper: confirms material returned from the shop floor, and reads stores and items.
     await c.query(
       `INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code IN
-         ('STORE.CONFIRM','PRODUCTION.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
+         ('STORE.CONFIRM','STORE.ISSUE','PRODUCTION.VIEW','WAREHOUSE.VIEW','ITEM.VIEW','UOM.VIEW')`,
       [roles.STORE],
     );
     // Remark reasons for short output (the same list migration 050 seeds for existing companies).

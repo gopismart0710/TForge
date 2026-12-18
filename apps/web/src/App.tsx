@@ -4,6 +4,7 @@ import { Login } from "./Login";
 import { Inspections } from "./Inspections";
 import { PurchaseReturns } from "./PurchaseReturns";
 import { Jobs } from "./Jobs";
+import { MaterialIssue } from "./MaterialIssue";
 import { ProductionOrders } from "./ProductionOrders";
 import { StockMoves } from "./StockMoves";
 import { JobCost } from "./JobCost";
@@ -15,7 +16,7 @@ import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
 import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "prod-orders" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
+type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "material-issue" | "prod-orders" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -62,6 +63,7 @@ export function App() {
     { name: "Inventory", items: [
       { label: "Inspections", screen: "inspections" },
       { label: "Stock adjustments and transfers", screen: "stock-moves" },
+      { label: "Material issue to shop floor", screen: "material-issue" },
       { label: "Stock reports", soon: true },
     ] },
     { name: "Sales", items: [
@@ -144,7 +146,7 @@ export function App() {
       </aside>
       <main>
         {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
+          : screen === "jobs" ? <Jobs /> : screen === "material-issue" ? <MaterialIssue /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
       </main>

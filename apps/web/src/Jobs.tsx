@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type Warehouse } from "./api";
 import { Modal } from "./Modal";
 
-interface JobRow { job_card_id: string; doc_number: string; status: string; qty: string; pending_qty: string }
+interface JobRow { job_card_id: string; doc_number: string; status: string; qty: string; pending_qty: string; production_order?: string; item_code?: string; item_description?: string; plant_code?: string }
 interface MaterialRow {
   job_card_material_id: string;
   component_item_id: string;
@@ -17,6 +17,18 @@ interface MaterialRow {
   returned_value: string;
   at_vendor_qty: string;
   at_vendor_value: string;
+}
+interface RequestRow {
+  request_id: string;
+  doc_number: string;
+  item_id: string;
+  item_code: string;
+  item_description: string;
+  qty: string;
+  issued_qty: string;
+  outstanding_qty: string;
+  status: string;
+  reason: string | null;
 }
 interface OpRow {
   job_card_operation_id: string;
@@ -51,7 +63,7 @@ const QTY = /^\d+(\.\d{1,3})?$/;
 const ENTRIES = ["START", "PAUSE", "RESUME", "COMPLETE"] as const;
 
 export function Jobs() {
-  const [openForm, setOpenForm] = useState<"issue" | "return" | "output" | null>(null);
+  const [openForm, setOpenForm] = useState<"request" | "return" | "output" | null>(null);
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [jobId, setJobId] = useState("");
@@ -59,6 +71,11 @@ export function Jobs() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<"cards" | "work" | "material">("cards");
+  const [requests, setRequests] = useState<RequestRow[]>([]);
+  const [reqItem, setReqItem] = useState("");
+  const [reqQty, setReqQty] = useState("");
+  const [reqReason, setReqReason] = useState("");
 
   const [material, setMaterial] = useState("");
   const [qty, setQty] = useState("");
@@ -67,7 +84,6 @@ export function Jobs() {
   const [rawReturn, setRawReturn] = useState("");
   const [wipReturn, setWipReturn] = useState("");
   const key = useRef<string | null>(null);
-  const [cost, setCost] = useState<Record<string, string> | null>(null);
   const [outputType, setOutputType] = useState<"PRODUCED" | "REJECTED" | "SCRAP">("PRODUCED");
   const [outQty, setOutQty] = useState("");
   const [ops, setOps] = useState<OpRow[]>([]);
@@ -95,7 +111,7 @@ export function Jobs() {
 
   async function loadMaterials(id: string) {
     setMaterials(await api<MaterialRow[]>("GET", `/job-cards/${id}/materials`));
-    setCost(await api<Record<string, string>>("GET", `/job-cards/${id}/cost`));
+    setRequests(await api<RequestRow[]>("GET", `/job-cards/${id}/material-requests`));
     setOps(await api<OpRow[]>("GET", `/job-cards/${id}/operations`));
   }
 
@@ -376,7 +392,33 @@ export function Jobs() {
     }
   }
 
-  async function moveMaterial(kind: "issues" | "returns", e: FormEvent) {
+  async function requestMaterial(e: FormEvent) {
+    e.preventDefault();
+    if (!QTY.test(reqQty) || Number(reqQty) <= 0) {
+      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    key.current ??= newKey();
+    try {
+      const r = await api<{ doc_number: string }>("POST", `/job-cards/${jobId}/material-requests`,
+        { item_id: reqItem, qty: reqQty, reason: reqReason.trim() || undefined }, { idempotencyKey: key.current });
+      key.current = null;
+      setMessage({ kind: "ok", text: `Material request ${r.doc_number} sent for approval.` });
+      setReqItem("");
+      setReqQty("");
+      setReqReason("");
+      setOpenForm(null);
+      await loadMaterials(jobId);
+    } catch (err) {
+      setMessage({ kind: "error", text: explain(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function moveMaterial(e: FormEvent) {
     e.preventDefault();
     if (!QTY.test(qty) || Number(qty) <= 0) {
       setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
@@ -385,14 +427,11 @@ export function Jobs() {
     setBusy(true);
     setMessage(null);
     key.current ??= newKey();
-    const body = kind === "issues"
-      ? { raw_warehouse_id: raw, wip_warehouse_id: wip, item_id: material, qty }
-      : { raw_warehouse_id: rawReturn, wip_warehouse_id: wipReturn, item_id: material, qty };
+    const body = { raw_warehouse_id: rawReturn, wip_warehouse_id: wipReturn, item_id: material, qty };
     try {
-      const r = await api<{ issued_value?: string; returned_value?: string }>("POST", `/job-cards/${jobId}/${kind}`, body, { idempotencyKey: key.current });
+      const r = await api<{ returned_value?: string }>("POST", `/job-cards/${jobId}/returns`, body, { idempotencyKey: key.current });
       key.current = null;
-      const value = r.issued_value ?? r.returned_value ?? "";
-      setMessage({ kind: "ok", text: `${kind === "issues" ? "Issued" : "Returned"} ${qty}. Value ${value}.` });
+      setMessage({ kind: "ok", text: `Returned ${qty}. Value ${r.returned_value ?? ""}.` });
       setQty("");
       await loadMaterials(jobId);
     } catch (err) {
@@ -406,27 +445,56 @@ export function Jobs() {
 
   return (
     <section>
-      <h2>Shop floor</h2>
-      <div className="card">
-        <div className="actions">
-          <button className="secondary" onClick={() => openPlanModal("job")} disabled={busy || orders.length === 0}>New job card</button>
-        </div>
-        {orders.length === 0 ? (
-          <p className="muted">No production orders yet. Create one from an approved BOM, then cut job cards from it.</p>
-        ) : (
-          <table>
-            <thead><tr><th>Order</th><th>Date</th><th>Item</th><th className="num">Planned</th><th className="num">Not yet cut</th><th>Status</th></tr></thead>
-            <tbody>
-              {orders.map((o) => (
-                <tr key={o.production_order_id}>
-                  <td>{o.doc_number}</td><td>{o.doc_date}</td><td>{o.item_code} {o.item_description}</td>
-                  <td className="num">{o.planned_qty}</td><td className="num">{o.unplanned_qty}</td><td>{o.status.toLowerCase()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+      <h2>Routed processes</h2>
+      <div className="actions">
+        <button className={tab === "cards" ? undefined : "secondary"} onClick={() => setTab("cards")}>Job cards</button>
+        <button className={tab === "work" ? undefined : "secondary"} onClick={() => setTab("work")}>Process work</button>
+        <button className={tab === "material" ? undefined : "secondary"} onClick={() => setTab("material")}>Material</button>
       </div>
+
+      {tab === "cards" && (
+        <>
+          <div className="card">
+            <div className="actions">
+              <button onClick={() => openPlanModal("job")} disabled={busy || orders.length === 0}>New job card</button>
+            </div>
+            <h3>All job cards</h3>
+            {jobs.length === 0 ? (
+              <p className="muted">No job cards yet. Cut one from a production order below.</p>
+            ) : (
+              <table>
+                <thead><tr><th>Job card</th><th>Production order</th><th>Item</th><th>Plant</th><th className="num">Qty</th><th className="num">Not yet passed</th><th>Status</th></tr></thead>
+                <tbody>
+                  {jobs.map((j) => (
+                    <tr key={j.job_card_id}>
+                      <td>{j.doc_number}</td><td>{j.production_order ?? "—"}</td><td>{j.item_code ?? "—"} {j.item_description ?? ""}</td>
+                      <td>{j.plant_code ?? "—"}</td><td className="num">{j.qty}</td><td className="num">{j.pending_qty}</td><td>{j.status.replace("_", " ").toLowerCase()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+          <div className="card">
+            <h3>Production orders ready to cut</h3>
+            {orders.length === 0 ? (
+              <p className="muted">No production orders yet. Create one from an approved BOM, then cut job cards from it.</p>
+            ) : (
+              <table>
+                <thead><tr><th>Order</th><th>Date</th><th>Item</th><th className="num">Planned</th><th className="num">Not yet cut</th><th>Status</th></tr></thead>
+                <tbody>
+                  {orders.map((o) => (
+                    <tr key={o.production_order_id}>
+                      <td>{o.doc_number}</td><td>{o.doc_date}</td><td>{o.item_code} {o.item_description}</td>
+                      <td className="num">{o.planned_qty}</td><td className="num">{o.unplanned_qty}</td><td>{o.status.toLowerCase()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
+      )}
 
       {planModal === "job" && (
         <Modal title="New job card" onClose={() => setPlanModal(null)}>
@@ -445,6 +513,8 @@ export function Jobs() {
         </Modal>
       )}
 
+      {tab === "work" && (
+        <>
       {jobs.length === 0 ? (
         <p className="muted">No job cards yet. Cut one from a production order above.</p>
       ) : (
@@ -554,107 +624,14 @@ export function Jobs() {
                 <tr><td colSpan={3} className="muted">Nothing is at the vendor.</td></tr>
               )}
               {materials.filter((m) => m.at_vendor_qty !== "0.000").map((m) => (
-                <tr key={m.job_card_material_id}><td>{m.code} {m.description}</td><td className="num">{m.at_vendor_qty}</td><td className="num">{money(m.at_vendor_value)}</td></tr>
+                <tr key={m.job_card_material_id}><td>{m.code} {m.description}</td><td className="num">{m.at_vendor_qty}</td><td className="num">{m.at_vendor_value == null ? "—" : money(m.at_vendor_value)}</td></tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
 
-      {cost && (
-        <div className="card">
-          <h3>Material cost of this job</h3>
-          <table>
-            <tbody>
-              <tr><td>Issued to shop floor</td><td className="num">{money(cost.material_issued)}</td></tr>
-              <tr><td>Returned to store</td><td className="num">{money(cost.material_returned)}</td></tr>
-              <tr><td>Consumed by production</td><td className="num">{money(cost.material_consumed)}</td></tr>
-              <tr><td>Still at shop floor</td><td className="num">{money(cost.material_at_shop_floor)}</td></tr>
-              <tr><td>Finished goods value</td><td className="num">{money(cost.finished_goods_value)}</td></tr>
-            </tbody>
-          </table>
-          <p className="muted">Material cost only. Labour and overhead are not included yet.</p>
-        </div>
-      )}
 
-      <h3>Materials on this job</h3>
-      <table>
-        <thead>
-          <tr><th>Item</th><th className="num">Required</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">At shop floor</th><th className="num">Issued value</th></tr>
-        </thead>
-        <tbody>
-          {materials.map((m) => (
-            <tr key={m.job_card_material_id}>
-              <td>{m.code} – {m.description}</td>
-              <td className="num">{m.required_qty}</td>
-              <td className="num">{m.issued_qty}</td>
-              <td className="num">{m.returned_qty}</td>
-              <td className="num">{m.outstanding_qty}</td>
-              <td className="num">{Number(m.issued_value).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <div className="grid">
-        <button onClick={() => setOpenForm("issue")}>Issue material to shop floor</button>
-      {openForm === "issue" && (
-        <Modal title="Issue material to shop floor" onClose={() => setOpenForm(null)}>
-          <form className="card grid" onSubmit={(e) => moveMaterial("issues", e)}>
-          <h3 className="full">Issue to shop floor</h3>
-          <label>Material
-            <select value={material} onChange={(e) => setMaterial(e.target.value)} required>
-              <option value="">Choose</option>
-              {materials.map((m) => <option key={m.job_card_material_id} value={m.component_item_id}>{m.code}</option>)}
-            </select>
-          </label>
-          <label>Quantity
-            <input inputMode="decimal" value={qty} onChange={(e) => setQty(e.target.value)} required />
-          </label>
-          <label>From store
-            <select value={raw} onChange={(e) => setRaw(e.target.value)}>
-              {rawStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
-            </select>
-          </label>
-          <label>To shop floor (WIP)
-            <select value={wip} onChange={(e) => setWip(e.target.value)}>
-              {wipStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
-            </select>
-          </label>
-          <div className="full actions"><button type="submit" disabled={busy || !job || job.status !== "IN_PROGRESS"}>Issue</button></div>
-        </form>
-        </Modal>
-      )}
-
-        <button onClick={() => setOpenForm("return")}>Return unused material</button>
-      {openForm === "return" && (
-        <Modal title="Return unused material" onClose={() => setOpenForm(null)}>
-          <form className="card grid" onSubmit={(e) => moveMaterial("returns", e)}>
-          <h3 className="full">Return unused material</h3>
-          <label>Material
-            <select value={material} onChange={(e) => setMaterial(e.target.value)} required>
-              <option value="">Choose</option>
-              {materials.map((m) => <option key={m.job_card_material_id} value={m.component_item_id}>{m.code}</option>)}
-            </select>
-          </label>
-          <label>Quantity
-            <input inputMode="decimal" value={qty} onChange={(e) => setQty(e.target.value)} required />
-          </label>
-          <label>From shop floor (WIP)
-            <select value={wipReturn} onChange={(e) => setWipReturn(e.target.value)}>
-              {wipStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
-            </select>
-          </label>
-          <label>To store
-            <select value={rawReturn} onChange={(e) => setRawReturn(e.target.value)}>
-              {rawStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
-            </select>
-          </label>
-          <div className="full actions"><button type="submit" disabled={busy || !job || job.status === "DRAFT" || job.status === "RELEASED"}>Return</button></div>
-        </form>
-        </Modal>
-      )}
-      </div>
       <button onClick={() => setOpenForm("output")}>Record production</button>
       {openForm === "output" && (
         <Modal title="Record production" onClose={() => setOpenForm(null)}>
@@ -684,6 +661,108 @@ export function Jobs() {
         {outputType !== "PRODUCED" && <p className="muted full">Rejected and scrap are recorded for reporting; stock is not moved yet.</p>}
       </form>
         </Modal>
+      )}
+        </>
+      )}
+
+      {tab === "material" && (
+        <>
+          <p className="muted">Stores issue material to the shop floor against a request. Raise the request here; it goes to the approval matrix first.</p>
+          <h3>Materials on this job</h3>
+          <table>
+            <thead>
+              <tr><th>Item</th><th className="num">Required</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">At shop floor</th><th className="num">Issued value</th></tr>
+            </thead>
+            <tbody>
+              {materials.map((m) => (
+                <tr key={m.job_card_material_id}>
+                  <td>{m.code} – {m.description}</td>
+                  <td className="num">{m.required_qty}</td>
+                  <td className="num">{m.issued_qty}</td>
+                  <td className="num">{m.returned_qty}</td>
+                  <td className="num">{m.outstanding_qty}</td>
+                  <td className="num">{m.issued_value == null ? "—" : Number(m.issued_value).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="grid">
+            <button onClick={() => setOpenForm("request")} disabled={!job || job.status === "DRAFT"}>Request material</button>
+            <button className="secondary" onClick={() => setOpenForm("return")}>Return unused material</button>
+          </div>
+
+          <h3>Material requests</h3>
+          <table>
+            <thead>
+              <tr><th>Request</th><th>Material</th><th className="num">Asked</th><th className="num">Issued</th><th className="num">To issue</th><th>Status</th><th>Reason</th></tr>
+            </thead>
+            <tbody>
+              {requests.length === 0 && <tr><td colSpan={7} className="muted">No requests yet.</td></tr>}
+              {requests.map((r) => (
+                <tr key={r.request_id}>
+                  <td>{r.doc_number}</td>
+                  <td>{r.item_code} – {r.item_description}</td>
+                  <td className="num">{r.qty}</td>
+                  <td className="num">{r.issued_qty}</td>
+                  <td className="num">{r.outstanding_qty}</td>
+                  <td>{r.status}</td>
+                  <td>{r.reason ?? ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          {openForm === "request" && (
+            <Modal title="Request material" onClose={() => setOpenForm(null)}>
+              <form className="card grid" onSubmit={requestMaterial}>
+                <h3 className="full">Request material for this job</h3>
+                <label>Material
+                  <select value={reqItem} onChange={(e) => setReqItem(e.target.value)} required>
+                    <option value="">Choose</option>
+                    {materials.map((m) => <option key={m.component_item_id} value={m.component_item_id}>{m.code} – {m.description}</option>)}
+                  </select>
+                </label>
+                <label>Quantity
+                  <input inputMode="decimal" value={reqQty} onChange={(e) => setReqQty(e.target.value)} required />
+                </label>
+                <label className="full">Reason (optional)
+                  <input value={reqReason} onChange={(e) => setReqReason(e.target.value)} />
+                </label>
+                <div className="full actions"><button type="submit" disabled={busy || !reqItem}>Send request</button></div>
+                <p className="muted full">After approval, stores issue the approved quantity to the shop floor.</p>
+              </form>
+            </Modal>
+          )}
+
+          {openForm === "return" && (
+            <Modal title="Return unused material" onClose={() => setOpenForm(null)}>
+              <form className="card grid" onSubmit={moveMaterial}>
+                <h3 className="full">Return unused material</h3>
+                <label>Material
+                  <select value={material} onChange={(e) => setMaterial(e.target.value)} required>
+                    <option value="">Choose</option>
+                    {materials.map((m) => <option key={m.job_card_material_id} value={m.component_item_id}>{m.code}</option>)}
+                  </select>
+                </label>
+                <label>Quantity
+                  <input inputMode="decimal" value={qty} onChange={(e) => setQty(e.target.value)} required />
+                </label>
+                <label>From shop floor (WIP)
+                  <select value={wipReturn} onChange={(e) => setWipReturn(e.target.value)}>
+                    {wipStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
+                  </select>
+                </label>
+                <label>To store
+                  <select value={rawReturn} onChange={(e) => setRawReturn(e.target.value)}>
+                    {rawStores.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{w.code}</option>)}
+                  </select>
+                </label>
+                <div className="full actions"><button type="submit" disabled={busy || !job || job.status === "DRAFT" || job.status === "RELEASED"}>Return</button></div>
+              </form>
+            </Modal>
+          )}
+        </>
       )}
     </section>
   );

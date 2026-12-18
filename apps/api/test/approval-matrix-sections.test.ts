@@ -104,8 +104,11 @@ after(async () => {
 test("the matrix is off by default for every section", async () => {
   const r = await call("GET", "/approval-settings", ownerToken);
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.equal(r.body.length, 3);
-  assert.ok(r.body.every((x: { enabled: boolean }) => x.enabled === false));
+  assert.equal(r.body.length, 4);
+  // Stock sections are off by default; material requests are on from the start (threshold 0, every request approved).
+  const materials = r.body.find((x: { section: string }) => x.section === "MATERIAL_REQUEST");
+  assert.equal(materials.enabled, true);
+  assert.ok(r.body.filter((x: { section: string }) => x.section !== "MATERIAL_REQUEST").every((x: { enabled: boolean }) => x.enabled === false));
 });
 
 test("only management can change the matrix", async () => {

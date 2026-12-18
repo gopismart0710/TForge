@@ -180,7 +180,7 @@ const resources: Resource[] = [
 ];
 
 /** Approval types in the approval matrix (migration 024). */
-const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT"];
+const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST"];
 
 /** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
 const RESET_MAX_ATTEMPTS = 5;
@@ -2234,7 +2234,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     method: "POST",
     pattern: /^\/api\/v1\/job-cards\/[^/]+\/issues$/,
     handler: async (ctx, path) => {
-      const s = await requirePermission(ctx, "PRODUCTION.ISSUE");
+      const s = await requirePermission(ctx, "STORE.ISSUE");
       const jobId = requireUuid(path.split("/")[4], "job card id");
       return idempotentWrite(ctx, s, path, async (c) => {
         const b = bodyObject(ctx.body);
@@ -2766,6 +2766,130 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     handler: (ctx) => listItemsByClass(ctx, ["RAW", "SEMI_FINISHED", "PACKING", "CONSUMABLE"]),
   },
   {
+    // Material request on a job card: the planner asks for material; it goes through the approval matrix.
+    method: "POST",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/material-requests$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const item = requireUuid(b.item_id, "item_id");
+        const qty = requireQty(b.qty, "qty");
+        const reason = typeof b.reason === "string" ? b.reason.trim() : "";
+        const job = (await c.query(
+          `SELECT plant_id, fy_id, status FROM job_card WHERE job_card_id = $1 AND company_id = $2 FOR UPDATE`, [jobId, s.companyId])).rows[0];
+        if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
+        if (job.status === "CLOSED" || job.status === "CANCELLED") throw new HttpError(400, "BUSINESS_RULE", `the job is ${job.status}; material cannot be requested`);
+        const mat = (await c.query(
+          `SELECT required_qty::numeric AS required, issued_qty::numeric AS issued FROM job_card_material WHERE job_card_id = $1 AND component_item_id = $2`,
+          [jobId, item])).rows[0];
+        if (!mat) throw new HttpError(400, "BUSINESS_RULE", "this item is not a material on the job");
+        const open = (await c.query(
+          `SELECT COALESCE(SUM(qty - issued_qty), 0)::numeric AS open FROM material_request
+            WHERE job_card_id = $1 AND item_id = $2 AND status IN ('REQUESTED','APPROVED')`, [jobId, item])).rows[0].open as string;
+        const left = Dec.parse(String(mat.required)).sub(Dec.parse(String(mat.issued))).sub(Dec.parse(String(open)));
+        if (Dec.parse(qty).cmp(left) > 0) {
+          throw new HttpError(400, "BUSINESS_RULE", `only ${left.toString()} more can be requested for this item on this job`);
+        }
+        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'MR', 'MR') AS n`, [s.companyId, job.plant_id, job.fy_id])).rows[0].n as string;
+        const id = (await c.query(
+          `INSERT INTO material_request (company_id, plant_id, fy_id, job_card_id, item_id, doc_number, qty, reason, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING request_id`,
+          [s.companyId, job.plant_id, job.fy_id, jobId, item, docNo, qty, reason || null, s.userId])).rows[0].request_id as string;
+        return { status: 201, body: { request_id: id, doc_number: docNo, status: "REQUESTED", qty } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[^/]+\/material-requests$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const rows = (await ctx.db.query(
+        `SELECT q.request_id, q.doc_number, q.item_id, i.code AS item_code, i.description AS item_description,
+                q.qty::text, q.issued_qty::text, (q.qty - q.issued_qty)::text AS outstanding_qty, q.status, q.reason
+           FROM material_request q JOIN item i ON i.item_id = q.item_id
+          WHERE q.job_card_id = $1 AND q.company_id = $2 ORDER BY q.doc_number`, [jobId, s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    // Material requests for the store: every request, with its job, item and what is still to issue.
+    method: "GET",
+    pattern: /^\/api\/v1\/material-requests$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT q.request_id, q.doc_number, q.status, q.qty::text, q.issued_qty::text, (q.qty - q.issued_qty)::text AS outstanding_qty,
+                q.job_card_id, j.doc_number AS job_doc, po.doc_number AS production_order, q.item_id, i.code AS item_code,
+                i.description AS item_description, p.code AS plant_code, q.created_at::date::text AS requested_on
+           FROM material_request q
+           JOIN job_card j ON j.job_card_id = q.job_card_id
+           LEFT JOIN production_order po ON po.production_order_id = j.production_order_id
+           JOIN item i ON i.item_id = q.item_id
+           JOIN plant p ON p.plant_id = q.plant_id
+          WHERE q.company_id = $1 ORDER BY q.created_at DESC, q.doc_number`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  ...(["approve", "reject"] as const).map((action) => ({
+    method: "POST",
+    pattern: new RegExp(`^/api/v1/material-requests/[0-9a-fA-F-]{36}/${action}$`),
+    handler: async (ctx: Ctx, path: string): Promise<Result> => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const id = requireUuid(path.split("/")[4], "material request id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const row = (await c.query(
+          `SELECT status, created_by FROM material_request WHERE request_id = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId])).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "material request not found");
+        if (row.status !== "REQUESTED") throw new HttpError(400, "BUSINESS_RULE", `this request is ${row.status}; only a requested item can be ${action === "approve" ? "approved" : "rejected"}`);
+        if (row.created_by === s.userId) throw new HttpError(400, "SAME_USER_APPROVAL", "the person who asked for this material cannot approve it");
+        if (action === "approve") {
+          const gate = await approvalGate(c, s, "MATERIAL_REQUEST", id);
+          if (gate && !gate.final) return { status: 200, body: await awaitingBody(c, "MATERIAL_REQUEST", id, gate) };
+        }
+        const reason = action === "reject" ? (typeof (ctx.body as Json)?.reason === "string" ? String((ctx.body as Json).reason).trim() : "") : null;
+        if (action === "reject" && !reason) throw new HttpError(400, "VALIDATION", "give a reason for rejecting this request");
+        const status = action === "approve" ? "APPROVED" : "REJECTED";
+        await c.query(
+          `UPDATE material_request SET status = $2, decided_by = $3, decided_at = now(), reason = COALESCE($4, reason) WHERE request_id = $1`,
+          [id, status, s.userId, reason]);
+        return { status: 200, body: { request_id: id, status } };
+      });
+    },
+  })),
+  {
+    // Store issue: stores issue approved material to the shop floor, against the request.
+    method: "POST",
+    pattern: /^\/api\/v1\/material-requests\/[0-9a-fA-F-]{36}\/issue$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "STORE.ISSUE");
+      const id = requireUuid(path.split("/")[4], "material request id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const raw = requireUuid(b.raw_warehouse_id, "raw_warehouse_id");
+        const wip = requireUuid(b.wip_warehouse_id, "wip_warehouse_id");
+        const qty = requireQty(b.qty, "qty");
+        const row = (await c.query(
+          `SELECT job_card_id, item_id, qty::text, issued_qty::text, status FROM material_request
+            WHERE request_id = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId])).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "material request not found");
+        if (row.status !== "APPROVED") throw new HttpError(400, "BUSINESS_RULE", `this request is ${row.status}; only an approved request can be issued`);
+        const left = Dec.parse(row.qty).sub(Dec.parse(row.issued_qty));
+        if (Dec.parse(qty).cmp(left) > 0) throw new HttpError(400, "BUSINESS_RULE", `only ${left.toString()} is left to issue on this request`);
+        const value = (await c.query(`SELECT post_shop_issue($1,$2,$3,$4,$5,$6)::text AS v`,
+          [row.job_card_id, raw, wip, row.item_id, qty, s.userId])).rows[0].v as string;
+        await c.query(
+          `UPDATE material_request SET issued_qty = issued_qty + $2,
+                  status = CASE WHEN issued_qty + $2 >= qty THEN 'COMPLETE' ELSE 'APPROVED' END
+            WHERE request_id = $1`, [id, qty]);
+        return { status: 201, body: { request_id: id, qty, issued_value: value } };
+      });
+    },
+  },
+  {
     // Planning: per finished product, what customers want, what reserve is wanted, what is available
     // and in production, and how much still has to be produced. Plant users see only their plants.
     method: "GET",
@@ -2887,8 +3011,14 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     handler: async (ctx) => {
       const s = await requirePermission(ctx, "PRODUCTION.VIEW");
       const rows = (await ctx.db.query(
-        `SELECT job_card_id, doc_number, plant_id, status, qty::text, pending_qty::text
-           FROM job_card WHERE company_id=$1 ORDER BY doc_number`, [s.companyId])).rows;
+        `SELECT j.job_card_id, j.doc_number, j.plant_id, j.status, j.qty::text, j.pending_qty::text,
+                po.doc_number AS production_order, i.code AS item_code, i.description AS item_description,
+                p.code AS plant_code
+           FROM job_card j
+           JOIN production_order po ON po.production_order_id = j.production_order_id
+           JOIN item i ON i.item_id = po.item_id
+           JOIN plant p ON p.plant_id = j.plant_id
+          WHERE j.company_id=$1 ORDER BY j.doc_number DESC`, [s.companyId])).rows;
       return { status: 200, body: rows };
     },
   },
@@ -2909,7 +3039,9 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
                 CASE WHEN op_is_subcontract(m.operation_id) THEN (m.vendor_issued_value - m.vendor_returned_value - m.consumed_value)::numeric(18,2)::text ELSE '0.00' END AS at_vendor_value
            FROM job_card_material m JOIN item i ON i.item_id = m.component_item_id
           WHERE m.job_card_id=$1 ORDER BY i.code`, [jobId])).rows;
-      return { status: 200, body: rows };
+      if (await can(ctx.db, s, "JOB_COST.VIEW")) return { status: 200, body: rows };
+      // Without the cost right, the material list shows quantities only.
+      return { status: 200, body: rows.map((r: Record<string, unknown>) => ({ ...r, issued_value: null, returned_value: null, consumed_value: null, at_vendor_value: null })) };
     },
   },
   {
@@ -3156,7 +3288,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
     method: "GET",
     pattern: /^\/api\/v1\/job-cards\/[^/]+\/cost$/,
     handler: async (ctx, path) => {
-      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const s = await requirePermission(ctx, "JOB_COST.VIEW");
       const jobId = requireUuid(path.split("/")[4], "job card id");
       const job = (await ctx.db.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
       if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
@@ -3199,14 +3331,17 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
          ) x
           ORDER BY x.doc_number`, [s.companyId])).rows;
       // material_cost_per_finished_unit = material consumed / finished quantity; blank until something is finished.
-      return { status: 200, body: rows };
+      if (await can(ctx.db, s, "JOB_COST.VIEW")) return { status: 200, body: rows };
+      // Without the cost right the report shows jobs and quantities only.
+      const COST_FIELDS = ["material_issued", "material_returned", "material_consumed", "material_at_shop_floor", "finished_goods_value", "material_cost_per_finished_unit"];
+      return { status: 200, body: rows.map((r: Record<string, unknown>) => Object.fromEntries(Object.entries(r).filter(([k]) => !COST_FIELDS.includes(k)))) };
     },
   },
   {
     method: "GET",
     pattern: /^\/api\/v1\/job-cards\/[^/]+\/operation-costs$/,
     handler: async (ctx, path) => {
-      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const s = await requirePermission(ctx, "JOB_COST.VIEW");
       const jobId = requireUuid(path.split("/")[4], "job card id");
       const job = (await ctx.db.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
       if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
@@ -4327,7 +4462,9 @@ const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 routes.push(...bulkUserRoutes);
 
 // Approval matrix settings, by section (Stage 9). Management (ADMIN.MANAGE) only.
-const MATRIX_SECTIONS = ["STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT"];
+const MATRIX_SECTIONS = ["STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST"];
+// Material requests go through the matrix from the start (threshold 0: every request). Admin can switch it off.
+const MATRIX_ON_BY_DEFAULT = new Set(["MATERIAL_REQUEST"]);
 routes.push({
   method: "GET",
   pattern: /^\/api\/v1\/approval-settings$/,
@@ -4339,7 +4476,7 @@ routes.push({
     )).rows;
     const body = MATRIX_SECTIONS.map((section) => {
       const r = rows.find((x) => x.section === section);
-      return r ?? { section, enabled: false, threshold_value: "0", levels: 1 };
+      return r ?? { section, enabled: MATRIX_ON_BY_DEFAULT.has(section), threshold_value: "0", levels: 1 };
     });
     return { status: 200, body };
   },
@@ -4911,6 +5048,7 @@ const MATRIX_DOC: Record<string, { table: string; pk: string }> = {
   STOCK_ADJUSTMENT: { table: "stock_adjustment", pk: "adjustment_id" },
   STOCK_TRANSFER: { table: "stock_transfer", pk: "transfer_id" },
   STOCK_COUNT: { table: "stock_count", pk: "count_id" },
+  MATERIAL_REQUEST: { table: "material_request", pk: "request_id" },
 };
 
 /** Value of a document in rupees, using the given cost or the warehouse's average cost. */
@@ -4921,6 +5059,14 @@ async function sectionDocValue(c: PoolClient, companyId: string, section: string
     sql = `SELECT COALESCE(SUM(ABS(l.qty) * COALESCE(l.unit_cost, ${avg}, 0)), 0) AS v
              FROM stock_adjustment_line l LEFT JOIN stock_balance b ON b.warehouse_id = l.warehouse_id AND b.item_id = l.item_id
             WHERE l.adjustment_id = $1 AND l.company_id = $2`;
+  } else if (section === "MATERIAL_REQUEST") {
+    sql = `SELECT COALESCE(SUM(q.qty * COALESCE(${avg}, 0)), 0) AS v
+             FROM material_request q
+             LEFT JOIN LATERAL (SELECT b.on_hand_qty, b.value_amount FROM stock_balance b
+                                  JOIN warehouse w ON w.warehouse_id = b.warehouse_id AND w.kind = 'RAW'
+                                 WHERE b.item_id = q.item_id AND w.plant_id = q.plant_id
+                                 ORDER BY b.on_hand_qty DESC LIMIT 1) b ON true
+            WHERE q.request_id = $1 AND q.company_id = $2`;
   } else if (section === "STOCK_TRANSFER") {
     sql = `SELECT COALESCE(SUM(l.qty * COALESCE(${avg}, 0)), 0) AS v
              FROM stock_transfer_line l JOIN stock_transfer t ON t.transfer_id = l.transfer_id
@@ -4948,9 +5094,10 @@ async function approvalGate(c: PoolClient, s: Session, section: string, id: stri
     `SELECT enabled, threshold_value::text AS threshold, levels FROM approval_setting WHERE company_id = $1 AND section = $2`,
     [s.companyId, section],
   )).rows[0];
-  if (!set || !set.enabled) return null;
+  const effective = set ?? (MATRIX_ON_BY_DEFAULT.has(section) ? { enabled: true, threshold: "0", levels: 1 } : undefined);
+  if (!effective || !effective.enabled) return null;
   const value = await sectionDocValue(c, s.companyId, section, id);
-  if (value < Number(set.threshold)) return null;
+  if (value < Number(effective.threshold)) return null;
   if (head.created_by === s.userId) throw new HttpError(400, "SAME_USER_APPROVAL", "the person who made this document cannot approve it");
   const granted = (await c.query(`SELECT approval_granted($1, $2, $3) AS ok`, [s.userId, s.companyId, section])).rows[0].ok as boolean;
   if (!granted) throw new HttpError(403, "APPROVAL_NOT_GRANTED", `this user is not in the approval matrix for ${section.replace("_", " ").toLowerCase()}`);
