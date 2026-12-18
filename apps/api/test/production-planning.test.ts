@@ -37,6 +37,14 @@ async function call(method: string, path: string, t?: string, body?: unknown, he
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
 
+
+// Production orders are created SUBMITTED and need an approver; these planning tests check planning, so approve in the database.
+async function createOrder(token: string, body: unknown) {
+  const r = await call("POST", "/production-orders", token, body);
+  if (r.status === 201) await db.query(`UPDATE production_order SET status = 'APPROVED' WHERE production_order_id = $1`, [r.body.production_order_id]);
+  return r;
+}
+
 before(async () => {
   db = new pg.Pool({ connectionString: CONN, max: 8 });
   companyCode = `PP-${randomUUID().slice(0, 8)}`;
@@ -79,15 +87,15 @@ after(async () => {
 });
 
 test("a production order cannot come from a draft BOM version (BUSINESS_RULE)", async () => {
-  const r = await call("POST", "/production-orders", token, { bom_version_id: draftVersion, plant_id: plant, doc_date: "2026-12-15", qty: "100" });
+  const r = await createOrder(token, { bom_version_id: draftVersion, plant_id: plant, doc_date: "2026-12-15", qty: "100" });
   assert.equal(r.status, 400);
   assert.equal(r.body.code, "BUSINESS_RULE");
 });
 
 test("a production order for 100 units from the approved BOM", async () => {
-  const r = await call("POST", "/production-orders", token, { bom_version_id: approvedVersion, plant_id: plant, doc_date: "2026-12-15", qty: "100" });
+  const r = await createOrder(token, { bom_version_id: approvedVersion, plant_id: plant, doc_date: "2026-12-15", qty: "100" });
   assert.equal(r.status, 201);
-  assert.equal(r.body.status, "APPROVED");
+  assert.equal(r.body.status, "SUBMITTED");
   order = r.body.production_order_id;
   const list = (await call("GET", "/production-orders", viewerToken)).body.find((o: { production_order_id: string }) => o.production_order_id === order);
   assert.equal(list.item_code, "FG-P");
@@ -123,6 +131,6 @@ test("cutting the last 40 uses up the order; the job card can be released", asyn
 });
 
 test("a viewer cannot create a production order (403)", async () => {
-  const r = await call("POST", "/production-orders", viewerToken, { bom_version_id: approvedVersion, plant_id: plant, doc_date: "2026-12-15", qty: "5" });
+  const r = await createOrder(viewerToken, { bom_version_id: approvedVersion, plant_id: plant, doc_date: "2026-12-15", qty: "5" });
   assert.equal(r.status, 403);
 });

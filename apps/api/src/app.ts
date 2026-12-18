@@ -180,7 +180,7 @@ const resources: Resource[] = [
 ];
 
 /** Approval types in the approval matrix (migration 024). */
-const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST"];
+const APPROVAL_TYPES = ["PURCHASE_ORDER", "BOM", "INVOICE", "INVOICE_RETURN", "VENDOR_ISSUE", "CREDIT_OVERRIDE", "STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST", "PRODUCTION_ORDER"];
 
 /** Reset codes: six digits, 15 minutes, five wrong attempts. The stored value is a hash bound to the request. */
 const RESET_MAX_ATTEMPTS = 5;
@@ -2360,10 +2360,10 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const id = (await c.query(
           `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by,
                                          sales_order_line_id, source_type, due_date, route_id, schedule_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12,$13,$14) RETURNING production_order_id`,
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'SUBMITTED',$9,$10,$11,$12,$13,$14) RETURNING production_order_id`,
           [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId,
            salesLine, salesLine ? "SALES" : "RESERVE", dueDate, routeId, scheduleId])).rows[0].production_order_id as string;
-        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate, schedule_id: scheduleId } };
+        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "SUBMITTED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate, schedule_id: scheduleId } };
       });
     },
   },
@@ -2886,6 +2886,26 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
                   status = CASE WHEN issued_qty + $2 >= qty THEN 'COMPLETE' ELSE 'APPROVED' END
             WHERE request_id = $1`, [id, qty]);
         return { status: 201, body: { request_id: id, qty, issued_value: value } };
+      });
+    },
+  },
+  {
+    // Production order approval: a new order is SUBMITTED until an approver with the matrix grant approves it.
+    method: "POST",
+    pattern: /^\/api\/v1\/production-orders\/[0-9a-fA-F-]{36}\/approve$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.PLAN");
+      const id = requireUuid(path.split("/")[4], "production order id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const row = (await c.query(
+          `SELECT status, created_by, doc_number FROM production_order WHERE production_order_id = $1 AND company_id = $2 FOR UPDATE`, [id, s.companyId])).rows[0];
+        if (!row) throw new HttpError(404, "NOT_FOUND", "production order not found");
+        if (row.status !== "SUBMITTED") throw new HttpError(400, "BUSINESS_RULE", `this production order is ${row.status}; only a submitted order can be approved`);
+        if (row.created_by === s.userId) throw new HttpError(400, "SAME_USER_APPROVAL", "the person who created this production order cannot approve it");
+        const gate = await approvalGate(c, s, "PRODUCTION_ORDER", id);
+        if (gate && !gate.final) return { status: 200, body: await awaitingBody(c, "PRODUCTION_ORDER", id, gate) };
+        await c.query(`UPDATE production_order SET status = 'APPROVED' WHERE production_order_id = $1`, [id]);
+        return { status: 200, body: { production_order_id: id, doc_number: row.doc_number, status: "APPROVED" } };
       });
     },
   },
@@ -4462,9 +4482,9 @@ const bulkUserRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 routes.push(...bulkUserRoutes);
 
 // Approval matrix settings, by section (Stage 9). Management (ADMIN.MANAGE) only.
-const MATRIX_SECTIONS = ["STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST"];
+const MATRIX_SECTIONS = ["STOCK_ADJUSTMENT", "STOCK_TRANSFER", "STOCK_COUNT", "MATERIAL_REQUEST", "PRODUCTION_ORDER"];
 // Material requests go through the matrix from the start (threshold 0: every request). Admin can switch it off.
-const MATRIX_ON_BY_DEFAULT = new Set(["MATERIAL_REQUEST"]);
+const MATRIX_ON_BY_DEFAULT = new Set(["MATERIAL_REQUEST", "PRODUCTION_ORDER"]);
 routes.push({
   method: "GET",
   pattern: /^\/api\/v1\/approval-settings$/,
@@ -5049,6 +5069,7 @@ const MATRIX_DOC: Record<string, { table: string; pk: string }> = {
   STOCK_TRANSFER: { table: "stock_transfer", pk: "transfer_id" },
   STOCK_COUNT: { table: "stock_count", pk: "count_id" },
   MATERIAL_REQUEST: { table: "material_request", pk: "request_id" },
+  PRODUCTION_ORDER: { table: "production_order", pk: "production_order_id" },
 };
 
 /** Value of a document in rupees, using the given cost or the warehouse's average cost. */
@@ -5059,6 +5080,9 @@ async function sectionDocValue(c: PoolClient, companyId: string, section: string
     sql = `SELECT COALESCE(SUM(ABS(l.qty) * COALESCE(l.unit_cost, ${avg}, 0)), 0) AS v
              FROM stock_adjustment_line l LEFT JOIN stock_balance b ON b.warehouse_id = l.warehouse_id AND b.item_id = l.item_id
             WHERE l.adjustment_id = $1 AND l.company_id = $2`;
+  } else if (section === "PRODUCTION_ORDER") {
+    // Value of a production order for the matrix is its planned quantity.
+    sql = `SELECT COALESCE(planned_qty, 0)::numeric AS v FROM production_order WHERE production_order_id = $1 AND company_id = $2`;
   } else if (section === "MATERIAL_REQUEST") {
     sql = `SELECT COALESCE(SUM(q.qty * COALESCE(${avg}, 0)), 0) AS v
              FROM material_request q
@@ -5111,7 +5135,7 @@ async function approvalGate(c: PoolClient, s: Session, section: string, id: stri
     `INSERT INTO approval_record (company_id, section, doc_id, level, approver_id) VALUES ($1, $2, $3, $4, $5)`,
     [s.companyId, section, id, level, s.userId],
   );
-  return { final: level >= Number(set.levels), level, levels: Number(set.levels) };
+  return { final: level >= Number(effective.levels), level, levels: Number(effective.levels) };
 }
 
 /** Response for a document that still needs more signatures. */

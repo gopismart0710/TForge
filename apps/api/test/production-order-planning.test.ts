@@ -48,6 +48,14 @@ async function insertSalesLine(qty: number, status: string, docNo: string): Prom
   return line;
 }
 
+
+// Production orders are created SUBMITTED and need an approver; these planning tests check planning, so approve in the database.
+async function createOrder(token: string, body: unknown) {
+  const r = await call("POST", "/production-orders", token, body);
+  if (r.status === 201) await db.query(`UPDATE production_order SET status = 'APPROVED' WHERE production_order_id = $1`, [r.body.production_order_id]);
+  return r;
+}
+
 before(async () => {
   db = new pg.Pool({ connectionString: CONN, max: 4 });
   server = createApp(db);
@@ -106,7 +114,7 @@ test("production order against a customer order line carries the line, source an
   const line = firstLine;
   const bv = (await db.query(`SELECT bv.bom_version_id FROM bom_version bv JOIN bom_header bh USING (bom_id) WHERE bh.parent_item_id = $1 AND bv.status = 'APPROVED'`, [hvItem])).rows[0].bom_version_id as string;
   const due = "2027-01-15";
-  const created = await call("POST", "/production-orders", tokens.production, {
+  const created = await createOrder(tokens.production, {
     bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "5", sales_order_line_id: line, due_date: due,
   });
   assert.equal(created.status, 201);
@@ -125,7 +133,7 @@ test("production order against a customer order line carries the line, source an
 
 test("reserve production order has no customer line", async () => {
   const bv = (await db.query(`SELECT bv.bom_version_id FROM bom_version bv JOIN bom_header bh USING (bom_id) WHERE bh.parent_item_id = $1 AND bv.status = 'APPROVED'`, [hvItem])).rows[0].bom_version_id as string;
-  const created = await call("POST", "/production-orders", tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "10" });
+  const created = await createOrder(tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "10" });
   assert.equal(created.status, 201);
   assert.equal(created.body.source_type, "RESERVE");
   assert.equal(created.body.due_date, null);
@@ -138,11 +146,11 @@ test("reserve production order has no customer line", async () => {
 test("order cannot be raised against a line on a closed order, or with a due date before the order date", async () => {
   const closedLine = await insertSalesLine(3, "CLOSED", "SO-PLAN-CLOSED");
   const bv = (await db.query(`SELECT bv.bom_version_id FROM bom_version bv JOIN bom_header bh USING (bom_id) WHERE bh.parent_item_id = $1 AND bv.status = 'APPROVED'`, [hvItem])).rows[0].bom_version_id as string;
-  const closed = await call("POST", "/production-orders", tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "3", sales_order_line_id: closedLine });
+  const closed = await createOrder(tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "3", sales_order_line_id: closedLine });
   assert.equal(closed.status, 400);
   assert.equal(closed.body.code, "BUSINESS_RULE");
   const openLine = await insertSalesLine(2, "APPROVED", "SO-PLAN-2");
-  const early = await call("POST", "/production-orders", tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "2", sales_order_line_id: openLine, due_date: "2026-12-01" });
+  const early = await createOrder(tokens.production, { bom_version_id: bv, plant_id: plantId, doc_date: TODAY, qty: "2", sales_order_line_id: openLine, due_date: "2026-12-01" });
   assert.equal(early.status, 400);
   assert.equal(early.body.code, "VALIDATION");
 });

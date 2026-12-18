@@ -41,6 +41,14 @@ async function call(method: string, path: string, t?: string, body?: unknown) {
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
 
+
+// Production orders are created SUBMITTED and need an approver; these planning tests check planning, so approve in the database.
+async function createOrder(token: string, body: unknown) {
+  const r = await call("POST", "/production-orders", token, body);
+  if (r.status === 201) await db.query(`UPDATE production_order SET status = 'APPROVED' WHERE production_order_id = $1`, [r.body.production_order_id]);
+  return r;
+}
+
 before(async () => {
   db = new pg.Pool({ connectionString: CONN, max: 4 });
   server = createApp(db);
@@ -88,7 +96,7 @@ test("production: plan -> cut the job card -> release -> issue materials -> prod
   const t = tokens.production;
   const today = (await db.query(`SELECT CURRENT_DATE::text AS d`)).rows[0].d as string;
   // 1. Plan: 10 HV-100 from the approved bill of materials.
-  const po = await call("POST", "/production-orders", t, { bom_version_id: bomVersion, plant_id: plantId, qty: "10", doc_date: today });
+  const po = await createOrder(t, { bom_version_id: bomVersion, plant_id: plantId, qty: "10", doc_date: today });
   assert.equal(po.status, 201, JSON.stringify(po.body));
   const poId = po.body.production_order_id as string;
   // 2. Cut a job card for all 10 units.

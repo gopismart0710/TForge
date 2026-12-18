@@ -236,6 +236,13 @@ function AllOrders({ perms, onOpen, reloadKey }: { perms: Set<string>; onOpen: (
   const [rows, setRows] = useState<OrderRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = () => api<OrderRow[]>("GET", "/production-orders").then(setRows).catch((e) => setError(explain(e)));
+  async function approveOrder(id: string) {
+    setError(null);
+    try {
+      await api("POST", `/production-orders/${id}/approve`, {}, { idempotencyKey: newKey() });
+      load();
+    } catch (e) { setError(explain(e)); }
+  }
   useEffect(() => { load(); }, [reloadKey]);
   return (
     <>
@@ -252,7 +259,12 @@ function AllOrders({ perms, onOpen, reloadKey }: { perms: Set<string>; onOpen: (
                 <td>{o.source_type === "SALES" ? `${o.sales_order_no ?? ""}${o.customer_name ? ` · ${o.customer_name}` : ""}` : "Reserve stock"}</td>
                 <td>{o.due_date ?? "–"}</td><td>{o.item_code}</td>
                 <td>{o.planned_qty}</td><td>{o.produced_qty}</td><td>{o.status}</td>
-                <td><button type="button" className="link" onClick={() => onOpen(o.production_order_id)}>Open</button></td>
+                <td>
+                  <button type="button" className="link" onClick={() => onOpen(o.production_order_id)}>Open</button>
+                  {o.status === "SUBMITTED" && perms.has("PRODUCTION.PLAN") && (
+                    <button type="button" className="link" onClick={() => approveOrder(o.production_order_id)}>Approve</button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>

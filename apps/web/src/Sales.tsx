@@ -108,7 +108,7 @@ function ReleaseEditor({ lineId, itemCode, releasedQty }: { lineId: string; item
   );
 }
 
-function ScheduleEditor({ lineId, itemCode, orderedQty }: { lineId: string; itemCode: string; orderedQty: string }) {
+function ScheduleEditor({ lineId, itemCode, orderedQty, editable }: { lineId: string; itemCode: string; orderedQty: string; editable: boolean }) {
   const [slots, setSlots] = useState<ScheduleSlot[] | null>(null);
   const [open, setOpen] = useState(orderedQty);
   const [rows, setRows] = useState<{ due: string; qty: string }[]>([]);
@@ -121,7 +121,7 @@ function ScheduleEditor({ lineId, itemCode, orderedQty }: { lineId: string; item
       .catch((e) => setError(explain(e)));
   useEffect(() => { load(); }, [lineId]);
   if (!slots) return error ? <p className="error" role="alert">{error}</p> : <p>Loading schedule…</p>;
-  const locked = slots.some((x) => Number(x.raised_qty) > 0);
+  const locked = !editable || slots.some((x) => Number(x.raised_qty) > 0);
   const total = rows.reduce((a, r) => a + (QTY.test(r.qty) ? Number(r.qty) : 0), 0);
   const matches = Number(total.toFixed(3)) === Number(open);
   async function save() {
@@ -137,7 +137,8 @@ function ScheduleEditor({ lineId, itemCode, orderedQty }: { lineId: string; item
   return (
     <div className="card">
       <h3>Delivery schedule · {itemCode}</h3>
-      <p className="muted">Slots must add up to {open}. Currently {total.toFixed(3)}.{locked ? " Production has been raised against this schedule, so it is locked." : ""}</p>
+      <p className="muted">Slots must add up to {open}. Currently {total.toFixed(3)}.{!editable ? " The schedule can be set once the order is approved." : slots.some((x) => Number(x.raised_qty) > 0) ? " Production has been raised against this schedule, so it is locked." : ""}</p>
+      {!editable && rows.length === 0 && <p className="muted">No delivery slots yet.</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {note && <p className="muted">{note}</p>}
       <table>
@@ -344,8 +345,9 @@ export function SalesOrders() {
           </table>
           <p className="num"><strong>Order total (with GST): {money(detail.total_value)}</strong></p>
 
-          {detail.order_type !== "BLANKET" && (detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && detail.lines.map((l) => (
-            <ScheduleEditor key={l.sales_order_line_id} lineId={l.sales_order_line_id} itemCode={l.item_code} orderedQty={l.ordered_qty} />
+          {detail.order_type !== "BLANKET" && detail.status !== "CANCELLED" && detail.lines.map((l) => (
+            <ScheduleEditor key={l.sales_order_line_id} lineId={l.sales_order_line_id} itemCode={l.item_code} orderedQty={l.ordered_qty}
+              editable={detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED"} />
           ))}
 
           {detail.order_type === "BLANKET" && (detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && detail.lines.map((l) => (
