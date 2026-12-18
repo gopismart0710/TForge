@@ -2296,7 +2296,22 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
         // Against a customer order line (must be this product, open, on an approved order) or for reserve stock.
         let salesLine: string | null = null;
-        if (b.sales_order_line_id !== undefined && b.sales_order_line_id !== null && b.sales_order_line_id !== "") {
+        let scheduleId: string | null = null;
+        let scheduleDue: string | null = null;
+        if (b.schedule_id !== undefined && b.schedule_id !== null && b.schedule_id !== "") {
+          scheduleId = requireUuid(b.schedule_id, "schedule_id");
+          const slot = (await c.query(
+            `SELECT sos.sales_order_line_id, sos.due_date::text AS due_date, sos.qty::text AS qty,
+                    (SELECT COALESCE(sum(po.planned_qty), 0)::numeric(18,3)::text FROM production_order po
+                      WHERE po.schedule_id = sos.schedule_id AND po.status <> 'CANCELLED') AS raised_qty
+               FROM sales_order_schedule sos WHERE sos.schedule_id = $1 AND sos.company_id = $2 FOR UPDATE`,
+            [scheduleId, s.companyId])).rows[0];
+          if (!slot) throw new HttpError(400, "REFERENCE", "delivery schedule slot does not exist in this company");
+          const remaining = Dec.parse(slot.qty as string).sub(Dec.parse(slot.raised_qty as string));
+          if (Dec.parse(qty).cmp(remaining) > 0) throw new HttpError(400, "BUSINESS_RULE", `only ${remaining.toString()} units are left to raise for this delivery slot`);
+          salesLine = slot.sales_order_line_id as string;
+          scheduleDue = slot.due_date as string;
+        } else if (b.sales_order_line_id !== undefined && b.sales_order_line_id !== null && b.sales_order_line_id !== "") {
           salesLine = requireUuid(b.sales_order_line_id, "sales_order_line_id");
           const line = (await c.query(
             `SELECT sol.item_id, so.status, sol.ordered_qty - sol.dispatched_qty - sol.cancelled_qty AS open_qty
@@ -2325,14 +2340,15 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
           `SELECT fy_id FROM financial_year WHERE company_id = $1 AND $2::date BETWEEN start_date AND end_date`,
           [s.companyId, b.doc_date])).rows[0];
         if (!fy) throw new HttpError(400, "VALIDATION", `no financial year covers ${b.doc_date}; add one in Masters`);
+        if (scheduleDue && !dueDate) dueDate = scheduleDue;
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'PRD', NULL) AS n`, [s.companyId, plant, fy.fy_id])).rows[0].n as string;
         const id = (await c.query(
           `INSERT INTO production_order (company_id, plant_id, fy_id, doc_number, doc_date, item_id, bom_version_id, planned_qty, status, created_by,
-                                         sales_order_line_id, source_type, due_date, route_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12,$13) RETURNING production_order_id`,
+                                         sales_order_line_id, source_type, due_date, route_id, schedule_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'APPROVED',$9,$10,$11,$12,$13,$14) RETURNING production_order_id`,
           [s.companyId, plant, fy.fy_id, docNo, b.doc_date, bv.parent_item_id, bomVersion, qty, s.userId,
-           salesLine, salesLine ? "SALES" : "RESERVE", dueDate, routeId])).rows[0].production_order_id as string;
-        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate } };
+           salesLine, salesLine ? "SALES" : "RESERVE", dueDate, routeId, scheduleId])).rows[0].production_order_id as string;
+        return { status: 201, body: { production_order_id: id, doc_number: docNo, status: "APPROVED", source_type: salesLine ? "SALES" : "RESERVE", due_date: dueDate, schedule_id: scheduleId } };
       });
     },
   },
@@ -2578,6 +2594,147 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         }
         await c.query(`UPDATE sales_order_line SET allocated_qty = allocated_qty - $2 WHERE sales_order_line_id = $1`, [id, qty]);
         return { status: 200, body: { sales_order_line_id: id, released: qty } };
+      });
+    },
+  },
+  {
+    // Delivery challan for printing (challan and packing list). Shows quantities and parties, never cost.
+    method: "GET",
+    pattern: /^\/api\/v1\/delivery-challans\/[0-9a-fA-F-]{36}$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "DISPATCH.VIEW");
+      const id = requireUuid(path.split("/")[4], "delivery challan id");
+      const plants = await plantsAllowed(ctx.db, s);
+      const head = (await ctx.db.query(
+        `SELECT dc.delivery_challan_id, dc.doc_number, dc.doc_date::text, dc.plant_id, so.doc_number AS sales_order_no,
+                co.name AS company_name, co.gstin AS company_gstin,
+                p.code AS plant_code, p.name AS plant_name, p.address AS plant_address, p.state_code AS plant_state,
+                c.name AS customer_name, c.gstin AS customer_gstin, c.state_code AS customer_state
+           FROM delivery_challan dc
+           JOIN sales_order so ON so.sales_order_id = dc.sales_order_id
+           JOIN company co ON co.company_id = dc.company_id
+           JOIN plant p ON p.plant_id = dc.plant_id
+           JOIN customer c ON c.customer_id = dc.customer_id
+          WHERE dc.delivery_challan_id = $1 AND dc.company_id = $2`,
+        [id, s.companyId])).rows[0];
+      if (!head || (plants !== null && !plants.includes(head.plant_id))) {
+        throw new HttpError(404, "NOT_FOUND", "delivery challan not found");
+      }
+      const lines = (await ctx.db.query(
+        `SELECT dcl.line_no, i.code AS item_code, i.description AS item_description, i.hsn_code, u.code AS uom, dcl.qty::text
+           FROM delivery_challan_line dcl
+           JOIN item i ON i.item_id = dcl.item_id
+           JOIN uom u ON u.uom_id = i.base_uom_id
+          WHERE dcl.delivery_challan_id = $1
+          ORDER BY dcl.line_no`,
+        [id])).rows;
+      return { status: 200, body: { ...head, lines } };
+    },
+  },
+  {
+    // Release quantity on a blanket order line: adds to the line, which then follows the normal path.
+    method: "POST",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/releases$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.CREATE");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        const qty = requireQty(b.qty, "qty");
+        const line = (await c.query(
+          `SELECT so.order_type, so.status, sol.ordered_qty::text AS ordered
+             FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+            WHERE sol.sales_order_line_id = $1 AND so.company_id = $2 FOR UPDATE OF sol`, [id, s.companyId])).rows[0];
+        if (!line) throw new HttpError(404, "NOT_FOUND", "order line not found");
+        if (line.order_type !== "BLANKET") throw new HttpError(400, "BUSINESS_RULE", "only lines on a blanket order can be released");
+        if (line.status !== "APPROVED" && line.status !== "PARTIALLY_COMPLETED") throw new HttpError(400, "BUSINESS_RULE", `the order is ${line.status}; it cannot be released`);
+        await c.query(
+          `INSERT INTO sales_order_release (company_id, sales_order_line_id, qty, released_by) VALUES ($1,$2,$3,$4)`,
+          [s.companyId, id, qty, s.userId]);
+        await c.query(`UPDATE sales_order_line SET ordered_qty = ordered_qty + $2 WHERE sales_order_line_id = $1`, [id, qty]);
+        return { status: 201, body: { sales_order_line_id: id, released: qty, ordered_qty: (Dec.parse(line.ordered as string).add(Dec.parse(qty))).toString() } };
+      });
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/releases$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      const rows = (await ctx.db.query(
+        `SELECT r.release_id, r.qty::text, r.released_on::text AS released_on
+           FROM sales_order_release r JOIN sales_order_line sol ON sol.sales_order_line_id = r.sales_order_line_id
+           JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+          WHERE r.sales_order_line_id = $1 AND so.company_id = $2
+          ORDER BY r.created_at`, [id, s.companyId])).rows;
+      return { status: 200, body: { sales_order_line_id: id, releases: rows } };
+    },
+  },
+  {
+    // Delivery schedule for a customer order line: dated slots that add up to the line quantity.
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/schedule$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      const slots = (await ctx.db.query(
+        `SELECT sos.schedule_id, sos.seq_no, sos.due_date::text AS due_date, sos.qty::text AS qty,
+                (SELECT COALESCE(sum(po.planned_qty), 0)::numeric(18,3)::text FROM production_order po
+                  WHERE po.schedule_id = sos.schedule_id AND po.status <> 'CANCELLED') AS raised_qty
+           FROM sales_order_schedule sos JOIN sales_order_line sol ON sol.sales_order_line_id = sos.sales_order_line_id
+           JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+          WHERE sos.sales_order_line_id = $1 AND so.company_id = $2
+          ORDER BY sos.seq_no`, [id, s.companyId])).rows;
+      const open = (await ctx.db.query(
+        `SELECT (sol.ordered_qty - sol.cancelled_qty)::numeric(18,3)::text AS open_qty
+           FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+          WHERE sol.sales_order_line_id = $1 AND so.company_id = $2`, [id, s.companyId])).rows[0];
+      return { status: 200, body: { sales_order_line_id: id, open_qty: open?.open_qty ?? "0", slots } };
+    },
+  },
+  {
+    // Replace the schedule of a line. Slots must add up to the open quantity and have increasing dates.
+    // Refused once a production order has been raised against the schedule.
+    method: "PUT",
+    pattern: /^\/api\/v1\/sales-order-lines\/[0-9a-fA-F-]{36}\/schedule$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "SALES_ORDER.CREATE");
+      const id = requireUuid(path.split("/")[4], "sales order line id");
+      return idempotentWrite(ctx, s, path, async (c) => {
+        const b = bodyObject(ctx.body);
+        if (!Array.isArray(b.slots) || b.slots.length === 0) throw new HttpError(400, "VALIDATION", "give at least one delivery slot");
+        const line = (await c.query(
+          `SELECT sol.ordered_qty::text AS ordered, sol.cancelled_qty::text AS cancelled, sol.dispatched_qty::text AS dispatched, so.status
+             FROM sales_order_line sol JOIN sales_order so ON so.sales_order_id = sol.sales_order_id
+            WHERE sol.sales_order_line_id = $1 AND so.company_id = $2 FOR UPDATE OF sol`, [id, s.companyId])).rows[0];
+        if (!line) throw new HttpError(404, "NOT_FOUND", "order line not found");
+        if (line.status !== "APPROVED" && line.status !== "PARTIALLY_COMPLETED") throw new HttpError(400, "BUSINESS_RULE", `the order is ${line.status}; its schedule cannot change`);
+        const raised = (await c.query(
+          `SELECT count(*)::int AS n FROM production_order po JOIN sales_order_schedule sos ON sos.schedule_id = po.schedule_id
+            WHERE sos.sales_order_line_id = $1 AND po.status <> 'CANCELLED'`, [id])).rows[0].n as number;
+        if (raised > 0) throw new HttpError(400, "BUSINESS_RULE", "production has already been raised against this schedule; change it through the planner");
+        let total = Dec.zero(3);
+        let lastDate = "";
+        const rows: { due: string; qty: string }[] = [];
+        for (const [i, slotRaw] of (b.slots as unknown[]).entries()) {
+          const slot = bodyObject(slotRaw);
+          if (typeof slot.due_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(slot.due_date)) throw new HttpError(400, "VALIDATION", `slot ${i + 1}: due_date must be a date (YYYY-MM-DD)`);
+          if (slot.due_date <= lastDate) throw new HttpError(400, "VALIDATION", `slot ${i + 1}: dates must go forward`);
+          const q = requireQty(slot.qty, `slot ${i + 1} qty`);
+          total = total.add(Dec.parse(q));
+          rows.push({ due: slot.due_date, qty: q });
+          lastDate = slot.due_date;
+        }
+        const openQty = Dec.parse(line.ordered as string).sub(Dec.parse(line.cancelled as string));
+        if (total.cmp(openQty) !== 0) throw new HttpError(400, "VALIDATION", `the slots add up to ${total.toString()} but the line has ${openQty.toString()} to deliver`);
+        await c.query(`DELETE FROM sales_order_schedule WHERE sales_order_line_id = $1`, [id]);
+        for (const [i, r] of rows.entries()) {
+          await c.query(
+            `INSERT INTO sales_order_schedule (company_id, sales_order_line_id, seq_no, due_date, qty) VALUES ($1,$2,$3,$4,$5)`,
+            [s.companyId, id, i + 1, r.due, r.qty]);
+        }
+        return { status: 200, body: { sales_order_line_id: id, slots: rows.length, total: total.toString() } };
       });
     },
   },
@@ -3065,10 +3222,10 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         throw new HttpError(400, "VALIDATION", "doc_date must be a date (YYYY-MM-DD)");
       }
       const orderType = b.order_type ?? "REGULAR";
-      if (!["REGULAR", "JOB", "SAMPLE"].includes(orderType as string)) {
-        throw new HttpError(400, "VALIDATION", "order_type must be REGULAR, JOB or SAMPLE");
+      if (!["REGULAR", "JOB", "SAMPLE", "BLANKET"].includes(orderType as string)) {
+        throw new HttpError(400, "VALIDATION", "order_type must be REGULAR, JOB, SAMPLE or BLANKET");
       }
-      const lines = parseOrderLines(b.lines);
+      const lines = parseOrderLines(b.lines, orderType as string);
       return idempotentWrite(ctx, s, path, async (c) => {
         await requireSameCompany(c, "customer", "customer_id", customer, s.companyId, "customer");
         await requireSameCompany(c, "plant", "plant_id", plant, s.companyId, "plant");
@@ -4560,7 +4717,14 @@ const userEditRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
 ];
 routes.push(...userEditRoutes);
 
-function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
+/** A blanket line starts at zero: its quantity comes only from releases. */
+function blanketLineQty(v: unknown, i: number): string {
+  if (v === undefined || v === null || v === "") return "0";
+  if (typeof v === "string" && /^0(\.0{1,3})?$/.test(v)) return "0";
+  throw new HttpError(400, "VALIDATION", `line ${i + 1}: a blanket line has no quantity until it is released`);
+}
+
+function parseOrderLines(raw: unknown, orderType = "REGULAR"): { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
     throw new HttpError(400, "VALIDATION", "an order needs between 1 and 50 lines");
   }
@@ -4576,7 +4740,8 @@ function parseOrderLines(raw: unknown): { item_id: string; uom_id: string; qty: 
     return {
       item_id: requireUuid(l.item_id, `line ${i + 1} item_id`),
       uom_id: requireUuid(l.uom_id, `line ${i + 1} uom_id`),
-      qty: requireQty(l.qty, `line ${i + 1} qty`),
+      // A blanket line has no quantity until it is released; its rate is confirmed now.
+      qty: orderType === "BLANKET" ? blanketLineQty(l.qty, i) : requireQty(l.qty, `line ${i + 1} qty`),
       rate: money(l.rate ?? "0", "rate", "999999999999"),
       discount_pct: money(l.discount_pct ?? "0", "discount", "100"),
       tax_rate_pct: money(l.tax_rate_pct ?? "0", "tax rate", "100"),

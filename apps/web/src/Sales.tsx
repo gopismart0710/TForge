@@ -45,7 +45,7 @@ interface OrderLine { sales_order_line_id: string; line_no: number; item_code: s
 interface OrderDetail {
   sales_order_id: string; doc_number: string; doc_date: string; status: string; total_value: string;
   customer_code: string; customer_name: string; customer_po_no: string | null; delivery_state_code: string; plant_id: string;
-  short_close_reason: string | null; next_step: string; lines: OrderLine[];
+  short_close_reason: string | null; next_step: string; lines: OrderLine[]; order_type: string;
 }
 interface Store { warehouse_id: string; code: string; name: string; kind: string; plant_id: string }
 
@@ -68,6 +68,101 @@ interface Preview {
 interface OrderDraft { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }
 const blankOrderLine = (uom: string): OrderDraft => ({ item_id: "", uom_id: uom, qty: "", rate: "", discount_pct: "0", tax_rate_pct: "18" });
 
+interface ScheduleSlot { schedule_id: string; seq_no: number; due_date: string; qty: string; raised_qty: string }
+
+/** Delivery schedule for one order line: dated slots that add up to the line quantity. Locked once production is raised. */
+function ReleaseEditor({ lineId, itemCode, releasedQty }: { lineId: string; itemCode: string; releasedQty: string }) {
+  const [qty, setQty] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const key = useRef<string | null>(null);
+
+  async function release(e: FormEvent) {
+    e.preventDefault();
+    if (!QTY.test(qty) || Number(qty) <= 0) { setError("Release quantity must be a positive number with up to 3 decimals."); return; }
+    setError(null); setNote(null); setBusy(true);
+    key.current ??= newKey();
+    try {
+      const r = await api<{ ordered_qty: string }>("POST", `/sales-order-lines/${lineId}/releases`, { qty }, { idempotencyKey: key.current });
+      setNote(`Released ${qty}. Ordered quantity is now ${r.ordered_qty}.`);
+      setQty(""); key.current = null;
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h3>Release quantity · {itemCode}</h3>
+      <p className="muted">Quantity released so far: {releasedQty}. Released quantity goes to the planning queue like any other order line.</p>
+      <form onSubmit={release} className="row">
+        <input placeholder="Quantity to release" value={qty} onChange={(e) => setQty(e.target.value)} />
+        <button disabled={busy}>{busy ? "Releasing…" : "Release"}</button>
+      </form>
+      {error && <p className="error">{error}</p>}
+      {note && <p className="ok">{note}</p>}
+    </div>
+  );
+}
+
+function ScheduleEditor({ lineId, itemCode, orderedQty }: { lineId: string; itemCode: string; orderedQty: string }) {
+  const [slots, setSlots] = useState<ScheduleSlot[] | null>(null);
+  const [open, setOpen] = useState(orderedQty);
+  const [rows, setRows] = useState<{ due: string; qty: string }[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () =>
+    api<{ slots: ScheduleSlot[]; open_qty: string }>("GET", `/sales-order-lines/${lineId}/schedule`)
+      .then((r) => { setSlots(r.slots); setOpen(r.open_qty); setRows(r.slots.map((x) => ({ due: x.due_date, qty: x.qty }))); })
+      .catch((e) => setError(explain(e)));
+  useEffect(() => { load(); }, [lineId]);
+  if (!slots) return error ? <p className="error" role="alert">{error}</p> : <p>Loading schedule…</p>;
+  const locked = slots.some((x) => Number(x.raised_qty) > 0);
+  const total = rows.reduce((a, r) => a + (QTY.test(r.qty) ? Number(r.qty) : 0), 0);
+  const matches = Number(total.toFixed(3)) === Number(open);
+  async function save() {
+    setError(null); setNote(null);
+    if (rows.some((r) => !r.due || !QTY.test(r.qty) || Number(r.qty) <= 0)) { setError("Every slot needs a date and a quantity above zero."); return; }
+    setBusy(true);
+    try {
+      const r = await api<{ total: string }>("PUT", `/sales-order-lines/${lineId}/schedule`, { slots: rows.map((x) => ({ due_date: x.due, qty: x.qty })) }, { idempotencyKey: newKey() });
+      setNote(`Schedule saved: ${r.total} in ${rows.length} slots.`);
+      load();
+    } catch (e) { setError(explain(e)); } finally { setBusy(false); }
+  }
+  return (
+    <div className="card">
+      <h3>Delivery schedule · {itemCode}</h3>
+      <p className="muted">Slots must add up to {open}. Currently {total.toFixed(3)}.{locked ? " Production has been raised against this schedule, so it is locked." : ""}</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      {note && <p className="muted">{note}</p>}
+      <table>
+        <thead><tr><th>Delivery date</th><th className="num">Quantity</th><th className="num">Production raised</th><th></th></tr></thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i}>
+              <td><input type="date" value={r.due} disabled={locked} onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, due: e.target.value } : x)))} /></td>
+              <td className="num"><input size={8} inputMode="decimal" value={r.qty} disabled={locked} onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, qty: e.target.value } : x)))} /></td>
+              <td className="num">{slots[i]?.raised_qty ?? "0"}</td>
+              <td>{!locked && <button type="button" className="link" onClick={() => setRows(rows.filter((_, j) => j !== i))}>Remove</button>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!locked && (
+        <div className="row">
+          <button type="button" className="secondary" onClick={() => setRows([...rows, { due: "", qty: "" }])}>Add slot</button>
+          <button type="button" onClick={save} disabled={busy || !matches || rows.length === 0}>Save schedule</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SalesOrders() {
   const lookups = useLookups();
   const [rows, setRows] = useState<OrderRow[]>([]);
@@ -80,6 +175,7 @@ export function SalesOrders() {
   const [plant, setPlant] = useState("");
   const [docDate, setDocDate] = useState(new Date().toLocaleDateString("en-CA"));
   const [custPo, setCustPo] = useState("");
+  const [orderType, setOrderType] = useState<"REGULAR" | "BLANKET">("REGULAR");
   const [lines, setLines] = useState<OrderDraft[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -174,7 +270,9 @@ export function SalesOrders() {
     if (!fyFor(docDate, lookups.years)) { setError(`No financial year covers ${docDate}. Add one in Masters.`); return; }
     for (const [i, l] of lines.entries()) {
       if (!l.item_id) { setError(`Line ${i + 1}: choose an item.`); return; }
-      if (!QTY.test(l.qty) || Number(l.qty) <= 0) { setError(`Line ${i + 1}: quantity must be a positive number with up to 3 decimals.`); return; }
+      if (orderType === "BLANKET") {
+        if (l.qty.trim() !== "") { setError(`Line ${i + 1}: a blanket line has no quantity yet; release quantity after approval.`); return; }
+      } else if (!QTY.test(l.qty) || Number(l.qty) <= 0) { setError(`Line ${i + 1}: quantity must be a positive number with up to 3 decimals.`); return; }
       if (!RATE.test(l.rate)) { setError(`Line ${i + 1}: rate must be a number with up to 4 decimals.`); return; }
       if (!PCT.test(l.discount_pct) || !PCT.test(l.tax_rate_pct)) { setError(`Line ${i + 1}: discount and tax must be percentages.`); return; }
     }
@@ -183,7 +281,7 @@ export function SalesOrders() {
     try {
       const fy = fyFor(docDate, lookups.years)!;
       const r = await api<{ sales_order_id: string; doc_number: string }>("POST", "/sales-orders", {
-        customer_id: customer, plant_id: plant, fy_id: fy.fy_id, doc_date: docDate, order_type: "REGULAR",
+        customer_id: customer, plant_id: plant, fy_id: fy.fy_id, doc_date: docDate, order_type: orderType,
         customer_po_no: custPo.trim() || undefined, lines,
       }, { idempotencyKey: key.current });
       key.current = null;
@@ -245,6 +343,14 @@ export function SalesOrders() {
             </tbody>
           </table>
           <p className="num"><strong>Order total (with GST): {money(detail.total_value)}</strong></p>
+
+          {detail.order_type !== "BLANKET" && (detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && detail.lines.map((l) => (
+            <ScheduleEditor key={l.sales_order_line_id} lineId={l.sales_order_line_id} itemCode={l.item_code} orderedQty={l.ordered_qty} />
+          ))}
+
+          {detail.order_type === "BLANKET" && (detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && detail.lines.map((l) => (
+            <ReleaseEditor key={l.sales_order_line_id} lineId={l.sales_order_line_id} itemCode={l.item_code} releasedQty={l.ordered_qty} />
+          ))}
 
           {(detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && (
             <div className="card">
@@ -347,6 +453,13 @@ export function SalesOrders() {
             <label>Customer PO number (optional)
               <input value={custPo} onChange={(e) => setCustPo(e.target.value)} />
             </label>
+            <label>Order type
+              <select value={orderType} onChange={(e) => setOrderType(e.target.value as "REGULAR" | "BLANKET")}>
+                <option value="REGULAR">Regular (fixed quantity)</option>
+                <option value="BLANKET">Blanket (confirmed rate, quantity released later)</option>
+              </select>
+              <small className="muted">{orderType === "BLANKET" ? "Enter the rate now. Quantity is released from the order when needed." : "The quantity is fixed on the order."}</small>
+            </label>
             <div className="full">
               <div className="row row-head"><span>Item</span><span>Qty</span><span>Rate</span><span>Disc %</span><span>GST %</span></div>
               {lines.map((l, i) => (
@@ -355,7 +468,7 @@ export function SalesOrders() {
                     <option value="">Item</option>
                     {lookups.items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
                   </select>
-                  <input placeholder="Qty" value={l.qty} onChange={(e) => setLine(i, { qty: e.target.value })} />
+                  <input placeholder={orderType === "BLANKET" ? "Released later" : "Qty"} value={orderType === "BLANKET" ? "" : l.qty} disabled={orderType === "BLANKET"} onChange={(e) => setLine(i, { qty: e.target.value })} />
                   <input placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: e.target.value })} />
                   <input placeholder="Disc %" value={l.discount_pct} onChange={(e) => setLine(i, { discount_pct: e.target.value })} />
                   <input placeholder="GST %" value={l.tax_rate_pct} onChange={(e) => setLine(i, { tax_rate_pct: e.target.value })} />

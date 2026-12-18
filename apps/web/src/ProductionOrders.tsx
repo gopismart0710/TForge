@@ -273,6 +273,8 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
   const [qty, setQty] = useState(prefill ? prefill.to_produce_qty : "");
   const [routes, setRoutes] = useState<RouteRow[]>([]);
   const [routeId, setRouteId] = useState("");
+  const [slots, setSlots] = useState<{ schedule_id: string; due_date: string; qty: string; raised_qty: string }[]>([]);
+  const [slotId, setSlotId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const lines = prefill?.open_lines ?? [];
@@ -289,6 +291,21 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
     }).catch((e) => setError(explain(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // When the order is for a customer line that has a delivery schedule, the planner raises against a slot.
+  useEffect(() => {
+    setSlotId("");
+    if (source === "RESERVE") { setSlots([]); return; }
+    api<{ slots: { schedule_id: string; due_date: string; qty: string; raised_qty: string }[] }>("GET", `/sales-order-lines/${source}/schedule`)
+      .then((r) => setSlots(r.slots))
+      .catch(() => setSlots([]));
+  }, [source]);
+  function pickSlot(id: string) {
+    setSlotId(id);
+    const slot = slots.find((x) => x.schedule_id === id);
+    if (!slot) return;
+    setDue(slot.due_date);
+    setQty(String(Number(slot.qty) - Number(slot.raised_qty)));
+  }
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!QTY.test(qty) || Number(qty) <= 0) { setError("Quantity must be a positive number with up to 3 decimals."); return; }
@@ -299,7 +316,8 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
       const approved = versions.find((v) => v.status === "APPROVED");
       if (!approved) throw new Error("This BOM has no approved version.");
       const body: Record<string, unknown> = { bom_version_id: approved.bom_version_id, plant_id: plant, doc_date: date, qty };
-      if (source !== "RESERVE") body.sales_order_line_id = source;
+      if (slotId) body.schedule_id = slotId;
+      else if (source !== "RESERVE") body.sales_order_line_id = source;
       if (routeId) body.route_id = routeId;
       if (due) body.due_date = due;
       await api("POST", "/production-orders", body, { idempotencyKey: newKey() });
@@ -324,6 +342,16 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
           </select>
         </label>
         <label>Date <input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+        {slots.length > 0 && (
+          <label>Delivery slot
+            <select value={slotId} onChange={(e) => pickSlot(e.target.value)}>
+              <option value="">Whole line (no slot)</option>
+              {slots.map((x) => (
+                <option key={x.schedule_id} value={x.schedule_id}>{x.due_date} · {x.qty} · left {Number(x.qty) - Number(x.raised_qty)}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>For
           <select value={source} onChange={(e) => setSource(e.target.value)}>
             {lines.map((l) => <option key={l.sales_order_line_id} value={l.sales_order_line_id}>{l.sales_order_no} · {l.customer} · open {l.open_qty}</option>)}
