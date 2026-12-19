@@ -217,3 +217,12 @@ test("a viewer cannot issue to the vendor (403)", async () => {
     { item_id: compB, qty: "1", raw_warehouse_id: raw, vendor_warehouse_id: vendorStore });
   assert.equal(r.status, 403);
 });
+
+test("job-order material lists only sub-contract processes, with the amount still at the vendor", async () => {
+  const r = await call("GET", `/job-cards/${job}/job-order-materials`, token);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  for (const x of r.body) {
+    assert.equal(x.operation_code, "PLT", "only the sub-contract process is listed");
+    assert.equal(typeof x.at_vendor_qty, "string");
+  }
+});

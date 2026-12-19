@@ -2,6 +2,9 @@
 // and the outstanding position per customer. The server enforces every rule; the screens show the result.
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, explain, money, newKey, type Item } from "./api";
+import { LineGrid } from "./LineGrid";
+import { ChallanPrint } from "./ChallanPrint";
+import { InvoicePrint } from "./InvoicePrint";
 import { Modal } from "./Modal";
 
 interface Customer { customer_id: string; code: string; name: string; credit_limit: string }
@@ -20,6 +23,7 @@ function fyFor(date: string, years: Fy[]): Fy | undefined {
   return years.find((y) => date >= y.start_date.slice(0, 10) && date <= y.end_date.slice(0, 10));
 }
 
+interface CustAddress { address_id: string; customer_id: string; kind: "BILL_TO" | "SHIP_TO"; label: string; line1: string; city: string | null; is_default: boolean; is_active: boolean }
 interface Lookups { customers: Customer[]; plants: Plant[]; uoms: Uom[]; items: Item[]; years: Fy[] }
 
 function useLookups(): Lookups | null {
@@ -176,7 +180,10 @@ export function SalesOrders() {
   const [plant, setPlant] = useState("");
   const [docDate, setDocDate] = useState(new Date().toLocaleDateString("en-CA"));
   const [custPo, setCustPo] = useState("");
-  const [orderType, setOrderType] = useState<"REGULAR" | "BLANKET">("REGULAR");
+  const [orderType, setOrderType] = useState<"REGULAR" | "BLANKET" | "SAMPLE" | "JOB">("REGULAR");
+  const [addresses, setAddresses] = useState<CustAddress[]>([]);
+  const [billTo, setBillTo] = useState("");
+  const [shipTo, setShipTo] = useState("");
   const [lines, setLines] = useState<OrderDraft[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -186,6 +193,16 @@ export function SalesOrders() {
   const [dStore, setDStore] = useState("");
   const [dDate, setDDate] = useState(new Date().toLocaleDateString("en-CA"));
   const [dQty, setDQty] = useState<Record<string, string>>({});
+  // Point 12: packing, freight and lot numbers sent with the dispatch.
+  const [dPackages, setDPackages] = useState("");
+  const [dPackageType, setDPackageType] = useState("");
+  const [dFreight, setDFreight] = useState("");
+  const [dLots, setDLots] = useState<Record<string, string>>({});
+  const [printChallanId, setPrintChallanId] = useState<string | null>(null);
+  const [showChallan, setShowChallan] = useState(false);
+  // Point 12: reprint any challan or invoice already posted on the open order.
+  const [docs, setDocs] = useState<{ challans: { id: string; doc_number: string; doc_date: string }[]; invoices: { id: string; doc_number: string; doc_date: string; status: string }[] } | null>(null);
+  const [printInvoiceId, setPrintInvoiceId] = useState<string | null>(null);
 
   async function load() {
     try { setRows(await api<OrderRow[]>("GET", "/sales-orders")); } catch (err) { setError(explain(err)); }
@@ -198,8 +215,38 @@ export function SalesOrders() {
   }, [lookups]);
 
   async function open(id: string) {
-    setError(null); setMessage(null); setPreview(null); setOverrideOffer(false); setReason(""); setDQty({});
+    setError(null); setMessage(null); setPreview(null); setOverrideOffer(false); setReason(""); setDQty({}); setDLots({}); setDPackages(""); setDPackageType(""); setDFreight("");
     try { setDetail(await api<OrderDetail>("GET", `/sales-orders/${id}`)); } catch (err) { setError(explain(err)); }
+    try { setDocs(await api("GET", `/sales-orders/${id}/dispatch-documents`)); } catch { setDocs(null); }
+  }
+
+  /** Point 5 / decision 2: a sample order raises one production order per line, on the approved BOM of that item.
+   * Lines whose item has no approved BOM are listed and skipped. Needs PRODUCTION.PLAN. */
+  const [sampleMsg, setSampleMsg] = useState<string | null>(null);
+  async function createSampleOrders() {
+    if (!detail) return;
+    setSampleMsg(null); setBusy(true);
+    try {
+      const boms = await api<{ bom_id: string; parent_code: string }[]>("GET", "/boms");
+      const raised: string[] = []; const skipped: string[] = [];
+      for (const l of detail.lines) {
+        const bom = boms.find((b) => b.parent_code === l.item_code);
+        if (!bom) { skipped.push(`${l.item_code} (no BOM)`); continue; }
+        const versions = await api<{ bom_version_id: string; status: string; revision: number }[]>("GET", `/boms/${bom.bom_id}/versions`);
+        const approved = versions.filter((v) => v.status === "APPROVED").sort((a, b) => b.revision - a.revision)[0];
+        if (!approved) { skipped.push(`${l.item_code} (no approved BOM)`); continue; }
+        const po = await api<{ doc_number: string }>("POST", "/production-orders",
+          { bom_version_id: approved.bom_version_id, plant_id: detail.plant_id, qty: l.ordered_qty,
+            doc_date: new Date().toLocaleDateString("en-CA"), sales_order_line_id: l.sales_order_line_id },
+          { idempotencyKey: newKey() });
+        raised.push(po.doc_number);
+      }
+      setSampleMsg(`${raised.length} production order(s) raised${raised.length ? `: ${raised.join(", ")}` : ""}.${skipped.length ? ` Skipped: ${skipped.join("; ")}.` : ""}`);
+    } catch (err) {
+      setSampleMsg(explain(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   /** Dispatch posts the challan, the stock issue and the invoice in one step. Only the lines with a quantity are sent. */
@@ -213,10 +260,17 @@ export function SalesOrders() {
     if (picks.some((p) => !QTY.test(p.qty) || Number(p.qty) <= 0)) { setError("Quantities must be positive numbers with up to 3 decimals."); return; }
     setError(null); setMessage(null); setBusy(true);
     try {
-      const r = await api<{ challan_number: string; invoice_number: string; net_value: string; order_status: string }>(
+      const r = await api<{ delivery_challan_id: string; challan_number: string; invoice_number: string; net_value: string; order_status: string }>(
         "POST", `/sales-orders/${detail.sales_order_id}/dispatch`,
-        { warehouse_id: dStore, doc_date: dDate, lines: picks }, { idempotencyKey: newKey() });
+        { warehouse_id: dStore, doc_date: dDate,
+          lines: picks.map((p) => ({ ...p, lot_no: (dLots[p.sales_order_line_id] ?? "").trim() || null })),
+          packages_count: dPackages.trim() === "" ? null : Number(dPackages),
+          package_type: dPackageType || null,
+          freight_amount: dFreight.trim() === "" ? "0" : dFreight.trim() },
+        { idempotencyKey: newKey() });
       setMessage(`Challan ${r.challan_number} posted. Invoice ${r.invoice_number} for ${money(r.net_value)} is posted.`);
+      setPrintChallanId(r.delivery_challan_id);
+      setShowChallan(true);
       await open(detail.sales_order_id);
       await load();
     } catch (err) {
@@ -264,6 +318,21 @@ export function SalesOrders() {
     }
   }
 
+  // Point 3: the customer's bill-to and ship-to addresses; the defaults are preselected.
+  useEffect(() => {
+    setBillTo(""); setShipTo(""); setAddresses([]);
+    if (!customer) return;
+    let live = true;
+    api<CustAddress[]>("GET", "/customer-addresses").then((rows) => {
+      if (!live) return;
+      const mine = rows.filter((a) => a.customer_id === customer && a.is_active);
+      setAddresses(mine);
+      setBillTo(mine.find((a) => a.kind === "BILL_TO" && a.is_default)?.address_id ?? "");
+      setShipTo(mine.find((a) => a.kind === "SHIP_TO" && a.is_default)?.address_id ?? "");
+    }).catch(() => { if (live) setAddresses([]); });
+    return () => { live = false; };
+  }, [customer]);
+
   async function create(e: FormEvent) {
     e.preventDefault();
     if (!lookups) return;
@@ -283,11 +352,12 @@ export function SalesOrders() {
       const fy = fyFor(docDate, lookups.years)!;
       const r = await api<{ sales_order_id: string; doc_number: string }>("POST", "/sales-orders", {
         customer_id: customer, plant_id: plant, fy_id: fy.fy_id, doc_date: docDate, order_type: orderType,
-        customer_po_no: custPo.trim() || undefined, lines,
+        customer_po_no: custPo.trim() || undefined,
+        bill_to_address_id: billTo || undefined, ship_to_address_id: shipTo || undefined, lines,
       }, { idempotencyKey: key.current });
       key.current = null;
       setNewOpen(false);
-      setCustomer(""); setCustPo(""); setLines([blankOrderLine(lookups.uoms[0]?.uom_id ?? "")]);
+      setCustomer(""); setCustPo(""); setBillTo(""); setShipTo(""); setLines([blankOrderLine(lookups.uoms[0]?.uom_id ?? "")]);
       setMessage(`Sales order ${r.doc_number} saved as a draft.`);
       await load();
       await open(r.sales_order_id);
@@ -302,6 +372,8 @@ export function SalesOrders() {
 
   return (
     <section>
+      {showChallan && printChallanId && <ChallanPrint challanId={printChallanId} onClose={() => setShowChallan(false)} />}
+      {printInvoiceId && <InvoicePrint invoiceId={printInvoiceId} onClose={() => setPrintInvoiceId(null)} />}
       <div className="row">
         <h2>Sales orders</h2>
         <button onClick={() => setNewOpen(true)} disabled={!lookups}>New sales order</button>
@@ -354,6 +426,34 @@ export function SalesOrders() {
             <ReleaseEditor key={l.sales_order_line_id} lineId={l.sales_order_line_id} itemCode={l.item_code} releasedQty={l.ordered_qty} />
           ))}
 
+          {detail.order_type === "SAMPLE" && detail.status === "APPROVED" && (
+            <div className="card">
+              <h3>Sample order: production</h3>
+              <p className="muted">Raises one production order per line on the item's approved BOM. Needs production planning rights.</p>
+              <button disabled={busy} onClick={() => void createSampleOrders()}>Create production orders for sample lines</button>
+              {sampleMsg && <p className="ok">{sampleMsg}</p>}
+            </div>
+          )}
+
+          {docs && (docs.challans.length > 0 || docs.invoices.length > 0) && (
+            <div className="card">
+              <h3>Posted challans and invoices</h3>
+              <table>
+                <thead><tr><th>Type</th><th>Number</th><th>Date</th><th></th></tr></thead>
+                <tbody>
+                  {docs.challans.map((c) => (
+                    <tr key={c.id}><td>Challan</td><td>{c.doc_number}</td><td>{c.doc_date}</td>
+                      <td><button className="secondary" onClick={() => { setPrintChallanId(c.id); setShowChallan(true); }}>Print</button></td></tr>
+                  ))}
+                  {docs.invoices.map((i) => (
+                    <tr key={i.id}><td>Invoice</td><td>{i.doc_number}</td><td>{i.doc_date}</td>
+                      <td><button className="secondary" onClick={() => setPrintInvoiceId(i.id)}>Print</button></td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {(detail.status === "APPROVED" || detail.status === "PARTIALLY_COMPLETED") && (
             <div className="card">
               <h3>Dispatch</h3>
@@ -370,7 +470,7 @@ export function SalesOrders() {
                 </label>
               </div>
               <table>
-                <thead><tr><th>Item</th><th className="num">Open on order</th><th className="num">Dispatch now</th></tr></thead>
+                <thead><tr><th>Item</th><th className="num">Open on order</th><th className="num">Dispatch now</th><th>Lot no</th></tr></thead>
                 <tbody>
                   {detail.lines.map((l) => {
                     const open = (Number(l.ordered_qty) - Number(l.dispatched_qty)).toFixed(3);
@@ -386,13 +486,35 @@ export function SalesOrders() {
                             onChange={(e) => setDQty({ ...dQty, [l.sales_order_line_id]: e.target.value })}
                           />
                         </td>
+                        <td>
+                          <input aria-label="Lot no" maxLength={40} placeholder="Optional" value={dLots[l.sales_order_line_id] ?? ""}
+                            onChange={(e) => setDLots({ ...dLots, [l.sales_order_line_id]: e.target.value })} />
+                        </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
               <div className="row">
+                <label>Boxes / crates / controls
+                  <input inputMode="numeric" placeholder="0" value={dPackages} onChange={(e) => setDPackages(e.target.value)} />
+                </label>
+                <label>Package type
+                  <select value={dPackageType} onChange={(e) => setDPackageType(e.target.value)}>
+                    <option value="">-</option>
+                    <option value="BOX">Box</option>
+                    <option value="CRATE">Crate</option>
+                    <option value="CONTROL">Control</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                </label>
+                <label>Freight (not in GST value)
+                  <input inputMode="decimal" placeholder="0.00" value={dFreight} onChange={(e) => setDFreight(e.target.value)} />
+                </label>
+              </div>
+              <div className="row">
                 <button disabled={busy} onClick={() => void dispatchNow()}>Dispatch and post invoice</button>
+                {printChallanId && <button className="secondary" onClick={() => setShowChallan(true)}>Print challan</button>}
               </div>
             </div>
           )}
@@ -443,6 +565,22 @@ export function SalesOrders() {
                 {lookups.customers.map((c) => <option key={c.customer_id} value={c.customer_id}>{c.code} – {c.name}</option>)}
               </select>
             </label>
+            {customer && (
+              <>
+                <label>Bill-to address
+                  <select value={billTo} onChange={(e) => setBillTo(e.target.value)}>
+                    <option value="">{addresses.some((a) => a.kind === "BILL_TO") ? "Choose" : "No bill-to address on file"}</option>
+                    {addresses.filter((a) => a.kind === "BILL_TO").map((a) => <option key={a.address_id} value={a.address_id}>{a.label} – {a.line1}{a.city ? `, ${a.city}` : ""}</option>)}
+                  </select>
+                </label>
+                <label>Ship-to address
+                  <select value={shipTo} onChange={(e) => setShipTo(e.target.value)}>
+                    <option value="">{addresses.some((a) => a.kind === "SHIP_TO") ? "Choose" : "No ship-to address on file"}</option>
+                    {addresses.filter((a) => a.kind === "SHIP_TO").map((a) => <option key={a.address_id} value={a.address_id}>{a.label} – {a.line1}{a.city ? `, ${a.city}` : ""}</option>)}
+                  </select>
+                </label>
+              </>
+            )}
             <label>Plant
               <select value={plant} onChange={(e) => setPlant(e.target.value)} required>
                 {lookups.plants.map((p) => <option key={p.plant_id} value={p.plant_id}>{p.code} – {p.name}</option>)}
@@ -452,31 +590,48 @@ export function SalesOrders() {
               <input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
               <small className="muted">Financial year: {fyFor(docDate, lookups.years)?.code ?? "none covers this date"}</small>
             </label>
-            <label>Customer PO number (optional)
-              <input value={custPo} onChange={(e) => setCustPo(e.target.value)} />
+            <label>Customer PO number
+              <input value={custPo} onChange={(e) => setCustPo(e.target.value)} required />
             </label>
             <label>Order type
-              <select value={orderType} onChange={(e) => setOrderType(e.target.value as "REGULAR" | "BLANKET")}>
+              <select value={orderType} onChange={(e) => setOrderType(e.target.value as "REGULAR" | "BLANKET" | "SAMPLE" | "JOB")}>
                 <option value="REGULAR">Regular (fixed quantity)</option>
+                <option value="SAMPLE">Sample (fixed quantity, for approval before production)</option>
+                <option value="JOB">Job order (fixed quantity, work done for the customer's material)</option>
                 <option value="BLANKET">Blanket (confirmed rate, quantity released later)</option>
               </select>
               <small className="muted">{orderType === "BLANKET" ? "Enter the rate now. Quantity is released from the order when needed." : "The quantity is fixed on the order."}</small>
             </label>
             <div className="full">
-              <div className="row row-head"><span>Item</span><span>Qty</span><span>Rate</span><span>Disc %</span><span>GST %</span></div>
-              {lines.map((l, i) => (
-                <div key={i} className="row">
-                  <select value={l.item_id} onChange={(e) => setLine(i, { item_id: e.target.value })} required>
-                    <option value="">Item</option>
-                    {lookups.items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
-                  </select>
-                  <input placeholder={orderType === "BLANKET" ? "Released later" : "Qty"} value={orderType === "BLANKET" ? "" : l.qty} disabled={orderType === "BLANKET"} onChange={(e) => setLine(i, { qty: e.target.value })} />
-                  <input placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: e.target.value })} />
-                  <input placeholder="Disc %" value={l.discount_pct} onChange={(e) => setLine(i, { discount_pct: e.target.value })} />
-                  <input placeholder="GST %" value={l.tax_rate_pct} onChange={(e) => setLine(i, { tax_rate_pct: e.target.value })} />
-                </div>
-              ))}
-              <button type="button" className="secondary" onClick={() => setLines([...lines, blankOrderLine(lookups.uoms[0]?.uom_id ?? "")])}>Add line</button>
+              <LineGrid<OrderDraft>
+                rows={lines}
+                setRows={setLines}
+                blank={() => blankOrderLine(lookups.uoms[0]?.uom_id ?? "")}
+                addLabel="Add line"
+                addCount={[1, 5, 10]}
+                cols={[
+                  { key: "item", head: "Item", width: "1.4fr", cell: (l, set) => (
+                    <select value={l.item_id} onChange={(e) => set({ item_id: e.target.value })} required aria-label="Item">
+                      <option value="">Choose item</option>
+                      {lookups.items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+                    </select>) },
+                  { key: "desc", head: "Description", width: "2fr", readOnly: true, cell: (l) => (
+                    <span style={{ fontSize: 13, padding: "6px 8px", display: "block" }}>{lookups.items.find((it) => it.item_id === l.item_id)?.description ?? ""}</span>) },
+                  { key: "qty", head: "Qty", width: "0.8fr", cell: (l, set) => (
+                    <input aria-label="Qty" placeholder={orderType === "BLANKET" ? "Released later" : "Qty"} value={orderType === "BLANKET" ? "" : l.qty} disabled={orderType === "BLANKET"} onChange={(e) => set({ qty: e.target.value })} />) },
+                  { key: "rate", head: "Rate", width: "0.8fr", cell: (l, set) => (
+                    <input aria-label="Rate" placeholder="Rate" value={l.rate} onChange={(e) => set({ rate: e.target.value })} />) },
+                  { key: "disc", head: "Disc %", width: "0.6fr", cell: (l, set) => (
+                    <input aria-label="Disc %" value={l.discount_pct} onChange={(e) => set({ discount_pct: e.target.value })} />) },
+                  { key: "gst", head: "GST %", width: "0.6fr", cell: (l, set) => (
+                    <input aria-label="GST %" value={l.tax_rate_pct} onChange={(e) => set({ tax_rate_pct: e.target.value })} />) },
+                  { key: "amt", head: "Amount (preview)", width: "1fr", readOnly: true, cell: (l) => {
+                    const q = Number(l.qty), r = Number(l.rate), d = Number(l.discount_pct) || 0;
+                    const ok = Number.isFinite(q) && Number.isFinite(r) && l.qty.trim() !== "" && l.rate.trim() !== "";
+                    return <span>{ok ? (q * r * (1 - d / 100)).toFixed(2) : ""}</span>; } },
+                ]}
+              />
+              <p className="muted" style={{ fontSize: 12 }}>Amounts shown are a preview. The saved order computes totals and tax itself.</p>
             </div>
             {error && <p className="error full" role="alert">{error}</p>}
             <div className="full actions"><button type="submit" disabled={busy || !customer}>Save as draft</button></div>

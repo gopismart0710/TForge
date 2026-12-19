@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, explain } from "./api";
 import { Modal } from "./Modal";
+import { LineGrid } from "./LineGrid";
 
 interface BomRow { bom_id: string; parent_code: string; latest_revision: number | string; approved_revision: number | string | null }
 interface Version { bom_version_id: string; revision: number; status: string; approved_at: string | null }
@@ -147,6 +148,37 @@ export function Boms() {
       {detail && (
         <div className="card">
           <h3>Revision {detail.revision}: {detail.status}</h3>
+          {editable ? (
+            <LineGrid<Line>
+              rows={lines}
+              setRows={setLines}
+              blank={() => blankLine(uoms[0]?.uom_id ?? "")}
+              addLabel="Add line"
+              addCount={[1, 5, 10]}
+              cols={[
+                { key: "comp", head: "Component", width: "1.4fr", cell: (l, set) => (
+                  <select value={l.component_item_id} onChange={(e) => set({ component_item_id: e.target.value })} aria-label="Component">
+                    <option value="">-</option>
+                    {componentItems.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+                  </select>) },
+                { key: "proc", head: "Process", width: "1.2fr", cell: (l, set) => (
+                  <select value={l.operation_id ?? ""} onChange={(e) => set({ operation_id: e.target.value || null })} aria-label="Process">
+                    <option value="">None</option>
+                    {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
+                  </select>) },
+                { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
+                  <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => set({ qty_per_unit: e.target.value })} />) },
+                { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
+                  <select value={l.uom_id} onChange={(e) => set({ uom_id: e.target.value })} aria-label="Unit">
+                    {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
+                  </select>) },
+                { key: "scrap", head: "Scrap %", width: "0.7fr", cell: (l, set) => (
+                  <input aria-label="Scrap %" type="number" min={0} value={String(l.scrap_pct)} onChange={(e) => set({ scrap_pct: e.target.value })} />) },
+                { key: "loss", head: "Process loss %", width: "0.8fr", cell: (l, set) => (
+                  <input aria-label="Process loss %" type="number" min={0} value={String(l.process_loss_pct)} onChange={(e) => set({ process_loss_pct: e.target.value })} />) },
+              ]}
+            />
+          ) : (
           <table>
             <thead><tr><th>Component</th><th>Process</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
             <tbody>
@@ -173,8 +205,8 @@ export function Boms() {
               ))}
             </tbody>
           </table>
+          )}
           <div className="row">
-            {editable && <button onClick={() => setLines([...lines, blankLine(uoms[0]?.uom_id ?? "")])}>Add line</button>}
             {editable && <button onClick={() => void saveDraft()}>Save draft</button>}
             {editable && <button onClick={() => void approve()}>Approve</button>}
             {detail.status === "APPROVED" && <button onClick={() => void newRevision()}>Open new revision</button>}

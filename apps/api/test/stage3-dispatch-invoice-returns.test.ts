@@ -38,7 +38,7 @@ async function call(method: string, path: string, token?: string, body?: unknown
 
 /** A sales order for 10 units at 100 with 18% GST (1,000 taxable, 180 GST, 1,180 total), approved by another user. */
 async function approvedOrder(qty = "10"): Promise<{ id: string; lineId: string; number: string }> {
-  const r = await call("POST", "/sales-orders", salesToken, {
+  const r = await call("POST", "/sales-orders", salesToken, { customer_po_no: "TEST-PO-1", 
     customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-12", order_type: "REGULAR",
     lines: [{ item_id: itemId, uom_id: uomId, qty, rate: "100", discount_pct: "0", tax_rate_pct: "18" }],
   });
@@ -261,4 +261,64 @@ test("stock and the ledger agree after every movement", async () => {
     [companyId],
   )).rows[0].v;
   assert.equal(challans, outValue, "every challan line is a stock issue at the same value");
+});
+
+test("a dispatch records packing, freight and the lot number on the challan and invoice", async () => {
+  const o = await approvedOrder("2");
+  const r = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", packages_count: 3, package_type: "CRATE", freight_amount: "150.50",
+    lines: [{ sales_order_line_id: o.lineId, qty: "2", lot_no: " LOT-778 " }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const challan = (await db.query(`SELECT packages_count, package_type, freight_amount::text AS f FROM delivery_challan WHERE delivery_challan_id = $1`, [r.body.delivery_challan_id])).rows[0];
+  assert.equal(challan.packages_count, 3);
+  assert.equal(challan.package_type, "CRATE");
+  assert.equal(challan.f, "150.50");
+  const line = (await db.query(`SELECT lot_no FROM delivery_challan_line WHERE delivery_challan_id = $1`, [r.body.delivery_challan_id])).rows[0];
+  assert.equal(line.lot_no, "LOT-778", "the lot number is trimmed and kept");
+  const inv = (await db.query(`SELECT packages_count, package_type, freight_amount::text AS f FROM sales_invoice WHERE sales_invoice_id = $1`, [r.body.sales_invoice_id])).rows[0];
+  assert.equal(inv.packages_count, 3);
+  assert.equal(inv.f, "150.50");
+});
+
+test("a dispatched order lists its challan and invoice, and both print with the company header", async () => {
+  const o = await approvedOrder("2");
+  const r = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", lines: [{ sales_order_line_id: o.lineId, qty: "1" }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const docs = await call("GET", `/sales-orders/${o.id}/dispatch-documents`, salesToken);
+  assert.equal(docs.status, 200, JSON.stringify(docs.body));
+  assert.ok(docs.body.challans.some((c: { id: string }) => c.id === r.body.delivery_challan_id), "challan is listed");
+  assert.ok(docs.body.invoices.some((i: { id: string }) => i.id === r.body.sales_invoice_id), "invoice is listed");
+  const ch = await call("GET", `/delivery-challans/${r.body.delivery_challan_id}`, dispatchToken);
+  assert.equal(ch.status, 200, JSON.stringify(ch.body));
+  assert.ok(ch.body.company_name, "challan carries the company name");
+  assert.ok(ch.body.plant_name, "challan carries the plant name");
+  const inv = await call("GET", `/sales-invoices/${r.body.sales_invoice_id}`, dispatchToken);
+  assert.equal(inv.status, 200, JSON.stringify(inv.body));
+  assert.ok(inv.body.company_name && inv.body.plant_name, "invoice carries the company and plant header");
+});
+
+test("an unknown package type or a bad freight amount is refused before anything is posted", async () => {
+  const o = await approvedOrder("2");
+  const bad = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", package_type: "PALLET",
+    lines: [{ sales_order_line_id: o.lineId, qty: "2" }],
+  });
+  assert.equal(bad.status, 400);
+  const badFreight = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", freight_amount: "12.345",
+    lines: [{ sales_order_line_id: o.lineId, qty: "2" }],
+  });
+  assert.equal(badFreight.status, 400);
+});
+
+test("the Tally export includes the posted sales invoices, and no voucher fails to balance", async () => {
+  const r = await call("POST", "/tally/export", dispatchToken, { from: "2026-12-01", to: "2026-12-31" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.ok(r.body.vouchers >= 1, "at least the posted invoices");
+  assert.deepEqual(r.body.skipped, []);
+  assert.match(r.body.xml, /<VOUCHERTYPENAME>Sales<\/VOUCHERTYPENAME>/);
+  assert.match(r.body.xml, /<LEDGERNAME>Sales<\/LEDGERNAME>/);
 });

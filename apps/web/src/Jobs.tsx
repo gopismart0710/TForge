@@ -87,6 +87,14 @@ export function Jobs() {
   const [outputType, setOutputType] = useState<"PRODUCED" | "REJECTED" | "SCRAP">("PRODUCED");
   const [outQty, setOutQty] = useState("");
   const [ops, setOps] = useState<OpRow[]>([]);
+  // Points 8 and 16: time per process and the reject reasons for the open job.
+  const [opTimes, setOpTimes] = useState<{ operation_code: string; active_minutes: string }[]>([]);
+  // Points 19 and 20: material against the BOM (5% limit) and material loss, flagged rows are highlighted.
+  const [variance, setVariance] = useState<{ limit_pct: number; rows: { operation_code: string; component_code: string; standard_qty: string; actual_qty: string; variance_pct: number | null; flagged: boolean }[] } | null>(null);
+  const [loss, setLoss] = useState<{ completed: boolean; rows: { component_code: string; issued_qty: string; returned_qty: string; consumed_qty: string; loss_qty: string; loss_value?: string; flagged: boolean }[] } | null>(null);
+  // Point 7: job-order material by process (sent to vendor, used, returned unused, still at vendor).
+  const [jobOrder, setJobOrder] = useState<{ seq_no: number; operation_code: string; component_code: string; vendor_issued_qty: string; consumed_qty: string; vendor_returned_qty: string; at_vendor_qty: string; good_qty_from_vendor: string }[]>([]);
+  const [rejectLog, setRejectLog] = useState<{ production_entry_id: string; operation_code: string | null; entry_type: string; qty: string; reason: string; operator: string | null; entered_at: string }[]>([]);
   const [opQty, setOpQty] = useState<Record<string, string>>({});
   const [opReason, setOpReason] = useState<Record<string, string>>({});
   const [orders, setOrders] = useState<OrderRow[]>([]);
@@ -113,6 +121,11 @@ export function Jobs() {
     setMaterials(await api<MaterialRow[]>("GET", `/job-cards/${id}/materials`));
     setRequests(await api<RequestRow[]>("GET", `/job-cards/${id}/material-requests`));
     setOps(await api<OpRow[]>("GET", `/job-cards/${id}/operations`));
+    setOpTimes((await api<{ operations: { operation_code: string; active_minutes: string }[] }>("GET", `/job-cards/${id}/operation-times`)).operations);
+    setRejectLog(await api("GET", `/job-cards/${id}/reject-log`));
+    setVariance(await api("GET", `/job-cards/${id}/material-variance`));
+    setJobOrder(await api("GET", `/job-cards/${id}/job-order-materials`));
+    setLoss(await api("GET", `/job-cards/${id}/material-loss`));
   }
 
   async function operationAction(op: OpRow, action: "START" | "PAUSE" | "RESUME" | "FINISH") {
@@ -538,13 +551,70 @@ export function Jobs() {
       </div>
       )}
 
+      {variance && variance.rows.length > 0 && (
+        <div className="card">
+          <h3>Material against the BOM</h3>
+          <p className="muted">Standard is the BOM quantity for the job quantity. Rows more than {variance.limit_pct}% over the standard are highlighted.</p>
+          <table>
+            <thead><tr><th>Process</th><th>Component</th><th className="num">Standard</th><th className="num">Actual used</th><th className="num">Over standard (%)</th></tr></thead>
+            <tbody>
+              {variance.rows.map((r, i) => (
+                <tr key={i} style={r.flagged ? { background: "#fde8e8", fontWeight: 600 } : undefined}>
+                  <td>{r.operation_code}</td><td>{r.component_code}</td>
+                  <td className="num">{r.standard_qty}</td><td className="num">{r.actual_qty}</td>
+                  <td className="num">{r.variance_pct === null ? "—" : `${r.variance_pct}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {loss && loss.rows.length > 0 && (
+        <div className="card">
+          <h3>Material usage and loss</h3>
+          <p className="muted">{loss.completed ? "Loss on a completed job is highlighted." : "The job is not completed yet, so no loss is highlighted."}</p>
+          <table>
+            <thead><tr><th>Component</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">Consumed</th><th className="num">Loss</th>{loss.rows.some((r) => r.loss_value !== undefined) && <th className="num">Loss value (₹)</th>}</tr></thead>
+            <tbody>
+              {loss.rows.map((r, i) => (
+                <tr key={i} style={r.flagged ? { background: "#fde8e8", fontWeight: 600 } : undefined}>
+                  <td>{r.component_code}</td>
+                  <td className="num">{r.issued_qty}</td><td className="num">{r.returned_qty}</td><td className="num">{r.consumed_qty}</td>
+                  <td className="num">{r.loss_qty}</td>
+                  {loss.rows.some((x) => x.loss_value !== undefined) && <td className="num">{r.loss_value ?? "—"}</td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {rejectLog.length > 0 && (
+        <div className="card">
+          <h3>Rejects and scrap, with reasons</h3>
+          <table>
+            <thead><tr><th>Process</th><th>Type</th><th className="num">Qty</th><th>Reason</th><th>Operator</th><th>When</th></tr></thead>
+            <tbody>
+              {rejectLog.map((r) => (
+                <tr key={r.production_entry_id}>
+                  <td>{r.operation_code ?? "–"}</td>
+                  <td>{r.entry_type === "SCRAP" ? "Scrap" : "Rejected"}</td>
+                  <td className="num">{r.qty}</td>
+                  <td>{r.reason}</td>
+                  <td>{r.operator ?? "–"}</td>
+                  <td>{r.entered_at}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {ops.length > 0 && (
         <div className="card">
           <h3>Processes</h3>
           <p className="muted">Run one process at a time, in order. Material for an operation can only be issued while it runs.</p>
           <table>
             <thead>
-              <tr><th>#</th><th>Process</th><th>Status</th><th className="num">Passed in</th><th className="num">Inspected</th><th className="num">Good</th><th className="num">Rejected</th><th className="num">Scrap</th><th className="num">In process</th><th>Actions</th></tr>
+              <tr><th>#</th><th>Process</th><th>Status</th><th className="num">Intended (passed in)</th><th className="num">Inspected</th><th className="num">Produced (good)</th><th className="num">Rejected</th><th className="num">Scrap</th><th className="num">In process</th><th className="num">Active minutes</th><th>Actions</th></tr>
             </thead>
             <tbody>
               {ops.map((o) => {
@@ -560,6 +630,7 @@ export function Jobs() {
                     <td className="num">{o.rejected_qty}</td>
                     <td className="num">{o.scrap_qty}</td>
                     <td className="num">{o.in_process_qty}</td>
+                    <td className="num">{opTimes.find((t) => t.operation_code === o.code)?.active_minutes ?? "–"}</td>
                     <td>
                       <div className="actions">
                         {o.status === "NOT_STARTED" && <button onClick={() => operationAction(o, "START")} disabled={busy}>Start</button>}
@@ -591,6 +662,22 @@ export function Jobs() {
         </div>
       )}
 
+      {jobOrder.length > 0 && (
+        <div className="card">
+          <h3>Job-order material by process</h3>
+          <p className="muted">For each sub-contract process: sent to the vendor, used, returned unused, still at the vendor, and goods received back.</p>
+          <table>
+            <thead><tr><th>#</th><th>Process</th><th>Material</th><th className="num">Sent</th><th className="num">Used</th><th className="num">Returned</th><th className="num">At vendor</th><th className="num">Goods received</th></tr></thead>
+            <tbody>
+              {jobOrder.map((r, i) => (
+                <tr key={i}><td>{r.seq_no}</td><td>{r.operation_code}</td><td>{r.component_code}</td>
+                  <td className="num">{r.vendor_issued_qty}</td><td className="num">{r.consumed_qty}</td><td className="num">{r.vendor_returned_qty}</td>
+                  <td className="num">{r.at_vendor_qty}</td><td className="num">{r.good_qty_from_vendor}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {subOp && (
         <div className="card">
           <h3>Sub-contract (vendor): {subOp.code} {subOp.name}</h3>

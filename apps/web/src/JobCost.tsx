@@ -18,9 +18,12 @@ export function JobCost() {
   const [open, setOpen] = useState<string | null>(null);
   const [ops, setOps] = useState<OpCost | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Point 20: material loss by job. A loss is highlighted only on a completed job.
+  const [losses, setLosses] = useState<{ job_card_id: string; doc_number: string; item_code: string; status: string; issued_qty: string; returned_qty: string; consumed_qty: string; loss_qty: string; loss_value?: string; flagged: boolean }[] | null>(null);
 
   useEffect(() => {
     api<JobCostRow[]>("GET", "/job-cost-report").then(setRows).catch((e) => setError(explain(e)));
+    api<typeof losses>("GET", "/reports/material-loss").then(setLosses).catch(() => setLosses(null));
   }, []);
 
   async function toggle(jobId: string) {
@@ -100,6 +103,27 @@ export function JobCost() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+      {losses && losses.length > 0 && (
+        <div className="card">
+          <h3>Material loss by job</h3>
+          <p className="muted">A loss is highlighted only on a completed job, where the figures are final.</p>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Job</th><th>Item</th><th>Status</th><th className="num">Issued</th><th className="num">Returned</th><th className="num">Consumed</th><th className="num">Loss</th>{losses.some((l) => l.loss_value !== undefined) && <th className="num">Loss value (₹)</th>}</tr></thead>
+              <tbody>
+                {losses.map((l) => (
+                  <tr key={l.job_card_id} style={l.flagged ? { background: "#fde8e8", fontWeight: 600 } : undefined}>
+                    <td>{l.doc_number}</td><td>{l.item_code}</td><td>{l.status}</td>
+                    <td className="num">{l.issued_qty}</td><td className="num">{l.returned_qty}</td><td className="num">{l.consumed_qty}</td>
+                    <td className="num">{l.loss_qty}</td>
+                    {losses.some((x) => x.loss_value !== undefined) && <td className="num">{l.loss_value ?? "—"}</td>}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </section>

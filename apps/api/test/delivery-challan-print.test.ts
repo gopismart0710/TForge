@@ -81,7 +81,7 @@ before(async () => {
   const approverToken = await login("approver");
 
   // One order for 5 units, approved by someone else, then dispatched.
-  const so = await call("POST", "/sales-orders", salesToken, {
+  const so = await call("POST", "/sales-orders", salesToken, { customer_po_no: "TEST-PO-1", 
     customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-17", order_type: "REGULAR",
     lines: [{ item_id: itemId, uom_id: uomId, qty: "5", rate: "100", discount_pct: "0", tax_rate_pct: "18" }],
   });

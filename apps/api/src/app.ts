@@ -99,7 +99,7 @@ const resources: Resource[] = [
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
       { name: "item_class", kind: "enum", required: true,
-        values: ["RAW", "SEMI_FINISHED", "FINISHED", "CONSUMABLE", "TOOL", "PACKING", "SERVICE", "SCRAP"] },
+        values: ["RAW", "SEMI_FINISHED", "FINISHED", "CONSUMABLE", "TOOL", "PACKING", "SERVICE", "SCRAP", "CUSTOMER_ITEM"] },
     ],
   },
   {
@@ -120,6 +120,27 @@ const resources: Resource[] = [
       { name: "pan", kind: "text" },
       { name: "state_code", kind: "text" },
       { name: "credit_days", kind: "int", min: 0 },
+      { name: "address_line1", kind: "text" },
+      { name: "address_line2", kind: "text" },
+      { name: "city", kind: "text" },
+      { name: "pincode", kind: "text" },
+    ],
+  },
+  {
+    // Point 3: any number of bill-to and ship-to addresses per customer; one default of each kind.
+    path: "customer-addresses", table: "customer_address", idColumn: "address_id", permission: "CUSTOMER", uniqueName: false,
+    fields: [
+      { name: "customer_id", kind: "ref", table: "customer", pk: "customer_id", required: true },
+      { name: "kind", kind: "enum", required: true, values: ["BILL_TO", "SHIP_TO"] },
+      { name: "label", kind: "text", required: true },
+      { name: "line1", kind: "text", required: true },
+      { name: "line2", kind: "text" },
+      { name: "city", kind: "text" },
+      { name: "state_code", kind: "text" },
+      { name: "pincode", kind: "text" },
+      { name: "gstin", kind: "text" },
+      { name: "is_default", kind: "bool" },
+      { name: "is_active", kind: "bool" },
     ],
   },
   {
@@ -172,6 +193,13 @@ const resources: Resource[] = [
       { name: "category_id", kind: "ref", table: "item_category", pk: "category_id", required: true },
       { name: "base_uom_id", kind: "ref", table: "uom", pk: "uom_id", required: true },
       { name: "hsn_code", kind: "text" },
+      { name: "tax_code", kind: "text" },
+      { name: "material_type", kind: "text" },
+      { name: "material_spec", kind: "text" },
+      { name: "drawing_no", kind: "text" },
+      { name: "customer_part_no", kind: "text" },
+      { name: "alt_uom_id", kind: "ref", table: "uom", pk: "uom_id" },
+      { name: "base_qty_per_alt", kind: "text" },
       { name: "inspection_required", kind: "bool" },
       { name: "batch_tracked", kind: "bool" },
       { name: "serial_tracked", kind: "bool" },
@@ -1372,6 +1400,15 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
   },
   {
     method: "GET",
+    pattern: /^\/api\/v1\/lookups\/customers$/,
+    handler: async (ctx) => {
+      const s = requireSession(ctx);
+      const rows = (await ctx.db.query(`SELECT customer_id, code, name FROM customer WHERE company_id = $1 AND is_active ORDER BY name`, [s.companyId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
     pattern: /^\/api\/v1\/lookups\/item-categories$/,
     handler: async (ctx) => {
       const s = requireSession(ctx);
@@ -2060,6 +2097,205 @@ for (const res of resources) {
 const QTY_PATTERN = /^\d+(\.\d{1,3})?$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Point 3: returns the address id to store on a sales order, or null when the customer has none of that kind.
+async function pickCustomerAddress(c: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> }, customerId: string, kind: "BILL_TO" | "SHIP_TO", given: unknown): Promise<string | null> {
+  if (given !== undefined && given !== null && given !== "") {
+    if (typeof given !== "string" || !UUID_PATTERN.test(given)) {
+      throw new HttpError(400, "VALIDATION", `the ${kind === "BILL_TO" ? "bill-to" : "ship-to"} address is not valid`);
+    }
+    const ok = await c.query(`SELECT 1 FROM customer_address WHERE address_id = $1 AND customer_id = $2 AND kind = $3 AND is_active`, [given, customerId, kind]);
+    if (ok.rows.length === 0) {
+      throw new HttpError(400, "VALIDATION", `the ${kind === "BILL_TO" ? "bill-to" : "ship-to"} address does not belong to this customer`);
+    }
+    return given;
+  }
+  const d = await c.query(`SELECT address_id FROM customer_address WHERE customer_id = $1 AND kind = $2 AND is_default AND is_active`, [customerId, kind]);
+  return d.rows.length ? (d.rows[0].address_id as string) : null;
+}
+
+// Point 16: active minutes of one operation. Time counts from START or RESUME to PAUSE or COMPLETE; paused time is left out.
+// A running operation counts up to `now`.
+export function operationActiveMinutes(entries: { type: string; at: Date }[], now: Date): number {
+  let activeMs = 0;
+  let since: Date | null = null;
+  for (const e of entries) {
+    if (e.type === "START" || e.type === "RESUME") {
+      if (since === null) since = e.at;
+    } else if (e.type === "PAUSE" || e.type === "COMPLETE") {
+      if (since !== null) { activeMs += e.at.getTime() - since.getTime(); since = null; }
+    }
+  }
+  if (since !== null) activeMs += now.getTime() - since.getTime();
+  return Math.round((activeMs / 60000) * 10) / 10;
+}
+
+async function jobOperationTimes(db: Pool, companyId: string, jobId: string, now: Date) {
+  const rows = (await db.query(
+    `SELECT jo.job_card_operation_id, jo.operation_id, o.code, o.name, jo.seq_no, jo.status,
+            to_char(jo.started_at, 'YYYY-MM-DD HH24:MI') AS started_at, to_char(jo.finished_at, 'YYYY-MM-DD HH24:MI') AS finished_at
+       FROM job_card_operation jo JOIN operation o ON o.operation_id = jo.operation_id
+      WHERE jo.job_card_id = $1 AND jo.company_id = $2 ORDER BY jo.seq_no`,
+    [jobId, companyId])).rows;
+  const entries = (await db.query(
+    `SELECT operation_id, entry_type, entered_at FROM production_entry
+      WHERE job_card_id = $1 AND operation_id IS NOT NULL AND entry_type IN ('START','PAUSE','RESUME','COMPLETE')
+      ORDER BY entered_at, production_entry_id`,
+    [jobId])).rows as { operation_id: string; entry_type: string; entered_at: Date }[];
+  const byOp = new Map<string, { type: string; at: Date }[]>();
+  for (const e of entries) {
+    const list = byOp.get(e.operation_id) ?? [];
+    list.push({ type: e.entry_type, at: new Date(e.entered_at) });
+    byOp.set(e.operation_id, list);
+  }
+  const ops = rows.map((r) => ({
+    operation_code: r.code as string,
+    operation_name: r.name as string,
+    seq_no: Number(r.seq_no),
+    status: r.status as string,
+    started_at: r.started_at as string | null,
+    finished_at: r.finished_at as string | null,
+    active_minutes: operationActiveMinutes(byOp.get(r.operation_id as string) ?? [], now).toFixed(1),
+  }));
+  const total = ops.reduce((acc, o) => acc + Number(o.active_minutes), 0);
+  return { operations: ops, job_active_minutes: total.toFixed(1) };
+}
+
+// Point 18: Tally export. Only four vouchers go to Tally: sales, sales return, purchase and purchase return.
+// Ledger names must match the ledgers in the Tally company. Change them here if the Tally company uses other names.
+export const TALLY_LEDGERS = {
+  sales: "Sales", salesReturn: "Sales Return", purchase: "Purchase", purchaseReturn: "Purchase Return",
+  cgst: "Output CGST", sgst: "Output SGST", igst: "Output IGST", roundOff: "Round Off",
+};
+type TallyEntry = { ledger: string; amount: string; debit: boolean }; // amount: positive decimal text
+export interface TallyVoucher { type: "Sales" | "Sales Return" | "Purchase" | "Purchase Return"; date: string; number: string; party: string; entries: TallyEntry[] }
+
+const paise = (x: string) => Math.round(Number(x) * 100);
+export function tallyEscape(v: string): string {
+  return v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+export function tallyDate(iso: string): string { return iso.replace(/-/g, ""); }
+
+/** Checks a voucher balances (debits equal credits) before it is written. */
+export function tallyBalanced(v: TallyVoucher): boolean {
+  const net = v.entries.reduce((acc, e) => acc + (e.debit ? paise(e.amount) : -paise(e.amount)), 0);
+  return net === 0;
+}
+
+export function tallyVoucherXml(v: TallyVoucher): string {
+  const lines = v.entries.map((e) => `        <ALLLEDGERENTRIES.LIST>
+          <LEDGERNAME>${tallyEscape(e.ledger)}</LEDGERNAME>
+          <ISDEEMEDPOSITIVE>${e.debit ? "Yes" : "No"}</ISDEEMEDPOSITIVE>
+          <AMOUNT>${e.debit ? "-" : ""}${Number(e.amount).toFixed(2)}</AMOUNT>
+        </ALLLEDGERENTRIES.LIST>`).join("\n");
+  return `      <TALLYMESSAGE xmlns:UDF="TallyUDF">
+      <VOUCHER VCHTYPE="${tallyEscape(v.type)}" ACTION="Create" OBJVIEW="Accounting Voucher View">
+        <DATE>${tallyDate(v.date)}</DATE>
+        <VOUCHERTYPENAME>${tallyEscape(v.type)}</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>${tallyEscape(v.number)}</VOUCHERNUMBER>
+        <PARTYLEDGERNAME>${tallyEscape(v.party)}</PARTYLEDGERNAME>
+        <EFFECTIVEDATE>${tallyDate(v.date)}</EFFECTIVEDATE>
+${lines}
+      </VOUCHER>
+      </TALLYMESSAGE>`;
+}
+
+export async function tallyExportXml(db: Pool, companyId: string, from: string, to: string): Promise<{ xml: string; vouchers: number; skipped: string[] }> {
+  const vouchers: TallyVoucher[] = [];
+  const skipped: string[] = [];
+  const add = (v: TallyVoucher) => { if (tallyBalanced(v)) vouchers.push(v); else skipped.push(`${v.type} ${v.number}`); };
+  // Any gap between the party amount and the ledger split (rounding) goes to Round Off, so every voucher balances.
+  const withRoundOff = (entries: TallyEntry[]): TallyEntry[] => {
+    const current = entries.reduce((acc, e) => acc + (e.debit ? paise(e.amount) : -paise(e.amount)), 0);
+    if (current === 0) return entries;
+    return [...entries, { ledger: TALLY_LEDGERS.roundOff, amount: (Math.abs(current) / 100).toFixed(2), debit: current < 0 }];
+  };
+
+  const sales = (await db.query(
+    `SELECT si.doc_number, si.doc_date::text AS doc_date, c.name AS party, si.taxable_value::text, si.cgst::text, si.sgst::text, si.igst::text, si.net_value::text
+       FROM sales_invoice si JOIN customer c ON c.customer_id = si.customer_id
+      WHERE si.company_id = $1 AND si.status = 'POSTED' AND si.doc_date BETWEEN $2 AND $3 ORDER BY si.doc_date, si.doc_number`,
+    [companyId, from, to])).rows;
+  for (const r of sales) {
+    const credits: TallyEntry[] = [
+      { ledger: TALLY_LEDGERS.sales, amount: r.taxable_value, debit: false },
+      { ledger: TALLY_LEDGERS.cgst, amount: r.cgst, debit: false },
+      { ledger: TALLY_LEDGERS.sgst, amount: r.sgst, debit: false },
+      { ledger: TALLY_LEDGERS.igst, amount: r.igst, debit: false },
+    ].filter((e) => paise(e.amount) !== 0);
+    const entries = withRoundOff([{ ledger: r.party, amount: r.net_value, debit: true }, ...credits]);
+    add({ type: "Sales", date: r.doc_date, number: r.doc_number, party: r.party, entries });
+  }
+
+  const salesReturns = (await db.query(
+    `SELECT sr.doc_number, sr.doc_date::text AS doc_date, c.name AS party, sr.taxable_value::text, sr.cgst::text, sr.sgst::text, sr.igst::text, sr.net_value::text
+       FROM sales_return sr JOIN customer c ON c.customer_id = sr.customer_id
+      WHERE sr.company_id = $1 AND sr.doc_date BETWEEN $2 AND $3 ORDER BY sr.doc_date, sr.doc_number`,
+    [companyId, from, to])).rows;
+  for (const r of salesReturns) {
+    const debits: TallyEntry[] = [
+      { ledger: TALLY_LEDGERS.salesReturn, amount: r.taxable_value, debit: true },
+      { ledger: TALLY_LEDGERS.cgst, amount: r.cgst, debit: true },
+      { ledger: TALLY_LEDGERS.sgst, amount: r.sgst, debit: true },
+      { ledger: TALLY_LEDGERS.igst, amount: r.igst, debit: true },
+    ].filter((e) => paise(e.amount) !== 0);
+    const entries = withRoundOff([{ ledger: r.party, amount: r.net_value, debit: false }, ...debits]);
+    add({ type: "Sales Return", date: r.doc_date, number: r.doc_number, party: r.party, entries });
+  }
+
+  const purchases = (await db.query(
+    `SELECT gr.doc_number, gr.doc_date::text AS doc_date, s.name AS party, gr.total_value::text
+       FROM goods_receipt gr JOIN supplier s ON s.supplier_id = gr.supplier_id
+      WHERE gr.company_id = $1 AND gr.doc_date BETWEEN $2 AND $3 ORDER BY gr.doc_date, gr.doc_number`,
+    [companyId, from, to])).rows;
+  for (const r of purchases) {
+    // Purchase is recorded at the goods value; GST input is not split on the receipt, so it is not in this voucher.
+    add({ type: "Purchase", date: r.doc_date, number: r.doc_number, party: r.party, entries: [
+      { ledger: r.party, amount: r.total_value, debit: false },
+      { ledger: TALLY_LEDGERS.purchase, amount: r.total_value, debit: true },
+    ] });
+  }
+
+  const purchaseReturns = (await db.query(
+    `SELECT pr.purchase_return_id, pr.returned_at::date::text AS doc_date, s.name AS party, pr.value_amount::text, pr.qty::text
+       FROM purchase_return pr JOIN supplier s ON s.supplier_id = pr.supplier_id
+      WHERE pr.company_id = $1 AND pr.returned_at::date BETWEEN $2 AND $3 ORDER BY pr.returned_at, pr.purchase_return_id`,
+    [companyId, from, to])).rows;
+  for (const r of purchaseReturns) {
+    add({ type: "Purchase Return", date: r.doc_date, number: `PRET-${String(r.purchase_return_id).slice(0, 8)}`, party: r.party, entries: [
+      { ledger: r.party, amount: r.value_amount, debit: true },
+      { ledger: TALLY_LEDGERS.purchaseReturn, amount: r.value_amount, debit: false },
+    ] });
+  }
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+      </REQUESTDESC>
+      <REQUESTDATA>
+${vouchers.map(tallyVoucherXml).join("\n")}
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>
+`;
+  return { xml, vouchers: vouchers.length, skipped };
+}
+
+// Point 19: material variance against the BOM. Standard = BOM quantity per unit x job quantity (decision 9).
+// A row is flagged when the actual consumption is more than 5% above the standard.
+export const MATERIAL_VARIANCE_LIMIT_PCT = 5;
+export function materialVariance(standard: number, actual: number): { variance_pct: number | null; flagged: boolean } {
+  if (standard <= 0) return { variance_pct: null, flagged: actual > 0 };
+  const pct = ((actual - standard) / standard) * 100;
+  return { variance_pct: Math.round(pct * 100) / 100, flagged: pct > MATERIAL_VARIANCE_LIMIT_PCT };
+}
+
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new HttpError(400, "VALIDATION", "request body must be a JSON object");
@@ -2622,6 +2858,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       const plants = await plantsAllowed(ctx.db, s);
       const head = (await ctx.db.query(
         `SELECT dc.delivery_challan_id, dc.doc_number, dc.doc_date::text, dc.plant_id, so.doc_number AS sales_order_no,
+                dc.packages_count, dc.package_type, dc.freight_amount::text AS freight_amount,
                 co.name AS company_name, co.gstin AS company_gstin,
                 p.code AS plant_code, p.name AS plant_name, p.address AS plant_address, p.state_code AS plant_state,
                 c.name AS customer_name, c.gstin AS customer_gstin, c.state_code AS customer_state
@@ -2636,7 +2873,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         throw new HttpError(404, "NOT_FOUND", "delivery challan not found");
       }
       const lines = (await ctx.db.query(
-        `SELECT dcl.line_no, i.code AS item_code, i.description AS item_description, i.hsn_code, u.code AS uom, dcl.qty::text
+        `SELECT dcl.line_no, i.code AS item_code, i.description AS item_description, i.hsn_code, u.code AS uom, dcl.qty::text, dcl.lot_no
            FROM delivery_challan_line dcl
            JOIN item i ON i.item_id = dcl.item_id
            JOIN uom u ON u.uom_id = i.base_uom_id
@@ -2907,6 +3144,249 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         await c.query(`UPDATE production_order SET status = 'APPROVED' WHERE production_order_id = $1`, [id]);
         return { status: 200, body: { production_order_id: id, doc_number: row.doc_number, status: "APPROVED" } };
       });
+    },
+  },
+  {
+    // Point 16: time per process on one job, with the job's total active time (paused time is left out).
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[0-9a-fA-F-]{36}\/operation-times$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT plant_id FROM job_card WHERE job_card_id = $1 AND company_id = $2`, [jobId, s.companyId])).rows[0];
+      const plants = await plantsAllowed(ctx.db, s);
+      if (!job || (plants !== null && !plants.includes(job.plant_id))) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      return { status: 200, body: { job_card_id: jobId, ...(await jobOperationTimes(ctx.db, s.companyId, jobId, new Date())) } };
+    },
+  },
+  {
+    // Point 16: average active minutes per process, over the jobs where that process is finished.
+    method: "GET",
+    pattern: /^\/api\/v1\/reports\/operation-averages$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT jo.job_card_id, jo.operation_id, o.code, o.name
+           FROM job_card_operation jo
+           JOIN operation o ON o.operation_id = jo.operation_id
+           JOIN job_card jc ON jc.job_card_id = jo.job_card_id
+          WHERE jo.company_id = $1 AND jo.status = 'DONE'`,
+        [s.companyId])).rows as { job_card_id: string; operation_id: string; code: string; name: string }[];
+      const perJob = new Map<string, { code: string; name: string; minutes: number }[]>();
+      for (const r of rows) {
+        const times = await jobOperationTimes(ctx.db, s.companyId, r.job_card_id, new Date());
+        const op = times.operations.find((o) => o.operation_code === r.code);
+        const list = perJob.get(r.code) ?? [];
+        list.push({ code: r.code, name: r.name, minutes: Number(op?.active_minutes ?? 0) });
+        perJob.set(r.code, list);
+      }
+      const out = [...perJob.entries()].map(([code, list]) => ({
+        operation_code: code,
+        operation_name: list[0].name,
+        jobs: list.length,
+        average_active_minutes: (list.reduce((a, x) => a + x.minutes, 0) / list.length).toFixed(1),
+      })).sort((a, b) => a.operation_code.localeCompare(b.operation_code));
+      return { status: 200, body: out };
+    },
+  },
+  {
+    // Point 18: Tally export file (XML) for sales, sales return, purchase and purchase return vouchers in a date range.
+    method: "POST",
+    pattern: /^\/api\/v1\/tally\/export$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "INVOICE.VIEW");
+      const b = bodyObject(ctx.body);
+      const from = String(b.from ?? "");
+      const to = String(b.to ?? "");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) {
+        throw new HttpError(400, "VALIDATION", "from and to must be dates (YYYY-MM-DD), from on or before to");
+      }
+      const out = await tallyExportXml(ctx.db, s.companyId, from, to);
+      return { status: 200, body: { file_name: `tally-vouchers-${from}-to-${to}.xml`, xml: out.xml, vouchers: out.vouchers, skipped: out.skipped } };
+    },
+  },
+  {
+    // Point 19: material per process on one job, against the BOM. Rows above 5% are flagged.
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[0-9a-fA-F-]{36}\/material-variance$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT qty::text, plant_id FROM job_card WHERE job_card_id = $1 AND company_id = $2`, [jobId, s.companyId])).rows[0];
+      const plants = await plantsAllowed(ctx.db, s);
+      if (!job || (plants !== null && !plants.includes(job.plant_id))) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const rows = (await ctx.db.query(
+        `SELECT o.code AS operation_code, i.code AS component_code, m.qty_per_unit::text, m.consumed_qty::text
+           FROM job_card_material m
+           JOIN item i ON i.item_id = m.component_item_id
+           LEFT JOIN operation o ON o.operation_id = m.operation_id
+          WHERE m.job_card_id = $1
+          ORDER BY o.code NULLS LAST, i.code`, [jobId])).rows as { operation_code: string | null; component_code: string; qty_per_unit: string; consumed_qty: string }[];
+      const jobQty = Number(job.qty);
+      const out = rows.map((r) => {
+        const standard = Number(r.qty_per_unit) * jobQty;
+        const actual = Number(r.consumed_qty);
+        return { operation_code: r.operation_code ?? "(no process)", component_code: r.component_code,
+          standard_qty: standard.toFixed(3), actual_qty: actual.toFixed(3), ...materialVariance(standard, actual) };
+      });
+      return { status: 200, body: { job_card_id: jobId, job_qty: job.qty, limit_pct: MATERIAL_VARIANCE_LIMIT_PCT, rows: out } };
+    },
+  },
+  {
+    // Point 19: average material variance per process and component across completed jobs, against the BOM.
+    method: "GET",
+    pattern: /^\/api\/v1\/reports\/material-variance$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT o.code AS operation_code, i.code AS component_code, m.qty_per_unit::text, m.consumed_qty::text, j.qty::text AS job_qty, j.job_card_id
+           FROM job_card_material m
+           JOIN job_card j ON j.job_card_id = m.job_card_id
+           JOIN item i ON i.item_id = m.component_item_id
+           LEFT JOIN operation o ON o.operation_id = m.operation_id
+          WHERE j.company_id = $1 AND j.status = 'COMPLETED'`,
+        [s.companyId])).rows as { operation_code: string | null; component_code: string; qty_per_unit: string; consumed_qty: string; job_qty: string; job_card_id: string }[];
+      const groups = new Map<string, { op: string; comp: string; jobs: Set<string>; standard: number; actual: number; flagged: number }>();
+      for (const r of rows) {
+        const key = `${r.operation_code ?? "(no process)"}|${r.component_code}`;
+        const g = groups.get(key) ?? { op: r.operation_code ?? "(no process)", comp: r.component_code, jobs: new Set<string>(), standard: 0, actual: 0, flagged: 0 };
+        const standard = Number(r.qty_per_unit) * Number(r.job_qty);
+        const actual = Number(r.consumed_qty);
+        g.jobs.add(r.job_card_id);
+        g.standard += standard;
+        g.actual += actual;
+        if (materialVariance(standard, actual).flagged) g.flagged += 1;
+        groups.set(key, g);
+      }
+      const out = [...groups.values()].map((g) => ({
+        operation_code: g.op,
+        component_code: g.comp,
+        jobs: g.jobs.size,
+        average_standard_qty: (g.standard / g.jobs.size).toFixed(3),
+        average_actual_qty: (g.actual / g.jobs.size).toFixed(3),
+        ...materialVariance(g.standard, g.actual),
+        jobs_over_limit: g.flagged,
+      })).sort((a, b) => a.operation_code.localeCompare(b.operation_code) || a.component_code.localeCompare(b.component_code));
+      return { status: 200, body: { limit_pct: MATERIAL_VARIANCE_LIMIT_PCT, rows: out } };
+    },
+  },
+  {
+    // Point 20: material usage and loss per job: issued, returned, consumed and the gap (loss) per component.
+    // A gap is highlighted only on a completed job, where the figures are final. Values need the job cost right.
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[0-9a-fA-F-]{36}\/material-loss$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT status, plant_id FROM job_card WHERE job_card_id = $1 AND company_id = $2`, [jobId, s.companyId])).rows[0];
+      const plants = await plantsAllowed(ctx.db, s);
+      if (!job || (plants !== null && !plants.includes(job.plant_id))) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const withValue = await can(ctx.db, s, "JOB_COST.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT i.code AS component_code, m.issued_qty::text, m.returned_qty::text, m.consumed_qty::text,
+                m.issued_value::text, m.returned_value::text, m.consumed_value::text
+           FROM job_card_material m JOIN item i ON i.item_id = m.component_item_id
+          WHERE m.job_card_id = $1 ORDER BY i.code`, [jobId])).rows as Record<string, string>[];
+      const completed = job.status === "COMPLETED";
+      const out = rows.map((r) => {
+        const loss = Dec.parse(r.issued_qty).sub(Dec.parse(r.returned_qty)).sub(Dec.parse(r.consumed_qty));
+        const lossValue = Dec.parse(r.issued_value).sub(Dec.parse(r.returned_value)).sub(Dec.parse(r.consumed_value));
+        const row: Record<string, unknown> = {
+          component_code: r.component_code,
+          issued_qty: Dec.parse(r.issued_qty).toString(),
+          returned_qty: Dec.parse(r.returned_qty).toString(),
+          consumed_qty: Dec.parse(r.consumed_qty).toString(),
+          loss_qty: loss.toString(),
+          flagged: completed && loss.cmp(Dec.zero(3)) > 0,
+        };
+        if (withValue) row.loss_value = lossValue.toString();
+        return row;
+      });
+      return { status: 200, body: { job_card_id: jobId, job_status: job.status, completed, rows: out } };
+    },
+  },
+  {
+    // Point 8: the job's rejects and scrap by process, with the reason, quantity, operator and time.
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[0-9a-fA-F-]{36}\/reject-log$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT plant_id FROM job_card WHERE job_card_id = $1 AND company_id = $2`, [jobId, s.companyId])).rows[0];
+      const plants = await plantsAllowed(ctx.db, s);
+      if (!job || (plants !== null && !plants.includes(job.plant_id))) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const rows = (await ctx.db.query(
+        `SELECT pe.production_entry_id, o.code AS operation_code, o.name AS operation_name, pe.entry_type, pe.qty::text,
+                pe.reason_code AS reason, u.display_name AS operator, to_char(pe.entered_at, 'YYYY-MM-DD HH24:MI') AS entered_at
+           FROM production_entry pe
+           LEFT JOIN operation o ON o.operation_id = pe.operation_id
+           LEFT JOIN app_user u ON u.user_id = pe.operator_id
+          WHERE pe.job_card_id = $1 AND pe.entry_type IN ('REJECTED', 'SCRAP')
+          ORDER BY pe.entered_at, pe.production_entry_id`, [jobId])).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    // Point 7: job-order (sub-contract) material by process: issued to the vendor, used, returned unused, still at the vendor.
+    method: "GET",
+    pattern: /^\/api\/v1\/job-cards\/[0-9a-fA-F-]{36}\/job-order-materials$/,
+    handler: async (ctx, path) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const jobId = requireUuid(path.split("/")[4], "job card id");
+      const job = (await ctx.db.query(`SELECT plant_id FROM job_card WHERE job_card_id = $1 AND company_id = $2`, [jobId, s.companyId])).rows[0];
+      const plants = await plantsAllowed(ctx.db, s);
+      if (!job || (plants !== null && !plants.includes(job.plant_id))) throw new HttpError(404, "NOT_FOUND", "job card not found");
+      const rows = (await ctx.db.query(
+        `SELECT jo.seq_no, o.code AS operation_code, i.code AS component_code,
+                m.vendor_issued_qty::text, m.consumed_qty::text, m.vendor_returned_qty::text,
+                (m.vendor_issued_qty - m.vendor_returned_qty - m.consumed_qty)::text AS at_vendor_qty,
+                m.vendor_issued_value::numeric(18,2)::text AS vendor_issued_value,
+                jo.good_qty::text AS good_qty_from_vendor
+           FROM job_card_material m
+           JOIN operation o ON o.operation_id = m.operation_id
+           JOIN job_card_operation jo ON jo.job_card_id = m.job_card_id AND jo.operation_id = m.operation_id
+           JOIN item i ON i.item_id = m.component_item_id
+          WHERE m.job_card_id = $1 AND op_is_subcontract(m.operation_id)
+          ORDER BY jo.seq_no, i.code`, [jobId])).rows;
+      const withValue = await can(ctx.db, s, "JOB_COST.VIEW");
+      return { status: 200, body: rows.map((r: Record<string, unknown>) => (withValue ? r : { ...r, vendor_issued_value: null })) };
+    },
+  },
+  {
+    // Point 20: material loss across jobs. One row per job; a loss is flagged only on a completed job.
+    method: "GET",
+    pattern: /^\/api\/v1\/reports\/material-loss$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "PRODUCTION.VIEW");
+      const withValue = await can(ctx.db, s, "JOB_COST.VIEW");
+      const jobs = (await ctx.db.query(
+        `SELECT j.job_card_id, j.doc_number, j.status, i.code AS item_code,
+                COALESCE(SUM(m.issued_qty), 0)::text AS issued_qty,
+                COALESCE(SUM(m.returned_qty), 0)::text AS returned_qty,
+                COALESCE(SUM(m.consumed_qty), 0)::text AS consumed_qty,
+                COALESCE(SUM(m.issued_qty - m.returned_qty - m.consumed_qty), 0)::text AS loss_qty,
+                COALESCE(SUM(m.issued_value - m.returned_value - m.consumed_value), 0)::text AS loss_value,
+                COUNT(*) FILTER (WHERE m.issued_qty - m.returned_qty - m.consumed_qty > 0)::int AS components_with_loss
+           FROM job_card j
+           JOIN production_order po ON po.production_order_id = j.production_order_id
+           JOIN item i ON i.item_id = po.item_id
+           LEFT JOIN job_card_material m ON m.job_card_id = j.job_card_id
+          WHERE j.company_id = $1
+          GROUP BY j.job_card_id, j.doc_number, j.status, i.code
+          ORDER BY j.doc_number`, [s.companyId])).rows as Record<string, string | number>[];
+      const out = jobs.map((r) => {
+        const completed = r.status === "COMPLETED";
+        const loss = Dec.parse(String(r.loss_qty));
+        const row: Record<string, unknown> = {
+          job_card_id: r.job_card_id, doc_number: r.doc_number, item_code: r.item_code, status: r.status,
+          issued_qty: Dec.parse(String(r.issued_qty)).toString(), returned_qty: Dec.parse(String(r.returned_qty)).toString(),
+          consumed_qty: Dec.parse(String(r.consumed_qty)).toString(), loss_qty: loss.toString(),
+          components_with_loss: r.components_with_loss, flagged: completed && loss.cmp(Dec.zero(3)) > 0,
+        };
+        if (withValue) row.loss_value = Dec.parse(String(r.loss_value)).toString();
+        return row;
+      });
+      return { status: 200, body: out };
     },
   },
   {
@@ -3320,8 +3800,14 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       const finished = (await ctx.db.query(
         `SELECT COALESCE(SUM(value_amount),0)::text AS v FROM stock_ledger
           WHERE source_doc_type='JOB_CARD_OUTPUT' AND source_doc_id=$1 AND movement_type='RECEIPT_FG'`, [jobId])).rows[0].v;
+      // Point 15: job work. Material sent to vendors for sub-contract processes, and the part still at the vendor.
+      const jobWork = (await ctx.db.query(
+        `SELECT COALESCE(SUM(vendor_issued_value),0)::text AS issued,
+                COALESCE(SUM(CASE WHEN op_is_subcontract(operation_id) THEN vendor_issued_value - vendor_returned_value - consumed_value ELSE 0 END),0)::text AS at_vendor
+           FROM job_card_material WHERE job_card_id=$1`, [jobId])).rows[0];
       return { status: 200, body: { job_card_id: jobId, material_issued: cost.issued, material_returned: cost.returned,
-        material_consumed: cost.consumed, material_at_shop_floor: cost.at_shop_floor, finished_goods_value: finished } };
+        material_consumed: cost.consumed, material_at_shop_floor: cost.at_shop_floor, finished_goods_value: finished,
+        job_work_material_issued: jobWork.issued, job_work_material_at_vendor: jobWork.at_vendor } };
     },
   },
   // Stage 5C: job cost report across jobs. Same figures as /job-cards/{id}/cost, one row per job.
@@ -3343,7 +3829,10 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
                 COALESCE((SELECT SUM(m.consumed_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_consumed,
                 COALESCE((SELECT SUM(m.issued_value - m.returned_value - m.consumed_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS material_at_shop_floor,
                 COALESCE((SELECT SUM(l.value_amount) FROM stock_ledger l
-                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::numeric(18,2)::text AS finished_goods_value
+                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::numeric(18,2)::text AS finished_goods_value,
+                COALESCE((SELECT SUM(m.vendor_issued_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS job_work_material_issued,
+                COALESCE((SELECT SUM(m.vendor_issued_value - m.vendor_returned_value - m.consumed_value) FROM job_card_material m
+                           WHERE m.job_card_id=j.job_card_id AND op_is_subcontract(m.operation_id)), 0)::numeric(18,2)::text AS job_work_material_at_vendor
            FROM job_card j
            JOIN production_order po ON po.production_order_id = j.production_order_id
            JOIN item i ON i.item_id = po.item_id
@@ -3353,8 +3842,57 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       // material_cost_per_finished_unit = material consumed / finished quantity; blank until something is finished.
       if (await can(ctx.db, s, "JOB_COST.VIEW")) return { status: 200, body: rows };
       // Without the cost right the report shows jobs and quantities only.
-      const COST_FIELDS = ["material_issued", "material_returned", "material_consumed", "material_at_shop_floor", "finished_goods_value", "material_cost_per_finished_unit"];
+      const COST_FIELDS = ["material_issued", "material_returned", "material_consumed", "material_at_shop_floor", "finished_goods_value", "material_cost_per_finished_unit", "job_work_material_issued", "job_work_material_at_vendor"];
       return { status: 200, body: rows.map((r: Record<string, unknown>) => Object.fromEntries(Object.entries(r).filter(([k]) => !COST_FIELDS.includes(k)))) };
+    },
+  },
+  {
+    // Point 17: owner report of cost and time per finished or semi-finished item, over its jobs. Owner and admin only.
+    method: "GET",
+    pattern: /^\/api\/v1\/reports\/item-cost-time$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "JOB_COST.VIEW");
+      const jobs = (await ctx.db.query(
+        `SELECT j.job_card_id, i.item_id, i.code AS item_code, i.description AS item_description, ic.item_class,
+                COALESCE((SELECT SUM(l.qty_in) FROM stock_ledger l
+                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::text AS finished_qty,
+                COALESCE((SELECT SUM(m.consumed_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::text AS material_consumed,
+                COALESCE((SELECT SUM(l.value_amount) FROM stock_ledger l
+                           WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::text AS finished_value
+           FROM job_card j
+           JOIN production_order po ON po.production_order_id = j.production_order_id
+           JOIN item i ON i.item_id = po.item_id
+           JOIN item_category ic ON ic.category_id = i.category_id
+          WHERE j.company_id = $1 AND ic.item_class IN ('FINISHED', 'SEMI_FINISHED')`,
+        [s.companyId])).rows as { job_card_id: string; item_id: string; item_code: string; item_description: string; item_class: string;
+          finished_qty: string; material_consumed: string; finished_value: string }[];
+      const now = new Date();
+      const byItem = new Map<string, { code: string; description: string; item_class: string; jobs: number; finished: number;
+        materialCost: number; finishedValue: number; minutes: number }>();
+      for (const j of jobs) {
+        const times = await jobOperationTimes(ctx.db, s.companyId, j.job_card_id, now);
+        const row = byItem.get(j.item_id) ?? { code: j.item_code, description: j.item_description, item_class: j.item_class,
+          jobs: 0, finished: 0, materialCost: 0, finishedValue: 0, minutes: 0 };
+        row.jobs += 1;
+        row.finished += Number(j.finished_qty);
+        row.materialCost += Number(j.material_consumed);
+        row.finishedValue += Number(j.finished_value);
+        row.minutes += Number(times.job_active_minutes);
+        byItem.set(j.item_id, row);
+      }
+      const body = [...byItem.values()].sort((a, b) => a.code.localeCompare(b.code)).map((r) => ({
+        item_code: r.code,
+        item_description: r.description,
+        item_class: r.item_class,
+        jobs: r.jobs,
+        finished_qty: r.finished.toFixed(3),
+        material_consumed_value: r.materialCost.toFixed(2),
+        finished_goods_value: r.finishedValue.toFixed(2),
+        material_cost_per_unit: r.finished > 0 ? (r.materialCost / r.finished).toFixed(2) : null,
+        active_minutes_total: r.minutes.toFixed(1),
+        active_minutes_per_unit: r.finished > 0 ? (r.minutes / r.finished).toFixed(2) : null,
+      }));
+      return { status: 200, body };
     },
   },
   {
@@ -3430,13 +3968,21 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         const deliveryState = typeof b.delivery_state_code === "string" && /^\d{2}$/.test(b.delivery_state_code)
           ? b.delivery_state_code
           : (await c.query(`SELECT state_code FROM customer WHERE customer_id = $1`, [customer])).rows[0].state_code as string;
+        // Client rule: a customer PO number is mandatory on every sales order.
+        if (typeof b.customer_po_no !== "string" || b.customer_po_no.trim() === "") {
+          throw new HttpError(400, "VALIDATION", "the customer PO number is required on a sales order");
+        }
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'SO', NULL) AS n`, [s.companyId, plant, fy])).rows[0].n as string;
+        // Point 3: bill-to and ship-to must be addresses of this customer. If not given, the customer's default of that kind is used.
+        const billTo = await pickCustomerAddress(c, customer, "BILL_TO", b.bill_to_address_id);
+        const shipTo = await pickCustomerAddress(c, customer, "SHIP_TO", b.ship_to_address_id);
         const order = (await c.query(
           `INSERT INTO sales_order (company_id, plant_id, fy_id, doc_number, doc_date, order_type, customer_id,
-                                    customer_po_no, status, total_value, created_by, updated_by, delivery_state_code)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT',$9,$10,$10,$11) RETURNING sales_order_id`,
+                                    customer_po_no, status, total_value, created_by, updated_by, delivery_state_code,
+                                    bill_to_address_id, ship_to_address_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT',$9,$10,$10,$11,$12,$13) RETURNING sales_order_id`,
           [s.companyId, plant, fy, docNo, b.doc_date, orderType, customer,
-            typeof b.customer_po_no === "string" ? b.customer_po_no : null, total.toString(), s.userId, deliveryState],
+            String(b.customer_po_no).trim(), total.toString(), s.userId, deliveryState, billTo, shipTo],
         )).rows[0].sales_order_id as string;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
@@ -3639,6 +4185,26 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
       return { status: 200, body: { ...head, next_step: salesNextStep(head.status), lines } };
     },
   },
+  // Point 12: delivery challans and invoices already posted against one sales order, for reprinting.
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/sales-orders\/[0-9a-fA-F-]{36}\/dispatch-documents$/,
+    handler: async (ctx, path) => {
+      const id = requireUuid(path.split("/")[4], "sales order id");
+      const s = await requirePermission(ctx, "SALES_ORDER.VIEW");
+      const plants = await plantsAllowed(ctx.db, s);
+      const so = (await ctx.db.query(
+        `SELECT plant_id FROM sales_order WHERE sales_order_id = $1 AND company_id = $2`, [id, s.companyId])).rows[0];
+      if (!so || (plants !== null && !plants.includes(so.plant_id))) throw new HttpError(404, "NOT_FOUND", "no sales order with that number");
+      const challans = (await ctx.db.query(
+        `SELECT delivery_challan_id AS id, doc_number, doc_date::text FROM delivery_challan
+          WHERE sales_order_id = $1 AND company_id = $2 ORDER BY doc_date, doc_number`, [id, s.companyId])).rows;
+      const invoices = (await ctx.db.query(
+        `SELECT sales_invoice_id AS id, doc_number, doc_date::text, status FROM sales_invoice
+          WHERE sales_order_id = $1 AND company_id = $2 ORDER BY doc_date, doc_number`, [id, s.companyId])).rows;
+      return { status: 200, body: { challans, invoices } };
+    },
+  },
   // Stage 2B: short-close an approved order before it is complete. A reason is required and is kept on the order.
   {
     method: "POST",
@@ -3740,11 +4306,25 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
       }
       const lines = b.lines.map((r, i) => {
         const l = bodyObject(r);
+        const lot = l.lot_no === undefined || l.lot_no === null || String(l.lot_no).trim() === "" ? null : String(l.lot_no).trim();
+        if (lot !== null && lot.length > 40) throw new HttpError(400, "VALIDATION", `lines[${i + 1}].lot_no is longer than 40 characters`);
         return {
           sol: requireUuid(l.sales_order_line_id, `lines[${i + 1}].sales_order_line_id`),
           qty: requireQty(l.qty, `lines[${i + 1}].qty`),
+          lot,
         };
       });
+      // Point 12: packing and freight on the dispatch (optional).
+      const packagesCount = b.packages_count === undefined || b.packages_count === null || b.packages_count === "" ? null : Number(b.packages_count);
+      if (packagesCount !== null && (!Number.isInteger(packagesCount) || packagesCount < 0 || packagesCount > 99999)) {
+        throw new HttpError(400, "VALIDATION", "packages must be a whole number, 0 or more");
+      }
+      const packageType = b.package_type === undefined || b.package_type === null || b.package_type === "" ? null : String(b.package_type);
+      if (packageType !== null && !["BOX", "CRATE", "CONTROL", "OTHER"].includes(packageType)) {
+        throw new HttpError(400, "VALIDATION", "package type must be BOX, CRATE, CONTROL or OTHER");
+      }
+      const freight = b.freight_amount === undefined || b.freight_amount === null || b.freight_amount === "" ? "0" : String(b.freight_amount);
+      if (!/^\d+(\.\d{1,2})?$/.test(freight)) throw new HttpError(400, "VALIDATION", "freight must be an amount with up to 2 decimals");
       if (new Set(lines.map((l) => l.sol)).size !== lines.length) {
         throw new HttpError(400, "VALIDATION", "the same order line appears twice in this dispatch");
       }
@@ -3827,17 +4407,18 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         const totalCost = costs.reduce((acc, x) => acc.add(Dec.parse(x.value)), Dec.zero(MONEY_SCALE));
         await c.query(
           `INSERT INTO delivery_challan (delivery_challan_id, company_id, plant_id, fy_id, doc_number, doc_date, sales_order_id,
-                                         customer_id, warehouse_id, total_cost, posted_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-          [challanId, s.companyId, plant, fy, challanNo, b.doc_date, orderId, order.customer_id, warehouse, totalCost.toString(), s.userId],
+                                         customer_id, warehouse_id, total_cost, posted_by, packages_count, package_type, freight_amount)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+          [challanId, s.companyId, plant, fy, challanNo, b.doc_date, orderId, order.customer_id, warehouse, totalCost.toString(), s.userId,
+            packagesCount, packageType, freight],
         );
         for (let i = 0; i < planned.length; i++) {
           await c.query(
             `INSERT INTO delivery_challan_line (delivery_challan_line_id, company_id, delivery_challan_id, line_no, sales_order_line_id,
-                                                item_id, qty, unit_cost, cost_value)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+                                                item_id, qty, unit_cost, cost_value, lot_no)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
             [challanLineIds[i], s.companyId, challanId, i + 1, planned[i].sales_order_line_id, planned[i].item_id,
-              planned[i].qty, costs[i].unit, costs[i].value],
+              planned[i].qty, costs[i].unit, costs[i].value, lines.find((x) => x.sol === planned[i].sales_order_line_id)?.lot ?? null],
           );
         }
 
@@ -3858,11 +4439,13 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         await c.query(
           `INSERT INTO sales_invoice (sales_invoice_id, company_id, plant_id, fy_id, doc_number, doc_date, customer_id, status,
                                       taxable_value, tax_value, other_charges, rounding_off, net_value, posted_at, sales_order_id,
-                                      delivery_challan_id, cgst, sgst, igst, place_of_supply, created_by, updated_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'POSTED',$8,$9,0,$10,$11,now(),$12,$13,$14,$15,$16,$17,$18,$18)`,
+                                      delivery_challan_id, cgst, sgst, igst, place_of_supply, created_by, updated_by,
+                                      packages_count, package_type, freight_amount)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'POSTED',$8,$9,0,$10,$11,now(),$12,$13,$14,$15,$16,$17,$18,$18,$19,$20,$21)`,
           [invoiceId, s.companyId, plant, fy, invoiceNo, b.doc_date, order.customer_id,
             totals.taxable.toString(), totals.tax.toString(), totals.roundingOff.toString(), totals.net.toString(),
-            orderId, challanId, cgst.toString(), sgst.toString(), igst.toString(), placeOfSupply, s.userId],
+            orderId, challanId, cgst.toString(), sgst.toString(), igst.toString(), placeOfSupply, s.userId,
+            packagesCount, packageType, freight],
         );
         for (let i = 0; i < planned.length; i++) {
           const t = totals.lines[i];
@@ -3929,9 +4512,13 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
       const head = (await ctx.db.query(
         `SELECT si.sales_invoice_id, si.plant_id, si.doc_number, si.doc_date, si.status, si.place_of_supply, si.taxable_value::text,
                 si.cgst::text, si.sgst::text, si.igst::text, si.tax_value::text, si.rounding_off::text, si.net_value::text,
-                si.posted_at, c.code AS customer_code, c.name AS customer_name, so.doc_number AS order_number,
-                dc.doc_number AS challan_number
+                si.posted_at, c.code AS customer_code, c.name AS customer_name, c.gstin AS customer_gstin,
+                so.doc_number AS order_number, dc.doc_number AS challan_number,
+                co.name AS company_name, co.gstin AS company_gstin,
+                p.name AS plant_name, p.address AS plant_address
            FROM sales_invoice si
+           JOIN company co ON co.company_id = si.company_id
+           JOIN plant p ON p.plant_id = si.plant_id
            JOIN customer c ON c.customer_id = si.customer_id
            LEFT JOIN sales_order so ON so.sales_order_id = si.sales_order_id
            LEFT JOIN delivery_challan dc ON dc.delivery_challan_id = si.delivery_challan_id
@@ -4338,12 +4925,30 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         }
         const receiptId = randomUUID();
         const lineIds = lines.map(() => randomUUID());
+        // Point 11: each line goes to the store of its material category: FINISHED to the FG store,
+        // SEMI_FINISHED to the semi-FG store (WIP), everything else to the raw store. If the plant has no such store,
+        // the receipt's own warehouse is used.
+        const classes = (await c.query(
+          `SELECT i.item_id, ic.item_class FROM item i JOIN item_category ic ON ic.category_id = i.category_id
+           WHERE i.item_id = ANY($1::uuid[])`,
+          [lines.map((l) => l.item_id)],
+        )).rows as { item_id: string; item_class: string }[];
+        const classOf = new Map(classes.map((r) => [r.item_id, r.item_class]));
+        const storeKind = (cls: string | undefined) => (cls === "FINISHED" ? "FINISHED" : cls === "SEMI_FINISHED" ? "WIP" : "RAW");
+        const storesByKind = new Map<string, string>();
+        for (const w of (await c.query(
+          `SELECT warehouse_id, kind FROM warehouse WHERE company_id = $1 AND plant_id = $2 AND is_active ORDER BY code`,
+          [s.companyId, plant],
+        )).rows as { warehouse_id: string; kind: string }[]) {
+          if (!storesByKind.has(w.kind)) storesByKind.set(w.kind, w.warehouse_id);
+        }
+        const lineWarehouses = lines.map((l) => storesByKind.get(storeKind(classOf.get(l.item_id))) ?? warehouse);
         const values: string[] = [];
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           const ledgerId = (await c.query(
             `SELECT post_stock_movement($1,$2,$3,$4,'RECEIPT_RM',$5,'GOODS_RECEIPT',$6,$7,gen_random_uuid(),$8,$9,false,NULL)::text AS id`,
-            [s.companyId, plant, warehouse, l.item_id, l.qty, receiptId, lineIds[i], l.unit_rate, s.userId],
+            [s.companyId, plant, lineWarehouses[i], l.item_id, l.qty, receiptId, lineIds[i], l.unit_rate, s.userId],
           )).rows[0].id as string;
           values.push((await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string);
         }
@@ -4358,9 +4963,9 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           await c.query(
-            `INSERT INTO goods_receipt_line (goods_receipt_line_id, goods_receipt_id, line_no, item_id, qty, unit_rate, line_value, purchase_order_line_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [lineIds[i], receiptId, i + 1, l.item_id, l.qty, l.unit_rate, values[i], poLineIds[i]],
+            `INSERT INTO goods_receipt_line (goods_receipt_line_id, goods_receipt_id, line_no, item_id, qty, unit_rate, line_value, purchase_order_line_id, warehouse_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            [lineIds[i], receiptId, i + 1, l.item_id, l.qty, l.unit_rate, values[i], poLineIds[i], lineWarehouses[i]],
           );
         }
         for (const d of [...new Set(docs as string[])]) {
@@ -4397,9 +5002,9 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'GRR', NULL) AS n`, [s.companyId, head.plant_id, head.fy_id])).rows[0].n as string;
         const reversalId = randomUUID();
         const lines = (await c.query(
-          `SELECT goods_receipt_line_id, item_id, qty::text FROM goods_receipt_line WHERE goods_receipt_id = $1 ORDER BY line_no`,
-          [receiptId],
-        )).rows as { goods_receipt_line_id: string; item_id: string; qty: string }[];
+          `SELECT goods_receipt_line_id, item_id, qty::text, COALESCE(warehouse_id, $2::uuid) AS warehouse_id FROM goods_receipt_line WHERE goods_receipt_id = $1 ORDER BY line_no`,
+          [receiptId, head.warehouse_id],
+        )).rows as { goods_receipt_line_id: string; item_id: string; qty: string; warehouse_id: string }[];
 
         const posted: { line: string; ledger: number; value: string }[] = [];
         for (const l of lines) {
@@ -4411,7 +5016,7 @@ const goodsRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
           const reversalLine = randomUUID();
           const ledgerId = (await c.query(
             `SELECT post_layer_reversal($1,$2,$3,$4,$5,$6,$7,$8,gen_random_uuid(),$9)::text AS id`,
-            [s.companyId, head.plant_id, head.warehouse_id, l.item_id, l.qty, receiptLedger.ledger_id, reversalId, reversalLine, s.userId],
+            [s.companyId, head.plant_id, l.warehouse_id, l.item_id, l.qty, receiptLedger.ledger_id, reversalId, reversalLine, s.userId],
           )).rows[0].id as string;
           const value = (await c.query(`SELECT value_amount::text AS v FROM stock_ledger WHERE ledger_id = $1`, [ledgerId])).rows[0].v as string;
           posted.push({ line: reversalLine, ledger: Number(ledgerId), value });

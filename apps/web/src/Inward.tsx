@@ -1,4 +1,5 @@
 // Goods receipt (inward): supplier document checklist, then the receipt itself. Posting stock happens on save.
+import { LineGrid } from "./LineGrid";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, explain, money, newKey, type Item, type Supplier, type Warehouse } from "./api";
 import { DOC_LABELS, type RuleSet } from "./documents";
@@ -208,12 +209,12 @@ export function Inward() {
           </select>
           <small className="muted">Only approved orders from this supplier. Lines fill with what is still open.</small>
         </label>
-        <label>Raw material store
+        <label>Fallback store
           <select value={store} onChange={(e) => setStore(e.target.value)} required>
             <option value="">Choose a store</option>
             {storeChoices.map((w) => <option key={w.warehouse_id} value={w.warehouse_id}>{plantCode(w.plant_id)} · {w.code} – {w.name}</option>)}
           </select>
-          <small className="muted">Your plant's raw material store. Management sees every plant's stores.</small>
+          <small className="muted">Each line goes to its item's category store: raw material, semi-finished or finished. This store is used only when a line has no category store. Management sees every plant's stores.</small>
         </label>
         <label>Receipt date
           <input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
@@ -242,27 +243,31 @@ export function Inward() {
 
         <div className="full">
           <strong>Items received</strong>
-          <div className="table-scroll">
-          <table>
-            <thead><tr><th>Item</th><th className="num">Qty received</th><th className="num">Rate</th><th></th></tr></thead>
-            <tbody>
-              {lines.map((l, i) => (
-                <tr key={i}>
-                  <td>
-                    <select value={l.item_id} onChange={(e) => updateLine(i, { item_id: e.target.value })}>
-                      <option value="">Choose an item</option>
-                      {items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} – {it.description}</option>)}
-                    </select>
-                  </td>
-                  <td><input inputMode="decimal" className="num" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} /></td>
-                  <td><input inputMode="decimal" className="num" value={l.unit_rate} onChange={(e) => updateLine(i, { unit_rate: e.target.value })} /></td>
-                  <td>{lines.length > 1 && <button type="button" className="secondary" onClick={() => setLines(lines.filter((_, idx) => idx !== i))}>Remove</button>}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          </div>
-          <button type="button" className="secondary" onClick={() => setLines([...lines, emptyLine()])} disabled={lines.length >= 50}>Add line</button>
+          <LineGrid<Line>
+            rows={lines}
+            setRows={setLines}
+            blank={emptyLine}
+            addLabel="Add line"
+            addCount={[1, 5, 10]}
+            cols={[
+              { key: "item", head: "Item", width: "1.4fr", cell: (l, set) => (
+                <select value={l.item_id} onChange={(e) => set({ item_id: e.target.value })} aria-label="Item">
+                  <option value="">Choose an item</option>
+                  {items.map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
+                </select>) },
+              { key: "desc", head: "Description", width: "2fr", readOnly: true, cell: (l) => (
+                <span style={{ fontSize: 13, padding: "6px 8px", display: "block" }}>{items.find((it) => it.item_id === l.item_id)?.description ?? ""}</span>) },
+              { key: "qty", head: "Qty received", width: "0.9fr", cell: (l, set) => (
+                <input aria-label="Qty received" inputMode="decimal" value={l.qty} onChange={(e) => set({ qty: e.target.value })} />) },
+              { key: "rate", head: "Rate", width: "0.9fr", cell: (l, set) => (
+                <input aria-label="Rate" inputMode="decimal" value={l.unit_rate} onChange={(e) => set({ unit_rate: e.target.value })} />) },
+              { key: "amt", head: "Amount (preview)", width: "1fr", readOnly: true, cell: (l) => {
+                const q = Number(l.qty), r = Number(l.unit_rate);
+                const ok = l.qty.trim() !== "" && l.unit_rate.trim() !== "" && Number.isFinite(q) && Number.isFinite(r);
+                return <span>{ok ? (q * r).toFixed(2) : ""}</span>; } },
+            ]}
+          />
+          <p className="muted" style={{ fontSize: 12 }}>The receipt value is calculated when it is saved.</p>
         </div>
 
         {error && <p className="error full" role="alert">{error}</p>}

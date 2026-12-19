@@ -1,20 +1,16 @@
-import { useEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
-// A dialog that sits over the page. New records open in one, so the list stays in view behind it.
+// A full-screen entry screen (point 2: SAP-style). The header stays at the top; the form scrolls under it.
+// It closes only with the X: clicks outside and the Escape key do not close it, so typed entries are not lost.
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop">
       <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">
           <h2>{title}</h2>
-          <button type="button" className="link" onClick={onClose}>Close</button>
+          <button type="button" className="link" onClick={onClose} aria-label="Close" title="Close">×</button>
         </div>
-        {children}
+        <div className="modal-body">{children}</div>
       </div>
     </div>
   );

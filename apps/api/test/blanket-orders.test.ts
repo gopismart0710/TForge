@@ -57,7 +57,7 @@ after(async () => {
 });
 
 const orderBody = (lines: unknown[], type = "BLANKET") => ({
-  customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-18", order_type: type, lines,
+  customer_po_no: "TEST-PO-1", customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-18", order_type: type, lines,
 });
 
 test("a blanket order starts with confirmed rates and no quantity", async () => {

@@ -35,7 +35,7 @@ async function call(method: string, path: string, body?: unknown) {
 }
 
 const order = (customer: string, extra: Record<string, unknown> = {}, qty = "10", rate = "100", tax = "18") =>
-  call("POST", "/sales-orders", {
+  call("POST", "/sales-orders", { customer_po_no: "TEST-PO-1",
     customer_id: customer, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-12", order_type: "REGULAR",
     lines: [{ item_id: itemId, uom_id: uomId, qty, rate, discount_pct: "0", tax_rate_pct: tax }],
     ...extra,

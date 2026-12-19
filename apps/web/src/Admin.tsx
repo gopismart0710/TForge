@@ -46,13 +46,8 @@ const ADMIN_TABS: [AdminTab, string][] = [
   ["reasons", "Short-output reasons"],
 ];
 
+// Point 9: only the approvals the system enforces are shown, so the grant grid lists only what is used.
 const APPROVAL_LABELS: [string, string][] = [
-  ["PURCHASE_ORDER", "Purchase order"],
-  ["BOM", "BOM"],
-  ["INVOICE", "Invoice"],
-  ["INVOICE_RETURN", "Invoice return"],
-  ["VENDOR_ISSUE", "Vendor material issue"],
-  ["CREDIT_OVERRIDE", "Credit limit override"],
   ["STOCK_ADJUSTMENT", "Stock adjustment"],
   ["STOCK_TRANSFER", "Stock transfer"],
   ["STOCK_COUNT", "Stock count"],
@@ -446,6 +441,12 @@ export function Admin() {
 }
 
 interface MatrixRow { section: string; enabled: boolean; threshold_value: string; levels: number }
+// Point 9: which menu each matrix section belongs to, so the matrix can be read by menu.
+const SECTION_MENU: Record<string, string> = {
+  STOCK_ADJUSTMENT: "Store", STOCK_TRANSFER: "Store", STOCK_COUNT: "Store",
+  MATERIAL_REQUEST: "Production", PRODUCTION_ORDER: "Production",
+};
+const MENU_ORDER = ["Store", "Production"];
 const SECTION_NAMES: Record<string, string> = {
   STOCK_ADJUSTMENT: "Stock adjustments",
   STOCK_TRANSFER: "Stock transfers (approval step)",
@@ -485,10 +486,11 @@ function ApprovalMatrix() {
       </p>
       {message && <p className={message.kind === "error" ? "error" : "ok"}>{message.text}</p>}
       <table>
-        <thead><tr><th>Section</th><th>On</th><th>Threshold (₹)</th><th>Approvers needed</th><th></th></tr></thead>
+        <thead><tr><th>Menu</th><th>Section</th><th>On</th><th>Threshold (₹)</th><th>Approvers needed</th><th></th></tr></thead>
         <tbody>
-          {rows.map((r) => (
+          {[...rows].sort((a, b) => MENU_ORDER.indexOf(SECTION_MENU[a.section] ?? "") - MENU_ORDER.indexOf(SECTION_MENU[b.section] ?? "")).map((r) => (
             <tr key={r.section}>
+              <td>{SECTION_MENU[r.section] ?? ""}</td>
               <td>{SECTION_NAMES[r.section] ?? r.section}</td>
               <td><input type="checkbox" checked={r.enabled} onChange={(e) => edit(r.section, { enabled: e.target.checked })} /></td>
               <td><input value={r.threshold_value} onChange={(e) => edit(r.section, { threshold_value: e.target.value })} inputMode="decimal" /></td>

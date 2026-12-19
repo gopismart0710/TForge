@@ -97,7 +97,7 @@ after(async () => {
 });
 
 const orderBody = () => ({
-  customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-12", order_type: "REGULAR",
+  customer_po_no: "TEST-PO-1", customer_id: customerId, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-12", order_type: "REGULAR",
   lines: [{ item_id: itemId, uom_id: uomId, qty: "10", rate: "100", discount_pct: "0", tax_rate_pct: "18" }],
 });
 

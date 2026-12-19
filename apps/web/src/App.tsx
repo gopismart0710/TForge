@@ -8,6 +8,8 @@ import { MaterialIssue } from "./MaterialIssue";
 import { ProductionOrders } from "./ProductionOrders";
 import { StockMoves } from "./StockMoves";
 import { JobCost } from "./JobCost";
+import { ItemCostTime } from "./ItemCostTime";
+import { TallyExport } from "./TallyExport";
 import { OwnerDashboard } from "./OwnerDashboard";
 import { Masters, MASTER_TABS } from "./Masters";
 import { Admin } from "./Admin";
@@ -16,7 +18,7 @@ import { Inward } from "./Inward";
 import { PurchaseOrders } from "./PurchaseOrders";
 import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
-type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "material-issue" | "prod-orders" | "job-cost" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
+type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "material-issue" | "prod-orders" | "job-cost" | "item-cost-time" | "tally-export" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
@@ -76,11 +78,10 @@ export function App() {
       { label: "Production orders", screen: "prod-orders" },
       { label: "Routed processes", screen: "jobs" },
       { label: "Job cost report", screen: "job-cost" },
+      { label: "Cost and time by item", screen: "item-cost-time" },
       { label: "BOMs", screen: "boms" },
     ] },
-    { name: "HR and payroll", items: [{ label: "Coming soon", soon: true }] },
-    { name: "Accounts", items: [{ label: "Coming soon", soon: true }] },
-    { name: "Reports", items: [{ label: "Coming soon", soon: true }] },
+    { name: "Reports", items: [{ label: "Tally export", screen: "tally-export" }, { label: "Coming soon", soon: true }] },
     { name: "Utilities", items: [{ label: "Admin", screen: "admin" }] },
   ];
 
@@ -146,7 +147,7 @@ export function App() {
       </aside>
       <main>
         {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "material-issue" ? <MaterialIssue /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
+          : screen === "jobs" ? <Jobs /> : screen === "material-issue" ? <MaterialIssue /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "item-cost-time" ? <ItemCostTime /> : screen === "tally-export" ? <TallyExport /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
           : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
           : <Boms />}
       </main>

@@ -140,7 +140,7 @@ test("production: plan -> cut the job card -> release -> issue materials -> prod
 
 test("the walkthrough: order (same state) -> approve -> dispatch -> sales invoice", async () => {
   // 1. The sales clerk creates the order: 5 valves at 1500 each, GST 18% (same state, so CGST and SGST).
-  const order = await call("POST", "/sales-orders", tokens.sales, {
+  const order = await call("POST", "/sales-orders", tokens.sales, { customer_po_no: "TEST-PO-1", 
     customer_id: cbe, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-16", customer_po_no: "PO-CBE-001",
     lines: [{ item_id: hv, uom_id: (await db.query(`SELECT base_uom_id AS uom_id FROM item WHERE item_id = $1`, [hv])).rows[0].uom_id, qty: "5", rate: "1500", discount_pct: "0", tax_rate_pct: "18" }],
   });
@@ -179,7 +179,7 @@ test("the walkthrough: order (same state) -> approve -> dispatch -> sales invoic
 
 test("the other-state customer gets IGST, not CGST and SGST", async () => {
   const uom = (await db.query(`SELECT base_uom_id AS uom_id FROM item WHERE item_id = $1`, [gb])).rows[0].uom_id;
-  const order = await call("POST", "/sales-orders", tokens.sales, {
+  const order = await call("POST", "/sales-orders", tokens.sales, { customer_po_no: "TEST-PO-1", 
     customer_id: blr, plant_id: plantId, fy_id: fyId, doc_date: "2026-12-16", delivery_state_code: "29",
     lines: [{ item_id: gb, uom_id: uom, qty: "2", rate: "2500", discount_pct: "0", tax_rate_pct: "18" }],
   });

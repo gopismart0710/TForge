@@ -230,3 +230,56 @@ test("an unknown action is refused with 400 VALIDATION", async () => {
   assert.equal(r.status, 400);
   assert.equal(r.body.code, "VALIDATION");
 });
+
+test("the job's time per process is listed in sequence, with a job total", async () => {
+  const r = await call("GET", `/job-cards/${job}/operation-times`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.operations.map((o: { operation_code: string }) => o.operation_code), ["CUT", "ASM"]);
+  assert.match(r.body.job_active_minutes, /^\d+\.\d$/);
+});
+
+test("the job's material against the BOM is listed by process, with a limit of 5 percent", async () => {
+  const r = await call("GET", `/job-cards/${job}/material-variance`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.limit_pct, 5);
+  assert.ok(r.body.rows.length >= 1);
+  for (const row of r.body.rows) assert.equal(typeof row.flagged, "boolean");
+});
+
+test("the job's material usage and loss is listed; a gap is flagged only on a completed job", async () => {
+  const r = await call("GET", `/job-cards/${job}/material-loss`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.completed, r.body.job_status === "COMPLETED");
+  assert.ok(r.body.rows.length >= 1);
+  for (const row of r.body.rows) {
+    const gap = Number(row.loss_qty) > 0;
+    assert.equal(row.flagged, r.body.completed && gap);
+    assert.equal(row.loss_value, undefined, "the value is hidden without the job cost right");
+    assert.match(row.loss_qty, /^-?\d+(\.\d+)?$/);
+  }
+});
+
+test("the reject log lists each reject or scrap with its process, quantity and reason", async () => {
+  const r = await call("GET", `/job-cards/${job}/reject-log`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.ok(Array.isArray(r.body));
+  for (const row of r.body) {
+    assert.ok(["REJECTED", "SCRAP"].includes(row.entry_type));
+    assert.ok(row.reason && row.reason.length >= 2, "every reject has a reason");
+  }
+});
+
+test("job-order material is listed by process only for sub-contract processes (none on this in-house job)", async () => {
+  const r = await call("GET", `/job-cards/${job}/job-order-materials`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body, []);
+});
+
+test("the material loss report lists each job; a loss is flagged only when the job is completed", async () => {
+  const r = await call("GET", `/reports/material-loss`, viewerToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const mine = r.body.find((x: { job_card_id: string }) => x.job_card_id === job);
+  assert.ok(mine, "this job is listed");
+  assert.equal(mine.flagged, mine.status === "COMPLETED" && Number(mine.loss_qty) > 0);
+  assert.equal(mine.loss_value, undefined, "value hidden without the job cost right");
+});

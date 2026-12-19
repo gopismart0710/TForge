@@ -89,10 +89,13 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 button.secondary { background: #5b6b7a; }
 .actions button { margin-left: 6px; }
 
-.modal-backdrop { position: fixed; inset: 0; background: rgba(15, 59, 87, 0.45); display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; overflow: auto; z-index: 100; }
-.modal { background: #fff; border-radius: 8px; width: 100%; max-width: 760px; padding: 16px 20px 20px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); }
-.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-.modal-head h2 { margin: 0; }
+/* Point 2: entry screens open full screen, SAP/Oracle style: a fixed title bar, the form scrolls beneath it. */
+.modal-backdrop { position: fixed; inset: 0; background: #f3f6f9; display: block; padding: 0; overflow: hidden; z-index: 100; }
+.modal { background: #fff; width: 100%; height: 100vh; max-width: none; border-radius: 0; padding: 0; box-shadow: none; display: flex; flex-direction: column; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 20px; background: #0f3b57; color: #fff; flex: 0 0 auto; }
+.modal-head h2 { margin: 0; font-size: 17px; color: #fff; }
+.modal-head .link { color: #fff; font-size: 22px; line-height: 1; padding: 0 6px; }
+.modal-body { padding: 16px 20px 24px; overflow: auto; flex: 1 1 auto; }
 
 .side-sub { text-align: left; background: transparent; color: #aab4c8; border: 0; padding: 7px 10px 7px 26px; border-radius: 6px; cursor: pointer; font-size: 14px; }
 .side-sub.active { background: #2b5cb8; color: #fff; }
@@ -122,3 +125,31 @@ table input, table select { width: 100%; min-width: 0; box-sizing: border-box; }
 .section-head h3 { margin: 0; }
 .check-row { display: flex; align-items: center; gap: 8px; }
 .check-row input { width: auto; }
+
+/* Excel-style line grid (point 14) */
+.line-grid { overflow-x: auto; border: 1px solid #c9d3de; border-radius: 4px; }
+.line-grid-head, .line-grid-row { display: grid; gap: 0; align-items: stretch; min-width: 760px; }
+.line-grid-head { background: #eef3f8; font-size: 12px; font-weight: 600; color: #34465a; border-bottom: 1px solid #c9d3de; }
+.line-grid-head > span { padding: 6px 8px; border-right: 1px solid #d5dde6; }
+.line-grid-row { border-bottom: 1px solid #e3e9ef; }
+.line-grid-row > div, .line-grid-no { border-right: 1px solid #e3e9ef; min-width: 0; }
+.line-grid-no { padding: 6px 8px; font-size: 12px; color: #5b6b7c; background: #f7f9fb; text-align: center; }
+.line-grid-row input, .line-grid-row select { width: 100%; box-sizing: border-box; border: 0; border-radius: 0; padding: 6px 8px; font: inherit; background: transparent; }
+.line-grid-row input:focus, .line-grid-row select:focus { outline: 2px solid #0a7ea4; outline-offset: -2px; background: #fff; }
+.line-grid-ro { padding: 6px 8px; font-size: 13px; text-align: right; background: #f7f9fb; }
+.line-grid-del { border: 0; background: transparent; color: #8a2b2b; cursor: pointer; font-size: 16px; }
+.line-grid-add { display: flex; gap: 8px; padding: 8px; background: #fbfcfd; }
+
+/* Printed delivery challan (point 12): only the challan sheet prints. */
+.print-sheet { padding: 12px; color: #000; background: #fff; font-size: 13px; }
+.print-head { display: flex; justify-content: space-between; gap: 16px; border-bottom: 1px solid #000; padding-bottom: 8px; margin-bottom: 8px; }
+.print-block { margin-bottom: 10px; }
+.print-table { width: 100%; border-collapse: collapse; }
+.print-table th, .print-table td { border: 1px solid #000; padding: 4px 6px; }
+.print-foot { display: flex; justify-content: space-between; margin-top: 10px; }
+@media print {
+  body * { visibility: hidden; }
+  .print-sheet, .print-sheet * { visibility: visible; }
+  .print-sheet { position: absolute; left: 0; top: 0; width: 100%; }
+  .no-print { display: none !important; }
+}
