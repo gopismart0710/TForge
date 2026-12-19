@@ -70,3 +70,29 @@
 - API: 388 tests pass, 0 fail (test database).
 - Web: typecheck and build pass. No screen has been checked in a browser yet.
 - Nothing committed or pushed. Migrations 060 to 063 are on the test database only. The live server has migrations 057 to 059 only.
+
+## Finishing pass (19 Dec, after the push of d7507f2)
+
+- Point 2: the main screen area now uses the full width of the window (it was capped at 980 px). Dialogs were already full screen.
+- Point 4: a finished-goods item must have a drawing number, enforced on create and on any change to the item (tests: item-master-fields, 4 pass). Raw and other items are not affected.
+- Point 13: the sales order form shows a subtotal, GST and total as a preview. The saved order and the invoice remain the source of the final figures, and the invoice shows the CGST/SGST/IGST split.
+- Point 14: the job card's material request is a line grid. One request can carry several items; each line becomes its own request in one save, and a batch with any refused line saves nothing (tests: material-requests, 14 pass).
+- Point 7: job-order material issue, return and the per-process table were already built; the sub-contract tests pass.
+
+Still open:
+- Point 6: moving the sub-contract flag from the process master to the BOM line is not done. It changes how about 20 database functions post stock and job cost, so it needs a design decision first (see the note in the last reply).
+
+Test status: API 390 pass, 0 fail. Web typecheck and build pass.
+Nothing new is committed or pushed since d7507f2. The live server is unchanged.
+
+## Point 6: job order at BOM level (19 Dec, after the decision)
+
+- The job-order (sub-contract) choice is now on each BOM line, so one process can be in-house in one BOM and a job order in another.
+- Every line of one process in one BOM must agree; a mixed setting is refused.
+- At release the job copies each process's choice from its BOM. The job's own choice is what stock and job cost use.
+- The old checkbox on the process master is removed from the screen. The database column stays, unused.
+- Migration 064 (not yet on the live server): adds the flag to BOM lines and to job processes, copies today's process-master choice across so existing jobs keep their behaviour, and redefines the nine routing functions to use the job's choice.
+- Tests: bom (new point 6 test), routing-subcontract (BOM-level flag and job-level copy). API 392 pass, 0 fail.
+
+Status: all 20 client points are built. Open for the client or your decision: the drawing-number rule is checked on finished items only; freight GST; Tally ledger names; 5% standard basis; sample-order production is a button, not automatic.
+Nothing new is committed or pushed since d7507f2. Migration 064 must be applied to the live server before the new code is deployed.

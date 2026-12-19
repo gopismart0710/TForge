@@ -631,7 +631,25 @@ export function SalesOrders() {
                     return <span>{ok ? (q * r * (1 - d / 100)).toFixed(2) : ""}</span>; } },
                 ]}
               />
-              <p className="muted" style={{ fontSize: 12 }}>Amounts shown are a preview. The saved order computes totals and tax itself.</p>
+              {(() => {
+                let sub = 0, tax = 0;
+                for (const l of lines) {
+                  const q = Number(l.qty), r = Number(l.rate), d = Number(l.discount_pct) || 0, g = Number(l.tax_rate_pct) || 0;
+                  if (!Number.isFinite(q) || !Number.isFinite(r) || l.qty.trim() === "" || l.rate.trim() === "") continue;
+                  const taxable = q * r * (1 - d / 100);
+                  sub += taxable; tax += taxable * g / 100;
+                }
+                return (
+                  <table className="totals-grid" style={{ width: "auto", marginLeft: "auto", marginTop: 8 }}>
+                    <tbody>
+                      <tr><td>Subtotal</td><td className="num">{sub.toFixed(2)}</td></tr>
+                      <tr><td>GST (split as CGST+SGST or IGST at invoice)</td><td className="num">{tax.toFixed(2)}</td></tr>
+                      <tr><td><strong>Total</strong></td><td className="num"><strong>{(sub + tax).toFixed(2)}</strong></td></tr>
+                    </tbody>
+                  </table>
+                );
+              })()}
+              <p className="muted" style={{ fontSize: 12 }}>Subtotal, GST and total are a preview. The saved order computes the final totals, and the invoice shows the CGST, SGST or IGST split.</p>
             </div>
             {error && <p className="error full" role="alert">{error}</p>}
             <div className="full actions"><button type="submit" disabled={busy || !customer}>Save as draft</button></div>

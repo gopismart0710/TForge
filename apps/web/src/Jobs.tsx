@@ -1,3 +1,4 @@
+import { LineGrid } from "./LineGrid";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, money, newKey, type Warehouse } from "./api";
 import { Modal } from "./Modal";
@@ -76,6 +77,7 @@ export function Jobs() {
   const [reqItem, setReqItem] = useState("");
   const [reqQty, setReqQty] = useState("");
   const [reqReason, setReqReason] = useState("");
+  const [reqLines, setReqLines] = useState<{ item_id: string; qty: string; reason: string }[]>([{ item_id: "", qty: "", reason: "" }]);
 
   const [material, setMaterial] = useState("");
   const [qty, setQty] = useState("");
@@ -407,21 +409,21 @@ export function Jobs() {
 
   async function requestMaterial(e: FormEvent) {
     e.preventDefault();
-    if (!QTY.test(reqQty) || Number(reqQty) <= 0) {
-      setMessage({ kind: "error", text: "Quantity must be a positive number with up to 3 decimals." });
+    const lines = reqLines.filter((l) => l.item_id || l.qty.trim());
+    if (lines.length === 0) { setMessage({ kind: "error", text: "Add at least one item." }); return; }
+    if (lines.some((l) => !l.item_id || !QTY.test(l.qty) || Number(l.qty) <= 0)) {
+      setMessage({ kind: "error", text: "Every line needs an item and a positive quantity with up to 3 decimals." });
       return;
     }
     setBusy(true);
     setMessage(null);
     key.current ??= newKey();
     try {
-      const r = await api<{ doc_number: string }>("POST", `/job-cards/${jobId}/material-requests`,
-        { item_id: reqItem, qty: reqQty, reason: reqReason.trim() || undefined }, { idempotencyKey: key.current });
+      const r = await api<{ requests: { doc_number: string }[] }>("POST", `/job-cards/${jobId}/material-requests`,
+        { lines: lines.map((l) => ({ item_id: l.item_id, qty: l.qty, reason: l.reason.trim() || undefined })) }, { idempotencyKey: key.current });
       key.current = null;
-      setMessage({ kind: "ok", text: `Material request ${r.doc_number} sent for approval.` });
-      setReqItem("");
-      setReqQty("");
-      setReqReason("");
+      setMessage({ kind: "ok", text: `Material request ${r.requests.map((x) => x.doc_number).join(", ")} sent for approval.` });
+      setReqLines([{ item_id: "", qty: "", reason: "" }]);
       setOpenForm(null);
       await loadMaterials(jobId);
     } catch (err) {
@@ -804,20 +806,28 @@ export function Jobs() {
             <Modal title="Request material" onClose={() => setOpenForm(null)}>
               <form className="card grid" onSubmit={requestMaterial}>
                 <h3 className="full">Request material for this job</h3>
-                <label>Material
-                  <select value={reqItem} onChange={(e) => setReqItem(e.target.value)} required>
-                    <option value="">Choose</option>
-                    {materials.map((m) => <option key={m.component_item_id} value={m.component_item_id}>{m.code} – {m.description}</option>)}
-                  </select>
-                </label>
-                <label>Quantity
-                  <input inputMode="decimal" value={reqQty} onChange={(e) => setReqQty(e.target.value)} required />
-                </label>
-                <label className="full">Reason (optional)
-                  <input value={reqReason} onChange={(e) => setReqReason(e.target.value)} />
-                </label>
-                <div className="full actions"><button type="submit" disabled={busy || !reqItem}>Send request</button></div>
-                <p className="muted full">After approval, stores issue the approved quantity to the shop floor.</p>
+                <div className="full">
+                  <LineGrid<{ item_id: string; qty: string; reason: string }>
+                    rows={reqLines}
+                    setRows={setReqLines}
+                    blank={() => ({ item_id: "", qty: "", reason: "" })}
+                    addLabel="Add line"
+                    addCount={[1, 5]}
+                    cols={[
+                      { key: "item", head: "Material", width: "2fr", cell: (l, set) => (
+                        <select value={l.item_id} onChange={(e) => set({ item_id: e.target.value })} aria-label="Material">
+                          <option value="">Choose</option>
+                          {materials.map((m) => <option key={m.component_item_id} value={m.component_item_id}>{m.code} – {m.description}</option>)}
+                        </select>) },
+                      { key: "qty", head: "Quantity", width: "1fr", cell: (l, set) => (
+                        <input aria-label="Quantity" inputMode="decimal" value={l.qty} onChange={(e) => set({ qty: e.target.value })} />) },
+                      { key: "reason", head: "Reason (optional)", width: "2fr", cell: (l, set) => (
+                        <input aria-label="Reason" value={l.reason} onChange={(e) => set({ reason: e.target.value })} />) },
+                    ]}
+                  />
+                </div>
+                <div className="full actions"><button type="submit" disabled={busy}>Send request</button></div>
+                <p className="muted full">Several items can go in one request. After approval, stores issue the approved quantity to the shop floor.</p>
               </form>
             </Modal>
           )}

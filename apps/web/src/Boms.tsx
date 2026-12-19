@@ -10,13 +10,14 @@ interface Version { bom_version_id: string; revision: number; status: string; ap
 interface Line {
   component_item_id: string; qty_per_unit: string; uom_id: string;
   scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean; operation_id?: string | null;
+  is_subcontract?: boolean;
 }
 interface Operation { operation_id: string; code: string; name: string; is_active?: boolean }
 interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[] }
 interface Item { item_id: string; code: string; description: string; is_active?: boolean }
 interface Uom { uom_id: string; code: string }
 
-const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0 });
+const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false });
 
 export function Boms() {
   const [newOpen, setNewOpen] = useState(false);
@@ -166,6 +167,8 @@ export function Boms() {
                     <option value="">None</option>
                     {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
                   </select>) },
+                { key: "jo", head: "Job order (sent out)", width: "0.8fr", cell: (l, set) => (
+                  <input type="checkbox" aria-label="Job order" checked={!!l.is_subcontract} onChange={(e) => set({ is_subcontract: e.target.checked })} />) },
                 { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
                   <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => set({ qty_per_unit: e.target.value })} />) },
                 { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
@@ -180,7 +183,7 @@ export function Boms() {
             />
           ) : (
           <table>
-            <thead><tr><th>Component</th><th>Process</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
+            <thead><tr><th>Component</th><th>Process</th><th>Job order</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
             <tbody>
               {lines.map((l, i) => (
                 <tr key={i}>
@@ -194,6 +197,7 @@ export function Boms() {
                       <option value="">None</option>
                       {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
                     </select>) : (operations.find((o) => o.operation_id === l.operation_id)?.code ?? "")}</td>
+                  <td>{l.is_subcontract ? "Job order" : "In-house"}</td>
                   <td>{editable ? <input value={l.qty_per_unit} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} /> : l.qty_per_unit}</td>
                   <td>{editable ? (
                     <select value={l.uom_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>

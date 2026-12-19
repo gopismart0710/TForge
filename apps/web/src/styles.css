@@ -26,7 +26,9 @@ h3 { font-size: 16px; margin: 0 0 8px; }
 .tl-pill span { color: #00c8f5; font-weight: 600; }
 .build { font-size: 11px; color: #7d879b; }
 .top nav { display: flex; gap: 6px; flex: 1; }
-main { flex: 1; padding: 16px 20px 40px; max-width: 980px; width: 100%; box-sizing: border-box; }
+/* Point 2: screens use the full width of the window, like SAP/Oracle, not a narrow page. */
+main { flex: 1; padding: 12px 16px 40px; max-width: none; width: 100%; box-sizing: border-box; min-width: 0; }
+main table { width: 100%; }
 .card { background: #fff; border: 1px solid #d9e0e7; border-radius: 8px; padding: 16px; margin: 8px 0 12px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(200px, 1fr)); gap: 12px 16px; }
 .full { grid-column: 1 / -1; }

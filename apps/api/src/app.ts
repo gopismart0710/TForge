@@ -162,7 +162,6 @@ const resources: Resource[] = [
       { name: "code", kind: "text", required: true },
       { name: "name", kind: "text", required: true },
       { name: "inspection_required", kind: "bool" },
-      { name: "is_subcontract", kind: "bool" },
     ],
   },
   {
@@ -386,6 +385,7 @@ interface ComponentRow {
   process_loss_pct: number;
   reserve_at_release: boolean;
   operation_id: string | null;
+  is_subcontract: boolean;
 }
 
 /** Checks the component lines of a BOM version. Every item and unit must exist, be active and belong to the company. */
@@ -416,6 +416,9 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
     if (row.reserve_at_release !== undefined && typeof row.reserve_at_release !== "boolean") {
       throw new HttpError(400, "VALIDATION", `${where}.reserve_at_release must be true or false`);
     }
+    if (row.is_subcontract !== undefined && typeof row.is_subcontract !== "boolean") {
+      throw new HttpError(400, "VALIDATION", `${where}.is_subcontract must be true or false`);
+    }
     let operation: string | null = null;
     if (row.operation_id !== undefined && row.operation_id !== null && row.operation_id !== "") {
       operation = requireUuid(row.operation_id, `${where}.operation_id`);
@@ -435,7 +438,19 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
       process_loss_pct: pct(row.process_loss_pct, "process_loss_pct"),
       reserve_at_release: row.reserve_at_release === undefined ? true : (row.reserve_at_release as boolean),
       operation_id: operation,
+      is_subcontract: row.is_subcontract === true,
     });
+  }
+  // Point 6: a process is either in-house or a job order within one BOM; its lines must agree.
+  const flagByOp = new Map<string, boolean>();
+  for (const r of out) {
+    if (r.is_subcontract && !r.operation_id) throw new HttpError(400, "VALIDATION", "a job-order line needs a process");
+    if (!r.operation_id) continue;
+    const prev = flagByOp.get(r.operation_id);
+    if (prev !== undefined && prev !== r.is_subcontract) {
+      throw new HttpError(400, "VALIDATION", "a process must be either in-house or a job order on every line of this BOM");
+    }
+    flagByOp.set(r.operation_id, r.is_subcontract);
   }
   return out;
 }
@@ -443,9 +458,9 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
 async function insertComponents(c: PoolClient, version: string, rows: ComponentRow[]): Promise<void> {
   for (const r of rows) {
     await c.query(
-      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release, operation_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release, r.operation_id],
+      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release, operation_id, is_subcontract)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release, r.operation_id, r.is_subcontract],
     );
   }
 }
@@ -461,7 +476,7 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   if (!head) return null;
   const components = (await c.query(
     `SELECT line_no, component_item_id, qty_per_unit::text AS qty_per_unit, uom_id, operation_id,
-            scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release
+            scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release, is_subcontract
        FROM bom_component WHERE bom_version_id = $1 ORDER BY line_no`,
     [version],
   )).rows;
@@ -629,10 +644,27 @@ async function requireUniqueName(c: PoolClient, res: Resource, companyId: string
   }
 }
 
+// Point 4: a finished-goods item must carry a drawing number. Checked on create and on any change to the item.
+async function requireFinishedDrawing(db: Pool | PoolClient, companyId: string, categoryId: string | null, drawingNo: string | null): Promise<void> {
+  if (!categoryId) return;
+  const cls = (await db.query(`SELECT item_class FROM item_category WHERE category_id = $1 AND company_id = $2`, [categoryId, companyId])).rows[0];
+  if (cls?.item_class === "FINISHED" && !(drawingNo && drawingNo.trim())) {
+    throw new HttpError(400, "VALIDATION", "a finished-goods item needs a drawing number");
+  }
+}
+
 async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): Promise<Result> {
   const s = await requirePermission(ctx, `${res.permission}.EDIT`);
   return idempotentWrite(ctx, s, path, async (c) => {
     const values = await validate(c, res, s.companyId, ctx.body, true);
+    if (res.path === "items") {
+      const cur = (await c.query(`SELECT category_id, drawing_no FROM item WHERE item_id = $1 AND company_id = $2`, [id, s.companyId])).rows[0];
+      if (cur) {
+        const cat = typeof values.category_id === "string" ? values.category_id : (cur.category_id as string | null);
+        const dwg = values.drawing_no !== undefined ? String(values.drawing_no) : (cur.drawing_no as string | null);
+        await requireFinishedDrawing(c, s.companyId, cat, dwg);
+      }
+    }
     const names = Object.keys(values);
     if (names.length === 0) throw new HttpError(400, "VALIDATION", "no fields to change");
     if (res.uniqueName && typeof values.name === "string") {
@@ -678,6 +710,10 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
       body = { ...input, code: await nextAutoCode(c, s.companyId, res) };
     }
     const values = await validate(c, res, s.companyId, body);
+    if (res.path === "items") {
+      await requireFinishedDrawing(c, s.companyId, typeof values.category_id === "string" ? values.category_id : null,
+        typeof values.drawing_no === "string" ? values.drawing_no : null);
+    }
     if (res.uniqueName && typeof values.name === "string") {
       await requireUniqueName(c, res, s.companyId, values.name, null);
     }
@@ -3011,30 +3047,44 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       const jobId = requireUuid(path.split("/")[4], "job card id");
       return idempotentWrite(ctx, s, path, async (c) => {
         const b = bodyObject(ctx.body);
-        const item = requireUuid(b.item_id, "item_id");
-        const qty = requireQty(b.qty, "qty");
-        const reason = typeof b.reason === "string" ? b.reason.trim() : "";
+        // Point 14: several items can be asked for in one request (lines), or one item (item_id, qty).
+        const rawLines: unknown[] = Array.isArray(b.lines) ? b.lines : [{ item_id: b.item_id, qty: b.qty, reason: b.reason }];
+        if (rawLines.length === 0) throw new HttpError(400, "VALIDATION", "lines must have at least one item");
+        if (rawLines.length > 50) throw new HttpError(400, "VALIDATION", "at most 50 lines in one request");
         const job = (await c.query(
           `SELECT plant_id, fy_id, status FROM job_card WHERE job_card_id = $1 AND company_id = $2 FOR UPDATE`, [jobId, s.companyId])).rows[0];
         if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
         if (job.status === "CLOSED" || job.status === "CANCELLED") throw new HttpError(400, "BUSINESS_RULE", `the job is ${job.status}; material cannot be requested`);
-        const mat = (await c.query(
-          `SELECT required_qty::numeric AS required, issued_qty::numeric AS issued FROM job_card_material WHERE job_card_id = $1 AND component_item_id = $2`,
-          [jobId, item])).rows[0];
-        if (!mat) throw new HttpError(400, "BUSINESS_RULE", "this item is not a material on the job");
-        const open = (await c.query(
-          `SELECT COALESCE(SUM(qty - issued_qty), 0)::numeric AS open FROM material_request
-            WHERE job_card_id = $1 AND item_id = $2 AND status IN ('REQUESTED','APPROVED')`, [jobId, item])).rows[0].open as string;
-        const left = Dec.parse(String(mat.required)).sub(Dec.parse(String(mat.issued))).sub(Dec.parse(String(open)));
-        if (Dec.parse(qty).cmp(left) > 0) {
-          throw new HttpError(400, "BUSINESS_RULE", `only ${left.toString()} more can be requested for this item on this job`);
+        const made: { request_id: string; doc_number: string; item_id: string; qty: string }[] = [];
+        for (const [idx, raw] of rawLines.entries()) {
+          const ln = bodyObject(raw);
+          const item = requireUuid(ln.item_id, `lines[${idx + 1}].item_id`);
+          const qty = requireQty(ln.qty, `lines[${idx + 1}].qty`);
+          const reason = typeof ln.reason === "string" ? ln.reason.trim() : "";
+          const mat = (await c.query(
+            `SELECT required_qty::numeric AS required, issued_qty::numeric AS issued FROM job_card_material WHERE job_card_id = $1 AND component_item_id = $2`,
+            [jobId, item])).rows[0];
+          if (!mat) throw new HttpError(400, "BUSINESS_RULE", `line ${idx + 1}: this item is not a material on the job`);
+          // Counts requests made earlier in this same batch, because they are inserted in this transaction.
+          const open = (await c.query(
+            `SELECT COALESCE(SUM(qty - issued_qty), 0)::numeric AS open FROM material_request
+              WHERE job_card_id = $1 AND item_id = $2 AND status IN ('REQUESTED','APPROVED')`, [jobId, item])).rows[0].open as string;
+          const left = Dec.parse(String(mat.required)).sub(Dec.parse(String(mat.issued))).sub(Dec.parse(String(open)));
+          if (Dec.parse(qty).cmp(left) > 0) {
+            throw new HttpError(400, "BUSINESS_RULE", `line ${idx + 1}: only ${left.toString()} more can be requested for this item on this job`);
+          }
+          const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'MR', 'MR') AS n`, [s.companyId, job.plant_id, job.fy_id])).rows[0].n as string;
+          const id = (await c.query(
+            `INSERT INTO material_request (company_id, plant_id, fy_id, job_card_id, item_id, doc_number, qty, reason, created_by)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING request_id`,
+            [s.companyId, job.plant_id, job.fy_id, jobId, item, docNo, qty, reason || null, s.userId])).rows[0].request_id as string;
+          made.push({ request_id: id, doc_number: docNo, item_id: item, qty });
         }
-        const docNo = (await c.query(`SELECT next_doc_number($1, $2, $3, 'MR', 'MR') AS n`, [s.companyId, job.plant_id, job.fy_id])).rows[0].n as string;
-        const id = (await c.query(
-          `INSERT INTO material_request (company_id, plant_id, fy_id, job_card_id, item_id, doc_number, qty, reason, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING request_id`,
-          [s.companyId, job.plant_id, job.fy_id, jobId, item, docNo, qty, reason || null, s.userId])).rows[0].request_id as string;
-        return { status: 201, body: { request_id: id, doc_number: docNo, status: "REQUESTED", qty } };
+        if (!Array.isArray(b.lines)) {
+          const m = made[0];
+          return { status: 201, body: { request_id: m.request_id, doc_number: m.doc_number, status: "REQUESTED", qty: m.qty } };
+        }
+        return { status: 201, body: { requests: made, status: "REQUESTED" } };
       });
     },
   },
@@ -3346,7 +3396,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
            JOIN operation o ON o.operation_id = m.operation_id
            JOIN job_card_operation jo ON jo.job_card_id = m.job_card_id AND jo.operation_id = m.operation_id
            JOIN item i ON i.item_id = m.component_item_id
-          WHERE m.job_card_id = $1 AND op_is_subcontract(m.operation_id)
+          WHERE m.job_card_id = $1 AND op_job_is_subcontract(m.job_card_id, m.operation_id)
           ORDER BY jo.seq_no, i.code`, [jobId])).rows;
       const withValue = await can(ctx.db, s, "JOB_COST.VIEW");
       return { status: 200, body: rows.map((r: Record<string, unknown>) => (withValue ? r : { ...r, vendor_issued_value: null })) };
@@ -3535,8 +3585,8 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
                 m.required_qty::text, m.issued_qty::text, m.returned_qty::text, m.consumed_qty::text,
                 (m.issued_qty - m.returned_qty - m.consumed_qty)::text AS outstanding_qty,
                 m.issued_value::text, m.returned_value::text, m.consumed_value::text,
-                CASE WHEN op_is_subcontract(m.operation_id) THEN (m.vendor_issued_qty - m.vendor_returned_qty - m.consumed_qty)::text ELSE '0.000' END AS at_vendor_qty,
-                CASE WHEN op_is_subcontract(m.operation_id) THEN (m.vendor_issued_value - m.vendor_returned_value - m.consumed_value)::numeric(18,2)::text ELSE '0.00' END AS at_vendor_value
+                CASE WHEN op_job_is_subcontract(m.job_card_id, m.operation_id) THEN (m.vendor_issued_qty - m.vendor_returned_qty - m.consumed_qty)::text ELSE '0.000' END AS at_vendor_qty,
+                CASE WHEN op_job_is_subcontract(m.job_card_id, m.operation_id) THEN (m.vendor_issued_value - m.vendor_returned_value - m.consumed_value)::numeric(18,2)::text ELSE '0.00' END AS at_vendor_value
            FROM job_card_material m JOIN item i ON i.item_id = m.component_item_id
           WHERE m.job_card_id=$1 ORDER BY i.code`, [jobId])).rows;
       if (await can(ctx.db, s, "JOB_COST.VIEW")) return { status: 200, body: rows };
@@ -3627,7 +3677,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       const job = (await ctx.db.query(`SELECT qty::text FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rows[0];
       if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
       const rows = (await ctx.db.query(
-        `SELECT jo.job_card_operation_id, jo.operation_id, o.code, o.name, o.is_subcontract, jo.seq_no, jo.status,
+        `SELECT jo.job_card_operation_id, jo.operation_id, o.code, o.name, jo.is_subcontract, jo.seq_no, jo.status,
                 jo.good_qty::text, jo.rejected_qty::text, jo.scrap_qty::text,
                 (SELECT COALESCE(sum(accepted_qty),0)::numeric(18,3)::text FROM inspection i WHERE i.source_doc_type='JOB_CARD_OPERATION' AND i.source_doc_id=jo.job_card_operation_id) AS inspected_qty,
                 COALESCE(prev.good_qty, $2::numeric)::text AS in_qty,
@@ -3803,7 +3853,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       // Point 15: job work. Material sent to vendors for sub-contract processes, and the part still at the vendor.
       const jobWork = (await ctx.db.query(
         `SELECT COALESCE(SUM(vendor_issued_value),0)::text AS issued,
-                COALESCE(SUM(CASE WHEN op_is_subcontract(operation_id) THEN vendor_issued_value - vendor_returned_value - consumed_value ELSE 0 END),0)::text AS at_vendor
+                COALESCE(SUM(CASE WHEN op_job_is_subcontract(job_card_id, operation_id) THEN vendor_issued_value - vendor_returned_value - consumed_value ELSE 0 END),0)::text AS at_vendor
            FROM job_card_material WHERE job_card_id=$1`, [jobId])).rows[0];
       return { status: 200, body: { job_card_id: jobId, material_issued: cost.issued, material_returned: cost.returned,
         material_consumed: cost.consumed, material_at_shop_floor: cost.at_shop_floor, finished_goods_value: finished,
@@ -3832,7 +3882,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
                            WHERE l.source_doc_type='JOB_CARD_OUTPUT' AND l.source_doc_id=j.job_card_id AND l.movement_type='RECEIPT_FG'), 0)::numeric(18,2)::text AS finished_goods_value,
                 COALESCE((SELECT SUM(m.vendor_issued_value) FROM job_card_material m WHERE m.job_card_id=j.job_card_id), 0)::numeric(18,2)::text AS job_work_material_issued,
                 COALESCE((SELECT SUM(m.vendor_issued_value - m.vendor_returned_value - m.consumed_value) FROM job_card_material m
-                           WHERE m.job_card_id=j.job_card_id AND op_is_subcontract(m.operation_id)), 0)::numeric(18,2)::text AS job_work_material_at_vendor
+                           WHERE m.job_card_id=j.job_card_id AND op_job_is_subcontract(m.job_card_id, m.operation_id)), 0)::numeric(18,2)::text AS job_work_material_at_vendor
            FROM job_card j
            JOIN production_order po ON po.production_order_id = j.production_order_id
            JOIN item i ON i.item_id = po.item_id

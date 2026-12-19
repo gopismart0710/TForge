@@ -63,7 +63,8 @@ before(async () => {
   const bomId = (await db.query(`INSERT INTO bom_header (company_id,parent_item_id) VALUES ($1,$2) RETURNING bom_id`, [company, fgItem])).rows[0].bom_id;
   const ver = (await db.query(`INSERT INTO bom_version (bom_id,revision,status) VALUES ($1,1,'DRAFT') RETURNING bom_version_id`, [bomId])).rows[0].bom_version_id;
   // BOM lines: A at CUT (line 1), B at ASSEMBLY (line 2). Quantities per one unit of FG-R.
-  await db.query(`INSERT INTO bom_component (bom_version_id,line_no,component_item_id,qty_per_unit,uom_id,operation_id) VALUES ($1,1,$2,1,$3,$4)`, [ver, compB, uom, opCut]);
+  // Point 6: the job-order decision is on the BOM line (PLATING is sent out in this BOM).
+  await db.query(`INSERT INTO bom_component (bom_version_id,line_no,component_item_id,qty_per_unit,uom_id,operation_id,is_subcontract) VALUES ($1,1,$2,1,$3,$4,true)`, [ver, compB, uom, opCut]);
   await db.query(`INSERT INTO bom_component (bom_version_id,line_no,component_item_id,qty_per_unit,uom_id,operation_id) VALUES ($1,2,$2,2,$3,$4)`, [ver, compA, uom, opAsm]);
 
   const po = (await db.query(`INSERT INTO production_order (company_id,plant_id,fy_id,doc_number,doc_date,item_id,bom_version_id,planned_qty,status)
@@ -225,4 +226,13 @@ test("job-order material lists only sub-contract processes, with the amount stil
     assert.equal(x.operation_code, "PLT", "only the sub-contract process is listed");
     assert.equal(typeof x.at_vendor_qty, "string");
   }
+});
+
+test("point 6: the job copies each process's job-order choice from its BOM at release", async () => {
+  const flags = (await db.query(`SELECT operation_id, is_subcontract FROM job_card_operation WHERE job_card_id = $1`, [job])).rows;
+  const plt = flags.find((f) => f.operation_id === opCut);
+  const asm = flags.find((f) => f.operation_id === opAsm);
+  assert.ok(plt && asm, "both processes are on the job");
+  assert.equal(plt.is_subcontract, true, "PLATING is a job order on this BOM");
+  assert.equal(asm.is_subcontract, false, "ASSEMBLY is in-house on this BOM");
 });

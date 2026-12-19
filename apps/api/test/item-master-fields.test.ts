@@ -24,7 +24,7 @@ let token: string;
 async function call(method: string, path: string, t?: string, body?: unknown) {
   const res = await fetch(base + path, {
     method,
-    headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(t ? { authorization: `Bearer ${t}` } : {}), ...(method === "POST" ? { "idempotency-key": randomUUID() } : {}) },
+    headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(t ? { authorization: `Bearer ${t}` } : {}), ...(method === "POST" || method === "PATCH" ? { "idempotency-key": randomUUID() } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -66,6 +66,19 @@ test("an item keeps its tax code, material type and spec, and its alternative un
   assert.equal(row.material_spec, "20/0.18");
   assert.equal(row.alt_uom_id, altUomId);
   assert.equal(row.base_qty_per_alt, "90.000");
+});
+
+test("a finished-goods item needs a drawing number, on create and on change", async () => {
+  const fgCat = (await db.query(`INSERT INTO item_category (company_id,code,name,item_class) VALUES ((SELECT company_id FROM item_category WHERE category_id = $1),'FGDWG','FG drawing','FINISHED') RETURNING category_id`, [rawCat])).rows[0].category_id;
+  const noDwg = await call("POST", "/items", token, { code: "FG-NODWG", description: "FG without drawing", category_id: fgCat, base_uom_id: uomId });
+  assert.equal(noDwg.status, 400, "refused without a drawing number");
+  const withDwg = await call("POST", "/items", token, { code: "FG-DWG", description: "FG with drawing", category_id: fgCat, base_uom_id: uomId, drawing_no: "DRW-100" });
+  assert.equal(withDwg.status, 201, JSON.stringify(withDwg.body));
+  const id = withDwg.body.item_id ?? withDwg.body.id;
+  const change = await call("PATCH", `/items/${id}`, token, { drawing_no: "DRW-101" });
+  assert.equal(change.status, 200, JSON.stringify(change.body));
+  const raw = await call("POST", "/items", token, { code: "RAW-NODWG", description: "Raw without drawing", category_id: rawCat, base_uom_id: uomId });
+  assert.equal(raw.status, 201, "raw material does not need a drawing number");
 });
 
 test("a customer item category is accepted", async () => {

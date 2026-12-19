@@ -116,6 +116,19 @@ test("a request above what is still needed on the job is refused", async () => {
   assert.equal(r.body.code, "BUSINESS_RULE");
 });
 
+test("several items go in one request; if one line is over the limit, nothing in the request is saved", async () => {
+  const before = Number((await db.query(`SELECT COUNT(*)::int AS n FROM material_request WHERE job_card_id = $1`, [job])).rows[0].n);
+  const ok = await call("POST", `/job-cards/${job}/material-requests`, tPlanner, { lines: [{ item_id: comp, qty: "200" }, { item_id: comp, qty: "300" }] });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal(ok.body.requests.length, 2, "one request per line");
+  const mid = Number((await db.query(`SELECT COUNT(*)::int AS n FROM material_request WHERE job_card_id = $1`, [job])).rows[0].n);
+  assert.equal(mid, before + 2);
+  const bad = await call("POST", `/job-cards/${job}/material-requests`, tPlanner, { lines: [{ item_id: comp, qty: "300" }, { item_id: comp, qty: "300" }] });
+  assert.equal(bad.status, 400, "the second line is over what is left after the first");
+  const after = Number((await db.query(`SELECT COUNT(*)::int AS n FROM material_request WHERE job_card_id = $1`, [job])).rows[0].n);
+  assert.equal(after, mid, "a refused batch saves nothing");
+});
+
 test("an item that is not a material on the job cannot be requested", async () => {
   const r = await call("POST", `/job-cards/${job}/material-requests`, tPlanner, { item_id: other, qty: "1" });
   assert.equal(r.status, 400);

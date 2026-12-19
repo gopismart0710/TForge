@@ -180,3 +180,19 @@ test("BOM versions list: every revision with its status, newest first", async ()
   assert.deepEqual(r.body.map((v: { revision: number }) => v.revision), [2, 1]);
   assert.deepEqual(r.body.map((v: { status: string }) => v.status), ["DRAFT", "APPROVED"]);
 });
+
+test("point 6: a process is in-house or a job order on every line of one BOM; the job-order choice is kept on each line", async () => {
+  const opCode = `OPX-${randomUUID().slice(0, 6)}`;
+  const op = (await db.query(`INSERT INTO operation (company_id, code, name) VALUES ($1,$2,'Plating X') RETURNING operation_id`, [companyId, opCode])).rows[0].operation_id;
+  const mixed = await call("POST", "/boms", drafterToken, { parent_item_id: fgB, components: [
+    { component_item_id: rm1, qty_per_unit: "1", uom_id: uom, operation_id: op, is_subcontract: true },
+    { component_item_id: rm2, qty_per_unit: "1", uom_id: uom, operation_id: op, is_subcontract: false },
+  ] });
+  assert.equal(mixed.status, 400, "the same process cannot be both in-house and a job order in one BOM");
+  const ok = await call("POST", "/boms", drafterToken, { parent_item_id: fgB, components: [
+    { component_item_id: rm1, qty_per_unit: "1", uom_id: uom, operation_id: op, is_subcontract: true },
+    { component_item_id: rm2, qty_per_unit: "1", uom_id: uom, operation_id: op, is_subcontract: true },
+  ] });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.deepEqual(ok.body.components.map((c: { is_subcontract: boolean }) => c.is_subcontract), [true, true]);
+});
