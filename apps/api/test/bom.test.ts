@@ -49,8 +49,13 @@ before(async () => {
     [c, `${desc}-${tag}`, category, uom])).rows[0].item_id as string;
   rm1 = await mkItem(companyId, "RM1");
   rm2 = await mkItem(companyId, "RM2");
-  fgA = await mkItem(companyId, "FGA");
-  fgB = await mkItem(companyId, "FGB");
+  // BOM parents are finished goods (client point 4), so they sit in a FINISHED category.
+  const fgCategory = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'FG','Finished','FINISHED') RETURNING category_id`, [companyId])).rows[0].category_id as string;
+  const mkFg = async (desc: string) => (await db.query(
+    `INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,$2,$2,$3,$4) RETURNING item_id`,
+    [companyId, `${desc}-${tag}`, fgCategory, uom])).rows[0].item_id as string;
+  fgA = await mkFg("FGA");
+  fgB = await mkFg("FGB");
 
   const other = (await db.query(`INSERT INTO company (code, name, state_code) VALUES ($1,'Other','27') RETURNING company_id`, [`BO-${tag}`])).rows[0].company_id as string;
   const otherCat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'RM','Raw','RAW') RETURNING category_id`, [other])).rows[0].category_id as string;
@@ -195,4 +200,12 @@ test("point 6: a process is in-house or a job order on every line of one BOM; th
   ] });
   assert.equal(ok.status, 201, JSON.stringify(ok.body));
   assert.deepEqual(ok.body.components.map((c: { is_subcontract: boolean }) => c.is_subcontract), [true, true]);
+});
+
+test("a bill of materials can only be created for a finished-goods parent item", async () => {
+  const raw = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'RM-PARENT','Raw parent','RAW') RETURNING category_id`, [companyId])).rows[0].category_id as string;
+  const rawItem = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'RAW-PARENT','Raw',$2,$3) RETURNING item_id`, [companyId, raw, uom])).rows[0].item_id as string;
+  const r = await call("POST", "/boms", drafterToken, { parent_item_id: rawItem, components: twoLines() });
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+  assert.match(JSON.stringify(r.body), /finished-goods/);
 });

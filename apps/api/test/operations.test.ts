@@ -42,7 +42,8 @@ before(async () => {
   const cat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'RM','Raw','RAW') RETURNING category_id`, [companyId])).rows[0].category_id as string;
   uom = (await db.query(`INSERT INTO uom (company_id, code) VALUES ($1,'NOS') RETURNING uom_id`, [companyId])).rows[0].uom_id as string;
   rm = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'RM-OP','Wire',$2,$3) RETURNING item_id`, [companyId, cat, uom])).rows[0].item_id as string;
-  fg = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'FG-OP','Harness',$2,$3) RETURNING item_id`, [companyId, cat, uom])).rows[0].item_id as string;
+  const fgCat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'FG','Finished','FINISHED') RETURNING category_id`, [companyId])).rows[0].category_id as string;
+  fg = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'FG-OP','Harness',$2,$3) RETURNING item_id`, [companyId, fgCat, uom])).rows[0].item_id as string;
   const other = (await db.query(`INSERT INTO company (code, name, state_code) VALUES ($1,'Other','27') RETURNING company_id`, [`OPX-${tag}`])).rows[0].company_id as string;
   otherCompanyOp = (await db.query(`INSERT INTO operation (company_id, code, name) VALUES ($1,'OTH','Other') RETURNING operation_id`, [other])).rows[0].operation_id as string;
 

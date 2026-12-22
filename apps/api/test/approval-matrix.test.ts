@@ -82,9 +82,10 @@ before(async () => {
   // A BOM draft the approver can approve once granted: one raw item, one parent item.
   const cat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'RM','Raw','RAW') RETURNING category_id`, [companyId])).rows[0].category_id as string;
   const uom = (await db.query(`INSERT INTO uom (company_id, code) VALUES ($1,'NOS') RETURNING uom_id`, [companyId])).rows[0].uom_id as string;
-  const item = async (code: string) => (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,$2,$2,$3,$4) RETURNING item_id`, [companyId, code, cat, uom])).rows[0].item_id as string;
+  const item = async (code: string, categoryId: string = cat) => (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,$2,$2,$3,$4) RETURNING item_id`, [companyId, code, categoryId, uom])).rows[0].item_id as string;
+  const fgCat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'FG','Finished','FINISHED') RETURNING category_id`, [companyId])).rows[0].category_id as string;
   const rm = await item("RM1");
-  const fg = await item("FG1");
+  const fg = await item("FG1", fgCat);
   const created = await call("POST", "/boms", drafterToken, { parent_item_id: fg, components: [{ component_item_id: rm, qty_per_unit: "2", uom_id: uom }] });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   bomVersionId = created.body.bom_version_id as string;

@@ -753,6 +753,10 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         const parent = requireUuid(b.parent_item_id, "parent_item_id");
         const parentOk = (await c.query(`SELECT 1 FROM item WHERE item_id = $1 AND company_id = $2 AND is_active`, [parent, s.companyId])).rowCount;
         if (!parentOk) throw new HttpError(400, "REFERENCE", "parent_item_id does not exist, or is deactivated, in this company");
+        // A bill of materials is always for a finished good (client point 4).
+        const parentClass = (await c.query(
+          `SELECT c.item_class FROM item i JOIN item_category c ON c.category_id = i.category_id WHERE i.item_id = $1`, [parent])).rows[0]?.item_class;
+        if (parentClass !== "FINISHED") throw new HttpError(400, "BUSINESS_RULE", "a bill of materials must be for a finished-goods item");
         const comps = await cleanComponents(c, s.companyId, parent, b.components);
         const bom = (await c.query(`INSERT INTO bom_header (company_id, parent_item_id) VALUES ($1, $2) RETURNING bom_id`, [s.companyId, parent])).rows[0].bom_id as string;
         const ver = (await c.query(

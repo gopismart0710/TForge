@@ -126,3 +126,4 @@ Nothing new is committed or pushed since d7507f2. Migration 064 must be applied 
 - Migration 066 is applied to the test database only; the live server needs it with a backup first.
 - New production order form (22 Dec): opened from the top button, the For list now loads the open customer order lines for the chosen bill of materials' product.
 - Job screen (22 Dec): a job with several job-order processes (set on the BOM) shows a process picker in the vendor section; each process sends and receives its own material. The process master carries no sub-contract flag; the flag is on the BOM line only.
+- BOM (22 Dec): a bill of materials can only be created for a finished-goods parent item (client point 4). Tests updated to use finished-goods parents. API 400 pass, DB 60 pass.
