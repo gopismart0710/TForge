@@ -155,3 +155,13 @@ table input, table select { width: 100%; min-width: 0; box-sizing: border-box; }
   .print-sheet { position: absolute; left: 0; top: 0; width: 100%; }
   .no-print { display: none !important; }
 }
+
+/* Item form tabs (point 4): one row of tabs that scrolls sideways when the window is narrow. */
+.item-tabs { display: flex; gap: 6px; overflow-x: auto; white-space: nowrap; padding-bottom: 6px; margin-bottom: 10px; border-bottom: 1px solid #d9dee5; }
+.item-tabs button { flex: 0 0 auto; }
+.item-tabs button.active { font-weight: 600; }
+
+/* Long master lists scroll sideways instead of squeezing every column into a few lines (client point 2). */
+.table-scroll { overflow-x: auto; width: 100%; }
+.wide-table { min-width: 1400px; }
+.wide-table th { white-space: nowrap; vertical-align: bottom; }

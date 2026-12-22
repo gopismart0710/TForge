@@ -69,7 +69,7 @@ interface Preview {
   tax_value: string; rounding_off: string; net_value: string; rounding_mode: string;
   lines: { line_no: number; item_code: string; hsn_code: string | null; qty: string; rate: string; taxable_value: string; cgst: string; sgst: string; igst: string; line_total: string }[];
 }
-interface OrderDraft { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string }
+interface OrderDraft { item_id: string; uom_id: string; qty: string; rate: string; discount_pct: string; tax_rate_pct: string; schedule?: { due: string; qty: string }[] }
 const blankOrderLine = (uom: string): OrderDraft => ({ item_id: "", uom_id: uom, qty: "", rate: "", discount_pct: "0", tax_rate_pct: "18" });
 
 interface ScheduleSlot { schedule_id: string; seq_no: number; due_date: string; qty: string; raised_qty: string }
@@ -185,6 +185,7 @@ export function SalesOrders() {
   const [billTo, setBillTo] = useState("");
   const [shipTo, setShipTo] = useState("");
   const [lines, setLines] = useState<OrderDraft[]>([]);
+  const [schedOpen, setSchedOpen] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -196,7 +197,10 @@ export function SalesOrders() {
   // Point 12: packing, freight and lot numbers sent with the dispatch.
   const [dPackages, setDPackages] = useState("");
   const [dPackageType, setDPackageType] = useState("");
-  const [dFreight, setDFreight] = useState("");
+  // Freight and packing are service items in the item master, charged at their current standard rate.
+  const [dFreightItem, setDFreightItem] = useState("");
+  const [dPackingItem, setDPackingItem] = useState("");
+  const [serviceItems, setServiceItems] = useState<{ item_id: string; code: string; description: string; standard_rate: string | null }[]>([]);
   const [dLots, setDLots] = useState<Record<string, string>>({});
   const [printChallanId, setPrintChallanId] = useState<string | null>(null);
   const [showChallan, setShowChallan] = useState(false);
@@ -207,6 +211,9 @@ export function SalesOrders() {
   async function load() {
     try { setRows(await api<OrderRow[]>("GET", "/sales-orders")); } catch (err) { setError(explain(err)); }
   }
+  useEffect(() => {
+    void api<typeof serviceItems>("GET", "/service-items").then(setServiceItems).catch(() => setServiceItems([]));
+  }, []);
   useEffect(() => { void load(); }, []);
   useEffect(() => {
     if (!lookups) return;
@@ -215,7 +222,7 @@ export function SalesOrders() {
   }, [lookups]);
 
   async function open(id: string) {
-    setError(null); setMessage(null); setPreview(null); setOverrideOffer(false); setReason(""); setDQty({}); setDLots({}); setDPackages(""); setDPackageType(""); setDFreight("");
+    setError(null); setMessage(null); setPreview(null); setOverrideOffer(false); setReason(""); setDQty({}); setDLots({}); setDPackages(""); setDPackageType(""); setDFreightItem(""); setDPackingItem("");
     try { setDetail(await api<OrderDetail>("GET", `/sales-orders/${id}`)); } catch (err) { setError(explain(err)); }
     try { setDocs(await api("GET", `/sales-orders/${id}/dispatch-documents`)); } catch { setDocs(null); }
   }
@@ -266,7 +273,8 @@ export function SalesOrders() {
           lines: picks.map((p) => ({ ...p, lot_no: (dLots[p.sales_order_line_id] ?? "").trim() || null })),
           packages_count: dPackages.trim() === "" ? null : Number(dPackages),
           package_type: dPackageType || null,
-          freight_amount: dFreight.trim() === "" ? "0" : dFreight.trim() },
+          freight_item_id: dFreightItem || null,
+          packing_item_id: dPackingItem || null },
         { idempotencyKey: newKey() });
       setMessage(`Challan ${r.challan_number} posted. Invoice ${r.invoice_number} for ${money(r.net_value)} is posted.`);
       setPrintChallanId(r.delivery_challan_id);
@@ -353,7 +361,8 @@ export function SalesOrders() {
       const r = await api<{ sales_order_id: string; doc_number: string }>("POST", "/sales-orders", {
         customer_id: customer, plant_id: plant, fy_id: fy.fy_id, doc_date: docDate, order_type: orderType,
         customer_po_no: custPo.trim() || undefined,
-        bill_to_address_id: billTo || undefined, ship_to_address_id: shipTo || undefined, lines,
+        bill_to_address_id: billTo || undefined, ship_to_address_id: shipTo || undefined,
+        lines: lines.map((l) => ({ ...l, schedule: l.schedule && l.schedule.length > 0 ? l.schedule.map((x) => ({ due_date: x.due, qty: x.qty })) : undefined })),
       }, { idempotencyKey: key.current });
       key.current = null;
       setNewOpen(false);
@@ -508,8 +517,17 @@ export function SalesOrders() {
                     <option value="OTHER">Other</option>
                   </select>
                 </label>
-                <label>Freight (not in GST value)
-                  <input inputMode="decimal" placeholder="0.00" value={dFreight} onChange={(e) => setDFreight(e.target.value)} />
+                <label>Freight service item (not in GST value)
+                  <select value={dFreightItem} onChange={(e) => setDFreightItem(e.target.value)}>
+                    <option value="">No freight</option>
+                    {serviceItems.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.standard_rate ? `at ${it.standard_rate}` : "(no rate set)"}</option>)}
+                  </select>
+                </label>
+                <label>Packing service item
+                  <select value={dPackingItem} onChange={(e) => setDPackingItem(e.target.value)}>
+                    <option value="">No packing charge</option>
+                    {serviceItems.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.standard_rate ? `at ${it.standard_rate} each` : "(no rate set)"}</option>)}
+                  </select>
                 </label>
               </div>
               <div className="row">
@@ -619,6 +637,11 @@ export function SalesOrders() {
                     <span style={{ fontSize: 13, padding: "6px 8px", display: "block" }}>{lookups.items.find((it) => it.item_id === l.item_id)?.description ?? ""}</span>) },
                   { key: "qty", head: "Qty", width: "0.8fr", cell: (l, set) => (
                     <input aria-label="Qty" placeholder={orderType === "BLANKET" ? "Released later" : "Qty"} value={orderType === "BLANKET" ? "" : l.qty} disabled={orderType === "BLANKET"} onChange={(e) => set({ qty: e.target.value })} />) },
+                  { key: "sched", head: "Delivery schedule", width: "1fr", readOnly: true, cell: (l) => {
+                    const i = lines.indexOf(l);
+                    const n = l.schedule?.length ?? 0;
+                    return <button type="button" className="secondary" onClick={() => setSchedOpen(i)} disabled={orderType === "BLANKET"}>
+                      {n > 0 ? `${n} slot${n > 1 ? "s" : ""}` : "Set schedule"}</button>; } },
                   { key: "rate", head: "Rate", width: "0.8fr", cell: (l, set) => (
                     <input aria-label="Rate" placeholder="Rate" value={l.rate} onChange={(e) => set({ rate: e.target.value })} />) },
                   { key: "disc", head: "Disc %", width: "0.6fr", cell: (l, set) => (
@@ -647,6 +670,39 @@ export function SalesOrders() {
                       <tr><td><strong>Total</strong></td><td className="num"><strong>{(sub + tax).toFixed(2)}</strong></td></tr>
                     </tbody>
                   </table>
+                );
+              })()}
+              {schedOpen !== null && lines[schedOpen] && (() => {
+                const l = lines[schedOpen];
+                const slots = l.schedule ?? [];
+                const total = slots.reduce((t, x) => t + (Number(x.qty) || 0), 0);
+                const want = Number(l.qty) || 0;
+                const setSlots = (next: { due: string; qty: string }[]) =>
+                  setLines(lines.map((x, j) => (j === schedOpen ? { ...x, schedule: next } : x)));
+                return (
+                  <div className="card" style={{ marginTop: 10 }}>
+                    <h3>Delivery schedule for line {schedOpen + 1}</h3>
+                    <p className="muted">Give the dates and quantities the customer will take. The slots must add up to the line quantity ({want || 0}) and go forward in date. Currently {total}.</p>
+                    <table>
+                      <thead><tr><th>#</th><th>Due date</th><th className="num">Qty</th><th /></tr></thead>
+                      <tbody>
+                        {slots.map((x, k) => (
+                          <tr key={k}>
+                            <td>{k + 1}</td>
+                            <td><input type="date" aria-label="Due date" value={x.due} onChange={(e) => setSlots(slots.map((y, m) => (m === k ? { ...y, due: e.target.value } : y)))} /></td>
+                            <td className="num"><input aria-label="Slot qty" inputMode="decimal" value={x.qty} onChange={(e) => setSlots(slots.map((y, m) => (m === k ? { ...y, qty: e.target.value } : y)))} /></td>
+                            <td><button type="button" className="link" onClick={() => setSlots(slots.filter((_, m) => m !== k))}>Remove</button></td>
+                          </tr>
+                        ))}
+                        {slots.length === 0 && <tr><td colSpan={4}>No slots yet. A line with no slots is delivered as one order.</td></tr>}
+                      </tbody>
+                    </table>
+                    <div className="row">
+                      <button type="button" className="secondary" onClick={() => setSlots([...slots, { due: "", qty: "" }])}>Add slot</button>
+                      <button type="button" onClick={() => setSchedOpen(null)} disabled={slots.length > 0 && Math.abs(total - want) > 0.0005}>Done</button>
+                      {slots.length > 0 && Math.abs(total - want) > 0.0005 && <span className="error">Slots add up to {total}, not {want}.</span>}
+                    </div>
+                  </div>
                 );
               })()}
               <p className="muted" style={{ fontSize: 12 }}>Subtotal, GST and total are a preview. The saved order computes the final totals, and the invoice shows the CGST, SGST or IGST split.</p>
@@ -801,10 +857,13 @@ export function Outstanding() {
 
 // ---------- Invoices and sales returns ----------
 
-interface InvRow { sales_invoice_id: string; doc_number: string; doc_date: string; status: string; net_value: string; customer_code: string; order_number: string | null }
-interface InvLine { sales_invoice_line_id: string; line_no: number; item_code: string; hsn_code: string | null; qty: string; rate: string; taxable_value: string; tax_rate_pct: string; tax_value: string; cgst: string; sgst: string; igst: string; line_total: string; returned_qty: string }
+const PKG: Record<string, string> = { BOX: "box", CRATE: "crate", CONTROL: "control", OTHER: "pkg" };
+const PKG_LONG: Record<string, string> = { BOX: "box", CRATE: "crate", CONTROL: "control", OTHER: "package" };
+interface InvRow { sales_invoice_id: string; doc_number: string; doc_date: string; status: string; net_value: string; customer_code: string; order_number: string | null; packages_count: number | null; package_type: string | null; freight_amount: string }
+interface InvLine { sales_invoice_line_id: string; line_no: number; item_code: string; hsn_code: string | null; lot_no: string | null; qty: string; rate: string; taxable_value: string; tax_rate_pct: string; tax_value: string; cgst: string; sgst: string; igst: string; line_total: string; returned_qty: string }
 interface InvDetail {
   sales_invoice_id: string; plant_id: string; doc_number: string; doc_date: string; status: string; place_of_supply: string;
+  packages_count: number | null; package_type: string | null; freight_amount: string; packing_amount: string;
   taxable_value: string; cgst: string; sgst: string; igst: string; tax_value: string; rounding_off: string; net_value: string;
   customer_code: string; customer_name: string; order_number: string | null; challan_number: string | null;
   lines: InvLine[]; returns: { sales_return_id: string; doc_number: string; doc_date: string; net_value: string }[];
@@ -820,6 +879,7 @@ export function Invoices() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [printInvId, setPrintInvId] = useState<string | null>(null);
 
   async function load() {
     try { setRows(await api<InvRow[]>("GET", "/sales-invoices")); } catch (err) { setError(explain(err)); }
@@ -857,13 +917,14 @@ export function Invoices() {
 
   return (
     <section>
+      {printInvId && <InvoicePrint invoiceId={printInvId} onClose={() => setPrintInvId(null)} />}
       <h2>Invoices and returns</h2>
       <p className="muted">Invoices post when goods are dispatched. A posted invoice cannot be changed; a return posts a credit note.</p>
       {error && <p className="error" role="alert">{error}</p>}
       {message && <p className="ok" role="status">{message}</p>}
       {rows.length === 0 ? <p className="muted">No invoices yet.</p> : (
         <table>
-          <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Order</th><th className="num">Net</th><th>Status</th></tr></thead>
+          <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Order</th><th>Packing</th><th className="num">Freight</th><th className="num">Net</th><th>Status</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r.sales_invoice_id} className="clickable" onClick={() => void open(r.sales_invoice_id)}>
@@ -871,6 +932,8 @@ export function Invoices() {
                 <td>{new Date(r.doc_date).toLocaleDateString("en-IN")}</td>
                 <td>{r.customer_code}</td>
                 <td>{r.order_number ?? ""}</td>
+                <td>{r.packages_count ? `${r.packages_count} ${PKG[r.package_type ?? "OTHER"] ?? "pkg"}` : ""}</td>
+                <td className="num">{Number(r.freight_amount) > 0 ? money(r.freight_amount) : ""}</td>
                 <td className="num">{money(r.net_value)}</td>
                 <td>{r.status}</td>
               </tr>
@@ -884,11 +947,11 @@ export function Invoices() {
           <h3>{detail.doc_number} · {detail.status}</h3>
           <p className="muted">{detail.customer_code} – {detail.customer_name} · Order {detail.order_number ?? "–"} · Challan {detail.challan_number ?? "–"} · Place of supply state {detail.place_of_supply}</p>
           <table>
-            <thead><tr><th>Item</th><th>HSN</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Taxable</th><th className="num">GST %</th><th className="num">CGST</th><th className="num">SGST</th><th className="num">IGST</th><th className="num">Total</th><th className="num">Returned</th></tr></thead>
+            <thead><tr><th>Item</th><th>HSN</th><th>Lot no</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Taxable</th><th className="num">GST %</th><th className="num">CGST</th><th className="num">SGST</th><th className="num">IGST</th><th className="num">Total</th><th className="num">Returned</th></tr></thead>
             <tbody>
               {detail.lines.map((l) => (
                 <tr key={l.sales_invoice_line_id}>
-                  <td>{l.item_code}</td><td>{l.hsn_code ?? ""}</td><td className="num">{l.qty}</td><td className="num">{money(l.rate)}</td>
+                  <td>{l.item_code}</td><td>{l.hsn_code ?? ""}</td><td>{l.lot_no ?? ""}</td><td className="num">{l.qty}</td><td className="num">{money(l.rate)}</td>
                   <td className="num">{money(l.taxable_value)}</td><td className="num">{l.tax_rate_pct}</td>
                   <td className="num">{money(l.cgst)}</td><td className="num">{money(l.sgst)}</td><td className="num">{money(l.igst)}</td>
                   <td className="num">{money(l.line_total)}</td><td className="num">{l.returned_qty}</td>
@@ -898,6 +961,10 @@ export function Invoices() {
           </table>
           <p className="num">Taxable {money(detail.taxable_value)} · CGST {money(detail.cgst)} · SGST {money(detail.sgst)} · IGST {money(detail.igst)}</p>
           <p className="num">Rounding {money(detail.rounding_off)} · <strong>Net {money(detail.net_value)}</strong></p>
+          <p className="muted">Packing: {detail.packages_count ? `${detail.packages_count} ${PKG_LONG[detail.package_type ?? "OTHER"] ?? "package"}${detail.packages_count > 1 ? "s" : ""}` : "not recorded"} · Packing charge {Number(detail.packing_amount) > 0 ? money(detail.packing_amount) : "nil"} · Freight {Number(detail.freight_amount) > 0 ? money(detail.freight_amount) : "nil"}</p>
+          <div className="row">
+            <button type="button" className="secondary" onClick={() => setPrintInvId(detail.sales_invoice_id)}>Print invoice</button>
+          </div>
 
           {detail.returns.length > 0 && (
             <p className="muted">Credit notes: {detail.returns.map((r) => `${r.doc_number} (${money(r.net_value)})`).join(", ")}</p>

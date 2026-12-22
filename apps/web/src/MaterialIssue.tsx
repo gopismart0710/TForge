@@ -38,6 +38,13 @@ export function MaterialIssue() {
     setRows(await api<RequestRow[]>("GET", "/material-requests"));
   }
 
+  // Point 6: material requests raised on the shop floor appear here by themselves (checked every 20 seconds, and on demand).
+  useEffect(() => {
+    const tick = () => { load().catch(() => undefined); };
+    const timer = window.setInterval(tick, 20000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     load().catch((err) => setMessage({ kind: "error", text: explain(err) }));
     api<Warehouse[]>("GET", "/warehouses").then((w) => {
@@ -84,7 +91,10 @@ export function MaterialIssue() {
 
   return (
     <section>
-      <h2>Material issue to shop floor</h2>
+      <div className="row">
+        <h2>Material issue to shop floor</h2>
+        <button type="button" className="secondary" onClick={() => void load().catch((err) => setMessage({ kind: "error", text: explain(err) }))}>Refresh</button>
+      </div>
       <p className="muted">Approved material requests from the shop floor. Issue the approved quantity from stores; the job is charged when the material is issued.</p>
       {message && <p className={message.kind === "ok" ? "ok full" : "error full"} role={message.kind === "error" ? "alert" : "status"}>{message.text}</p>}
 

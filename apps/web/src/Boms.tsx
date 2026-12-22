@@ -19,6 +19,72 @@ interface Uom { uom_id: string; code: string }
 
 const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false });
 
+/** Point 4 (BOM): the second segment of a BOM. Each process in order, in-house or job order, moved up and down.
+ * The lines of a process move together; a process's choice applies to all of its lines. */
+function ProcessSequence({ lines, setLines, operations, editable }: {
+  lines: Line[]; setLines: (l: Line[]) => void; operations: Operation[]; editable: boolean;
+}) {
+  // Processes in the order they first appear in the lines, with the line indexes of each.
+  const blocks: { op: string | null; idx: number[] }[] = [];
+  lines.forEach((l, i) => {
+    const key = l.operation_id ?? null;
+    const hit = blocks.find((b) => b.op === key);
+    if (hit) hit.idx.push(i); else blocks.push({ op: key, idx: [i] });
+  });
+  const nameOf = (op: string | null) => {
+    if (op === null) return "No process (material not tied to a process)";
+    const o = operations.find((x) => x.operation_id === op);
+    return o ? `${o.code} ${o.name}` : "Process";
+  };
+  const flatten = (bs: { op: string | null; idx: number[] }[]) => bs.flatMap((b) => b.idx.map((i) => lines[i]));
+  function move(k: number, dir: -1 | 1) {
+    const j = k + dir;
+    if (j < 0 || j >= blocks.length) return;
+    const next = [...blocks];
+    [next[k], next[j]] = [next[j], next[k]];
+    setLines(flatten(next));
+  }
+  function setMode(op: string | null, sub: boolean) {
+    setLines(lines.map((l) => ((l.operation_id ?? null) === op ? { ...l, is_subcontract: sub } : l)));
+  }
+  if (lines.length === 0) return null;
+  return (
+    <div className="card">
+      <h3>Process sequence</h3>
+      <p className="muted">Material moves through the processes in this order. Each process is in-house, or a job order (sent to a vendor).</p>
+      <table>
+        <thead><tr><th>#</th><th>Process</th><th>Lines</th><th>In-house or job order</th>{editable && <th />}</tr></thead>
+        <tbody>
+          {blocks.map((b, k) => {
+            const sub = !!lines[b.idx[0]]?.is_subcontract;
+            return (
+              <tr key={String(b.op)}>
+                <td>{k + 1}</td>
+                <td>{nameOf(b.op)}</td>
+                <td>{b.idx.length}</td>
+                <td>
+                  {editable && b.op !== null ? (
+                    <select value={sub ? "JOB" : "IN"} onChange={(e) => setMode(b.op, e.target.value === "JOB")} aria-label="Process mode">
+                      <option value="IN">In-house</option>
+                      <option value="JOB">Job order (vendor)</option>
+                    </select>
+                  ) : (b.op === null ? "" : sub ? "Job order (vendor)" : "In-house")}
+                </td>
+                {editable && (
+                  <td>
+                    <button type="button" className="link" onClick={() => move(k, -1)} disabled={k === 0}>Up</button>
+                    <button type="button" className="link" onClick={() => move(k, 1)} disabled={k === blocks.length - 1}>Down</button>
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function Boms() {
   const [newOpen, setNewOpen] = useState(false);
   const [boms, setBoms] = useState<BomRow[]>([]);
@@ -149,6 +215,7 @@ export function Boms() {
       {detail && (
         <div className="card">
           <h3>Revision {detail.revision}: {detail.status}</h3>
+          <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable={editable} />
           {editable ? (
             <LineGrid<Line>
               rows={lines}

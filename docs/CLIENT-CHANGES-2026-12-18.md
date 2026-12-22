@@ -96,3 +96,19 @@ Nothing new is committed or pushed since d7507f2. The live server is unchanged.
 
 Status: all 20 client points are built. Open for the client or your decision: the drawing-number rule is checked on finished items only; freight GST; Tally ledger names; 5% standard basis; sample-order production is a button, not automatic.
 Nothing new is committed or pushed since d7507f2. Migration 064 must be applied to the live server before the new code is deployed.
+
+## Round of 22 Dec (client check of the listed points; uncommitted)
+- Point 1 (bill-to and ship-to inside the customer menu): the separate Customer addresses menu is removed. The customer form lists the customer's bill-to and ship-to addresses and adds or deactivates them there.
+- Point 2 (item menu): the item form is split into tabs (Item; Tax and HSN; Material and drawing; Alternative unit; Inspection and tracking) in a horizontal strip, so nothing is crowded. Material type and material spec are optional. Drawing number shows only for finished-goods categories and is required for them. Category class names read as Raw material, Consumables, Semi-finished goods, Finished goods, Scrap, Packing materials, Tools, Customer item, Service.
+- Point 3 (sales order schedule): the order form has a "Delivery schedule" column per line. Slots (due date and qty) must go forward in date and add up to the line quantity; the order is refused otherwise. Slots are saved with the order. Test: sales-order-schedule.test.ts (4 pass).
+- Point 4 (BOM): each BOM shows a process sequence panel. Each process is in-house or job order, and the choice applies to every line of that process. Process blocks can be moved up or down. The store screen refreshes every 20 seconds and has a Refresh button, so material requests show there without a reload.
+- Point 6 (sales documents): the invoice list shows packing and freight. The invoice detail shows lot numbers per line, packing and freight, and a Print invoice button. The printed invoice shows packing, freight and lot numbers. The challan list route (GET /delivery-challans) is added on the server.
+- Point 5 (approval matrix): not changed in this round. Open: rename Store to Inventory, and decide whether Sales orders need an approval section.
+- Tests: full API suite 396 pass, 0 fail. Web typecheck and build pass.
+
+## Round of 22 Dec, second part (uncommitted)
+- Point 4 (freight and packing): not typed per dispatch any more. Freight and packing are SERVICE items in the item master with a standard rate (new item field, migration 065). The dispatch form picks a freight item and a packing item; the amounts use their current rates (packing = rate x boxes/crates/controls). The challan and invoice store freight, packing and the item used. Packing and freight stay outside the invoice net value as before; the accountant decides the GST treatment (question 4).
+- Items list: the master table scrolls sideways instead of squeezing 12 columns into one row (client point 2).
+- Point 5 (approval matrix): Store renamed to Inventory. No Sales section, per decision. Sample-order production orders go through the existing Production order approval (PRODUCTION_ORDER), so no new section was added. Please confirm this is what "OM approval" meant.
+- Tests: API 398 pass, 0 fail (new: service-item dispatch tests, sales order schedule tests). Database tests 60 pass.
+- Migration 065 is applied to the test database only. It must be applied to the live server with a backup before go-live.

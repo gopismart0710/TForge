@@ -9,7 +9,7 @@ type Field =
   | { name: string; label: string; kind: "text"; required?: boolean }
   | { name: string; label: string; kind: "int"; min?: number; max?: number }
   | { name: string; label: string; kind: "bool" }
-  | { name: string; label: string; kind: "enum"; values: string[]; required?: boolean }
+  | { name: string; label: string; kind: "enum"; values: string[]; labels?: Record<string, string>; required?: boolean }
   | { name: string; label: string; kind: "ref"; source: string; idField: string; labelField: string; required?: boolean }
   | { name: string; label: string; kind: "date"; required?: boolean };
 
@@ -48,7 +48,9 @@ const RESOURCES: Resource[] = [
       { name: "code", label: "Code", kind: "text", required: true },
       { name: "name", label: "Name", kind: "text", required: true },
       { name: "item_class", label: "Class", kind: "enum", required: true,
-        values: ["RAW", "SEMI_FINISHED", "FINISHED", "CONSUMABLE", "TOOL", "PACKING", "SERVICE", "SCRAP", "CUSTOMER_ITEM"] },
+        values: ["RAW", "CONSUMABLE", "SEMI_FINISHED", "FINISHED", "SCRAP", "PACKING", "TOOL", "CUSTOMER_ITEM", "SERVICE"],
+        labels: { RAW: "Raw material", CONSUMABLE: "Consumables", SEMI_FINISHED: "Semi-finished goods", FINISHED: "Finished goods",
+                  SCRAP: "Scrap", PACKING: "Packing materials", TOOL: "Tools", CUSTOMER_ITEM: "Customer item", SERVICE: "Service" } },
     ],
   },
   {
@@ -72,22 +74,6 @@ const RESOURCES: Resource[] = [
       { name: "address_line2", label: "Address line 2", kind: "text" },
       { name: "city", label: "City", kind: "text" },
       { name: "pincode", label: "Pincode", kind: "text" },
-      { name: "is_active", label: "Active", kind: "bool" },
-    ],
-  },
-  {
-    key: "customer-addresses", title: "Customer addresses (bill-to / ship-to)", path: "customer-addresses", idField: "address_id",
-    fields: [
-      { name: "customer_id", label: "Customer", kind: "ref", source: "lookups/customers", idField: "customer_id", labelField: "name", required: true },
-      { name: "kind", label: "Type", kind: "enum", values: ["BILL_TO", "SHIP_TO"], required: true },
-      { name: "label", label: "Label", kind: "text", required: true },
-      { name: "line1", label: "Address line 1", kind: "text", required: true },
-      { name: "line2", label: "Address line 2", kind: "text" },
-      { name: "city", label: "City", kind: "text" },
-      { name: "state_code", label: "State code", kind: "text" },
-      { name: "pincode", label: "Pincode", kind: "text" },
-      { name: "gstin", label: "GSTIN", kind: "text" },
-      { name: "is_default", label: "Default of this type", kind: "bool" },
       { name: "is_active", label: "Active", kind: "bool" },
     ],
   },
@@ -138,6 +124,7 @@ const RESOURCES: Resource[] = [
       { name: "customer_part_no", label: "Customer part number", kind: "text" },
       { name: "alt_uom_id", label: "Alternative unit", kind: "ref", source: "uoms", idField: "uom_id", labelField: "code" },
       { name: "base_qty_per_alt", label: "Base units per alternative unit", kind: "text" },
+      { name: "standard_rate", label: "Standard rate (freight and packing service items)", kind: "text" },
       { name: "inspection_required", label: "Inspection required", kind: "bool" },
       { name: "batch_tracked", label: "Batch tracked", kind: "bool" },
       { name: "serial_tracked", label: "Serial tracked", kind: "bool" },
@@ -173,6 +160,100 @@ function toBody(res: Resource, form: Form): Record<string, unknown> {
 
 export const MASTER_TABS: { key: string; title: string }[] = RESOURCES.map((r) => ({ key: r.key, title: r.title }));
 
+// Item form is split into tabs so it is not one crowded column (point 4). Drawing number shows for finished goods only.
+const ITEM_TABS: { key: string; label: string; fields: string[] }[] = [
+  { key: "item", label: "Item", fields: ["code", "description", "category_id", "base_uom_id", "is_active"] },
+  { key: "tax", label: "Tax and HSN", fields: ["hsn_code", "tax_code"] },
+  { key: "material", label: "Material and drawing", fields: ["material_type", "material_spec", "drawing_no", "customer_part_no"] },
+  { key: "alt", label: "Alternative unit", fields: ["alt_uom_id", "base_qty_per_alt"] },
+  { key: "rate", label: "Standard rate", fields: ["standard_rate"] },
+  { key: "tracking", label: "Inspection and tracking", fields: ["inspection_required", "batch_tracked", "serial_tracked"] },
+];
+
+interface AddressRow {
+  address_id: string; customer_id: string; kind: string; label: string; line1: string; line2: string | null;
+  city: string | null; state_code: string | null; pincode: string | null; gstin: string | null; is_default: boolean; is_active: boolean;
+}
+
+/** Point 3: bill-to and ship-to addresses of one customer, shown inside the customer form. */
+function CustomerAddresses({ customerId }: { customerId: string }) {
+  const blank = { kind: "SHIP_TO", label: "", line1: "", line2: "", city: "", state_code: "", pincode: "", gstin: "", is_default: false };
+  const [rows, setRows] = useState<AddressRow[]>([]);
+  const [draft, setDraft] = useState(blank);
+  const [msg, setMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const load = () => api<AddressRow[]>("GET", "/customer-addresses")
+    .then((all) => setRows(all.filter((a) => a.customer_id === customerId)))
+    .catch((err) => setMsg({ kind: "error", text: explain(err) }));
+  useEffect(() => { setMsg(null); void load(); }, [customerId]);
+
+  async function add() {
+    setMsg(null);
+    if (!draft.label.trim() || !draft.line1.trim()) { setMsg({ kind: "error", text: "Give the address a label and the first address line." }); return; }
+    const body: Record<string, unknown> = { customer_id: customerId, kind: draft.kind, label: draft.label.trim(), line1: draft.line1.trim(), is_default: draft.is_default };
+    for (const k of ["line2", "city", "state_code", "pincode", "gstin"] as const) if (draft[k].trim()) body[k] = draft[k].trim();
+    try {
+      await api("POST", "/customer-addresses", body, { idempotencyKey: newKey() });
+      setDraft(blank);
+      setMsg({ kind: "ok", text: "Address added." });
+      await load();
+    } catch (err) { setMsg({ kind: "error", text: explain(err) }); }
+  }
+  async function toggle(a: AddressRow) {
+    setMsg(null);
+    try {
+      await api("PATCH", `/customer-addresses/${a.address_id}`, { is_active: !a.is_active });
+      await load();
+    } catch (err) { setMsg({ kind: "error", text: explain(err) }); }
+  }
+
+  return (
+    <div className="field">
+      <span>Bill-to and ship-to addresses</span>
+      <table>
+        <thead><tr><th>Type</th><th>Label</th><th>Address</th><th>Pincode</th><th>GSTIN</th><th>Default</th><th>Status</th><th /></tr></thead>
+        <tbody>
+          {rows.map((a) => (
+            <tr key={a.address_id} className={a.is_active ? undefined : "muted"}>
+              <td>{a.kind === "BILL_TO" ? "Bill-to" : "Ship-to"}</td><td>{a.label}</td>
+              <td>{[a.line1, a.line2, a.city, a.state_code].filter(Boolean).join(", ")}</td>
+              <td>{a.pincode ?? ""}</td><td>{a.gstin ?? ""}</td><td>{a.is_default ? "Yes" : ""}</td>
+              <td>{a.is_active ? "Active" : "Inactive"}</td>
+              <td><button type="button" className="link" onClick={() => void toggle(a)}>{a.is_active ? "Deactivate" : "Reactivate"}</button></td>
+            </tr>
+          ))}
+          {rows.length === 0 && <tr><td colSpan={8}>No addresses yet. Add a bill-to and a ship-to below.</td></tr>}
+        </tbody>
+      </table>
+      <div className="grid" style={{ marginTop: 8 }}>
+        <label className="field"><span>Type</span>
+          <select value={draft.kind} onChange={(e) => setDraft({ ...draft, kind: e.target.value })}>
+            <option value="BILL_TO">Bill-to</option><option value="SHIP_TO">Ship-to</option>
+          </select></label>
+        <label className="field"><span>Label (for example Head office, Plant 2)</span>
+          <input value={draft.label} onChange={(e) => setDraft({ ...draft, label: e.target.value })} /></label>
+        <label className="field"><span>Address line 1</span>
+          <input value={draft.line1} onChange={(e) => setDraft({ ...draft, line1: e.target.value })} /></label>
+        <label className="field"><span>Address line 2</span>
+          <input value={draft.line2} onChange={(e) => setDraft({ ...draft, line2: e.target.value })} /></label>
+        <label className="field"><span>City</span>
+          <input value={draft.city} onChange={(e) => setDraft({ ...draft, city: e.target.value })} /></label>
+        <label className="field"><span>State code</span>
+          <input value={draft.state_code} onChange={(e) => setDraft({ ...draft, state_code: e.target.value })} /></label>
+        <label className="field"><span>Pincode</span>
+          <input value={draft.pincode} onChange={(e) => setDraft({ ...draft, pincode: e.target.value })} /></label>
+        <label className="field"><span>GSTIN (if different)</span>
+          <input value={draft.gstin} onChange={(e) => setDraft({ ...draft, gstin: e.target.value })} /></label>
+        <label className="field"><span>Default of this type</span>
+          <input type="checkbox" checked={draft.is_default} onChange={(e) => setDraft({ ...draft, is_default: e.target.checked })} /></label>
+      </div>
+      <div className="row">
+        <button type="button" className="secondary" onClick={() => void add()}>Add address</button>
+      </div>
+      {msg && <p className={msg.kind === "error" ? "error" : "ok"}>{msg.text}</p>}
+    </div>
+  );
+}
+
 // The sub-screen is chosen in the sidebar, under Masters.
 export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string> }) {
   const res = RESOURCES.find((r) => r.key === resKey) ?? RESOURCES[0];
@@ -188,6 +269,7 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
   const serialAllowed = tracking === "SERIAL" || tracking === "BOTH";
   const fieldAllowed = (name: string) => (name === "batch_tracked" ? batchAllowed : name === "serial_tracked" ? serialAllowed : true);
   const [editing, setEditing] = useState<string | null>(null); // record id, or "new"
+  const [itemTab, setItemTab] = useState("item");
   const [form, setForm] = useState<Form>(toForm(res, null));
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -309,6 +391,11 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
     return hit ? String(hit[f.labelField]) : String(value ?? "");
   }
 
+  const finishedSelected = (refs["lookups/item-categories"] ?? []).find((c) => c.category_id === form.category_id)?.item_class === "FINISHED";
+  const tabFields = ITEM_TABS.find((t) => t.key === itemTab)?.fields ?? [];
+  const shownFields = res.fields.filter((f) => fieldAllowed(f.name)
+    && (res.key !== "items" || (tabFields.includes(f.name) && (f.name !== "drawing_no" || finishedSelected))));
+
   return (
     <section>
 
@@ -324,7 +411,15 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
         <Modal title={editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"} onClose={() => setEditing(null)}>
         <form className="card" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <h3>{editing === "new" ? `New ${res.title.toLowerCase().replace(/s$/, "")}` : "Amend"}</h3>
-          {res.fields.filter((f) => fieldAllowed(f.name)).map((f) => (
+          {res.key === "items" && (
+            <div className="item-tabs" role="tablist">
+              {ITEM_TABS.map((t) => (
+                <button key={t.key} type="button" role="tab" aria-selected={itemTab === t.key}
+                  className={itemTab === t.key ? "active" : "secondary"} onClick={() => setItemTab(t.key)}>{t.label}</button>
+              ))}
+            </div>
+          )}
+          {shownFields.map((f) => (
             <label key={f.name} className="field">
               <span>{f.label}</span>
               {(res.key === "suppliers" || res.key === "operations") && f.name === "code" ? (
@@ -338,7 +433,7 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
                 <select value={String(form[f.name])} required={f.required}
                   onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>
                   <option value="">-</option>
-                  {f.values.map((v) => <option key={v} value={v}>{v}</option>)}
+                  {f.values.map((v) => <option key={v} value={v}>{f.labels?.[v] ?? v}</option>)}
                 </select>
               ) : f.kind === "date" ? (
                 <input type="date" value={String(form[f.name])} required={f.required}
@@ -379,6 +474,9 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
               {docMessage && <p className="ok">{docMessage}</p>}
             </div>
           )}
+          {res.key === "customers" && editing !== "new" && (
+            <CustomerAddresses customerId={editing as string} />
+          )}
           <div className="row">
             <button type="submit">Save</button>
             <button type="button" className="link" onClick={() => setEditing(null)}>Cancel</button>
@@ -387,7 +485,8 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
         </Modal>
       )}
 
-      <table>
+      <div className="table-scroll">
+      <table className="wide-table">
         <thead>
           <tr>
             {res.fields.filter((f) => fieldAllowed(f.name)).map((f) => <th key={f.name}>{f.label}</th>)}
@@ -420,6 +519,7 @@ export function Masters({ resKey, perms }: { resKey: string; perms?: Set<string>
           )}
         </tbody>
       </table>
+      </div>
     </section>
   );
 }

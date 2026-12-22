@@ -443,10 +443,10 @@ export function Admin() {
 interface MatrixRow { section: string; enabled: boolean; threshold_value: string; levels: number }
 // Point 9: which menu each matrix section belongs to, so the matrix can be read by menu.
 const SECTION_MENU: Record<string, string> = {
-  STOCK_ADJUSTMENT: "Store", STOCK_TRANSFER: "Store", STOCK_COUNT: "Store",
+  STOCK_ADJUSTMENT: "Inventory", STOCK_TRANSFER: "Inventory", STOCK_COUNT: "Inventory",
   MATERIAL_REQUEST: "Production", PRODUCTION_ORDER: "Production",
 };
-const MENU_ORDER = ["Store", "Production"];
+const MENU_ORDER = ["Inventory", "Production"];
 const SECTION_NAMES: Record<string, string> = {
   STOCK_ADJUSTMENT: "Stock adjustments",
   STOCK_TRANSFER: "Stock transfers (approval step)",

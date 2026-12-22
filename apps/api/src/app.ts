@@ -202,6 +202,7 @@ const resources: Resource[] = [
       { name: "inspection_required", kind: "bool" },
       { name: "batch_tracked", kind: "bool" },
       { name: "serial_tracked", kind: "bool" },
+      { name: "standard_rate", kind: "text" },
     ],
   },
 ];
@@ -645,6 +646,14 @@ async function requireUniqueName(c: PoolClient, res: Resource, companyId: string
 }
 
 // Point 4: a finished-goods item must carry a drawing number. Checked on create and on any change to the item.
+/** The standard rate of a service item (freight, packing) is a plain amount: up to 2 decimals, not negative. */
+function requireStandardRate(values: Record<string, unknown>): void {
+  if (values.standard_rate === undefined || values.standard_rate === null || values.standard_rate === "") return;
+  if (!/^\d{1,12}(\.\d{1,2})?$/.test(String(values.standard_rate))) {
+    throw new HttpError(400, "VALIDATION", "standard rate must be an amount with up to 2 decimals");
+  }
+}
+
 async function requireFinishedDrawing(db: Pool | PoolClient, companyId: string, categoryId: string | null, drawingNo: string | null): Promise<void> {
   if (!categoryId) return;
   const cls = (await db.query(`SELECT item_class FROM item_category WHERE category_id = $1 AND company_id = $2`, [categoryId, companyId])).rows[0];
@@ -658,6 +667,7 @@ async function updateRecord(ctx: Ctx, res: Resource, path: string, id: string): 
   return idempotentWrite(ctx, s, path, async (c) => {
     const values = await validate(c, res, s.companyId, ctx.body, true);
     if (res.path === "items") {
+      requireStandardRate(values);
       const cur = (await c.query(`SELECT category_id, drawing_no FROM item WHERE item_id = $1 AND company_id = $2`, [id, s.companyId])).rows[0];
       if (cur) {
         const cat = typeof values.category_id === "string" ? values.category_id : (cur.category_id as string | null);
@@ -711,6 +721,7 @@ async function createRecord(ctx: Ctx, res: Resource, path: string): Promise<Resu
     }
     const values = await validate(c, res, s.companyId, body);
     if (res.path === "items") {
+      requireStandardRate(values);
       await requireFinishedDrawing(c, s.companyId, typeof values.category_id === "string" ? values.category_id : null,
         typeof values.drawing_no === "string" ? values.drawing_no : null);
     }
@@ -2655,6 +2666,40 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
   },
   {
     method: "GET",
+    pattern: /^\/api\/v1\/service-items$/,
+    handler: async (ctx) => {
+      // Freight and packing charges are the service items in the item master; dispatch reads their current standard rate.
+      const s = await requirePermission(ctx, "DISPATCH.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT i.item_id, i.code, i.description, i.standard_rate::text AS standard_rate
+           FROM item i JOIN item_category c ON c.category_id = i.category_id
+          WHERE i.company_id = $1 AND c.item_class = 'SERVICE' AND i.is_active ORDER BY i.code`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/api\/v1\/delivery-challans$/,
+    handler: async (ctx) => {
+      const s = await requirePermission(ctx, "DISPATCH.VIEW");
+      const rows = (await ctx.db.query(
+        `SELECT dc.delivery_challan_id, dc.doc_number, dc.doc_date::text, dc.packages_count, dc.package_type,
+                dc.freight_amount::text AS freight_amount, so.doc_number AS sales_order_no, c.code AS customer_code, c.name AS customer_name,
+                (SELECT si.doc_number FROM sales_invoice si WHERE si.delivery_challan_id = dc.delivery_challan_id) AS invoice_number,
+                (SELECT si.sales_invoice_id FROM sales_invoice si WHERE si.delivery_challan_id = dc.delivery_challan_id) AS sales_invoice_id
+           FROM delivery_challan dc
+           JOIN sales_order so ON so.sales_order_id = dc.sales_order_id
+           JOIN customer c ON c.customer_id = so.customer_id
+          WHERE dc.company_id = $1 ORDER BY dc.doc_date DESC, dc.doc_number DESC LIMIT 200`,
+        [s.companyId],
+      )).rows;
+      return { status: 200, body: rows };
+    },
+  },
+  {
+    method: "GET",
     pattern: /^\/api\/v1\/routes\/[0-9a-fA-F-]{36}$/,
     handler: async (ctx, path) => {
       const s = await requirePermission(ctx, "BOM.VIEW");
@@ -2894,7 +2939,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
       const plants = await plantsAllowed(ctx.db, s);
       const head = (await ctx.db.query(
         `SELECT dc.delivery_challan_id, dc.doc_number, dc.doc_date::text, dc.plant_id, so.doc_number AS sales_order_no,
-                dc.packages_count, dc.package_type, dc.freight_amount::text AS freight_amount,
+                dc.packages_count, dc.package_type, dc.freight_amount::text AS freight_amount, dc.packing_amount::text AS packing_amount,
                 co.name AS company_name, co.gstin AS company_gstin,
                 p.code AS plant_code, p.name AS plant_name, p.address AS plant_address, p.state_code AS plant_state,
                 c.name AS customer_name, c.gstin AS customer_gstin, c.state_code AS customer_state
@@ -4036,11 +4081,36 @@ const salesRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: 
         )).rows[0].sales_order_id as string;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
-          await c.query(
+          const rawLine = bodyObject((b.lines as unknown[])[i]);
+          // Point 3: the delivery schedule of the line, saved with the order. Slots must go forward and add up to the line quantity.
+          let slots: { due: string; qty: string }[] = [];
+          if (rawLine.schedule !== undefined && rawLine.schedule !== null) {
+            if (!Array.isArray(rawLine.schedule)) throw new HttpError(400, "VALIDATION", `lines[${i + 1}].schedule must be a list`);
+            let total = Dec.zero(3);
+            let lastDate = "";
+            for (const [k, raw] of rawLine.schedule.entries()) {
+              const slot = bodyObject(raw);
+              if (typeof slot.due_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(slot.due_date)) throw new HttpError(400, "VALIDATION", `line ${i + 1}, slot ${k + 1}: due date must be a date`);
+              if (slot.due_date <= lastDate) throw new HttpError(400, "VALIDATION", `line ${i + 1}, slot ${k + 1}: dates must go forward`);
+              const q = requireQty(slot.qty, `line ${i + 1}, slot ${k + 1} qty`);
+              total = total.add(Dec.parse(q));
+              slots.push({ due: slot.due_date, qty: q });
+              lastDate = slot.due_date;
+            }
+            if (slots.length > 0 && total.cmp(Dec.parse(l.qty)) !== 0) {
+              throw new HttpError(400, "VALIDATION", `line ${i + 1}: the schedule adds up to ${total.toString()} but the line is ${l.qty}`);
+            }
+          }
+          const lineId = (await c.query(
             `INSERT INTO sales_order_line (sales_order_id, line_no, item_id, uom_id, ordered_qty, rate, discount_pct, line_value, tax_rate_pct)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING sales_order_line_id`,
             [order, i + 1, l.item_id, l.uom_id, l.qty, l.rate, l.discount_pct, computed[i].value.toString(), computed[i].rate],
-          );
+          )).rows[0].sales_order_line_id as string;
+          for (const [k, sl] of slots.entries()) {
+            await c.query(
+              `INSERT INTO sales_order_schedule (company_id, sales_order_line_id, seq_no, due_date, qty) VALUES ($1,$2,$3,$4,$5)`,
+              [s.companyId, lineId, k + 1, sl.due, sl.qty]);
+          }
         }
         return {
           status: 201,
@@ -4373,7 +4443,10 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
       if (packageType !== null && !["BOX", "CRATE", "CONTROL", "OTHER"].includes(packageType)) {
         throw new HttpError(400, "VALIDATION", "package type must be BOX, CRATE, CONTROL or OTHER");
       }
-      const freight = b.freight_amount === undefined || b.freight_amount === null || b.freight_amount === "" ? "0" : String(b.freight_amount);
+      // Freight and packing are SERVICE items in the item master, charged at their current standard rate.
+      const freightItemId = b.freight_item_id === undefined || b.freight_item_id === null || b.freight_item_id === "" ? null : requireUuid(b.freight_item_id, "freight_item_id");
+      const packingItemId = b.packing_item_id === undefined || b.packing_item_id === null || b.packing_item_id === "" ? null : requireUuid(b.packing_item_id, "packing_item_id");
+      let freight = b.freight_amount === undefined || b.freight_amount === null || b.freight_amount === "" ? "0" : String(b.freight_amount);
       if (!/^\d+(\.\d{1,2})?$/.test(freight)) throw new HttpError(400, "VALIDATION", "freight must be an amount with up to 2 decimals");
       if (new Set(lines.map((l) => l.sol)).size !== lines.length) {
         throw new HttpError(400, "VALIDATION", "the same order line appears twice in this dispatch");
@@ -4390,6 +4463,22 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         }
         const plant = await warehouseFor(c, s.companyId, warehouse, "FINISHED", "warehouse_id");
         if (plant !== order.plant_id) throw new HttpError(400, "BUSINESS_RULE", "the store is in a different plant from the order");
+        // Rates come from the service items as they stand today.
+        const serviceRate = async (id: string | null, label: string): Promise<string | null> => {
+          if (id === null) return null;
+          const row = (await c.query(
+            `SELECT i.standard_rate::text AS r FROM item i JOIN item_category c ON c.category_id = i.category_id
+              WHERE i.item_id = $1 AND i.company_id = $2 AND c.item_class = 'SERVICE' AND i.is_active`,
+            [id, s.companyId])).rows[0];
+          if (!row) throw new HttpError(400, "VALIDATION", `${label} must be an active service item in the item master`);
+          if (row.r === null) throw new HttpError(400, "BUSINESS_RULE", `${label} has no standard rate in the item master; set it first`);
+          return row.r as string;
+        };
+        const freightRate = await serviceRate(freightItemId, "freight item");
+        if (freightRate !== null) freight = freightRate;
+        const packingRate = await serviceRate(packingItemId, "packing item");
+        const packingAmount = packingRate !== null && packagesCount !== null
+          ? Dec.parse(packingRate).mul(Dec.parse(String(packagesCount))).toString() : "0";
         const today = (await c.query(`SELECT CURRENT_DATE::text AS d`)).rows[0].d as string;
         if (b.doc_date > today) throw new HttpError(400, "VALIDATION", "the dispatch date cannot be in the future");
         const fyRow = (await c.query(
@@ -4457,10 +4546,11 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         const totalCost = costs.reduce((acc, x) => acc.add(Dec.parse(x.value)), Dec.zero(MONEY_SCALE));
         await c.query(
           `INSERT INTO delivery_challan (delivery_challan_id, company_id, plant_id, fy_id, doc_number, doc_date, sales_order_id,
-                                         customer_id, warehouse_id, total_cost, posted_by, packages_count, package_type, freight_amount)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                                         customer_id, warehouse_id, total_cost, posted_by, packages_count, package_type, freight_amount,
+                                         freight_item_id, packing_item_id, packing_amount)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
           [challanId, s.companyId, plant, fy, challanNo, b.doc_date, orderId, order.customer_id, warehouse, totalCost.toString(), s.userId,
-            packagesCount, packageType, freight],
+            packagesCount, packageType, freight, freightItemId, packingItemId, packingAmount],
         );
         for (let i = 0; i < planned.length; i++) {
           await c.query(
@@ -4490,12 +4580,12 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
           `INSERT INTO sales_invoice (sales_invoice_id, company_id, plant_id, fy_id, doc_number, doc_date, customer_id, status,
                                       taxable_value, tax_value, other_charges, rounding_off, net_value, posted_at, sales_order_id,
                                       delivery_challan_id, cgst, sgst, igst, place_of_supply, created_by, updated_by,
-                                      packages_count, package_type, freight_amount)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'POSTED',$8,$9,0,$10,$11,now(),$12,$13,$14,$15,$16,$17,$18,$18,$19,$20,$21)`,
+                                      packages_count, package_type, freight_amount, packing_amount)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'POSTED',$8,$9,0,$10,$11,now(),$12,$13,$14,$15,$16,$17,$18,$18,$19,$20,$21,$22)`,
           [invoiceId, s.companyId, plant, fy, invoiceNo, b.doc_date, order.customer_id,
             totals.taxable.toString(), totals.tax.toString(), totals.roundingOff.toString(), totals.net.toString(),
             orderId, challanId, cgst.toString(), sgst.toString(), igst.toString(), placeOfSupply, s.userId,
-            packagesCount, packageType, freight],
+            packagesCount, packageType, freight, packingAmount],
         );
         for (let i = 0; i < planned.length; i++) {
           const t = totals.lines[i];
@@ -4543,7 +4633,7 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
       const s = await requirePermission(ctx, "INVOICE.VIEW");
       const rows = (await ctx.db.query(
         `SELECT si.sales_invoice_id, si.doc_number, si.doc_date, si.status, si.net_value::text, c.code AS customer_code,
-                so.doc_number AS order_number
+                so.doc_number AS order_number, si.packages_count, si.package_type, si.freight_amount::text AS freight_amount, si.packing_amount::text AS packing_amount
            FROM sales_invoice si
            JOIN customer c ON c.customer_id = si.customer_id
            LEFT JOIN sales_order so ON so.sales_order_id = si.sales_order_id
@@ -4561,6 +4651,7 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
       const s = await requirePermission(ctx, "INVOICE.VIEW");
       const head = (await ctx.db.query(
         `SELECT si.sales_invoice_id, si.plant_id, si.doc_number, si.doc_date, si.status, si.place_of_supply, si.taxable_value::text,
+                si.packages_count, si.package_type, si.freight_amount::text AS freight_amount, si.packing_amount::text AS packing_amount,
                 si.cgst::text, si.sgst::text, si.igst::text, si.tax_value::text, si.rounding_off::text, si.net_value::text,
                 si.posted_at, c.code AS customer_code, c.name AS customer_name, c.gstin AS customer_gstin,
                 so.doc_number AS order_number, dc.doc_number AS challan_number,
@@ -4580,6 +4671,9 @@ const invoiceRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path
         `SELECT sil.sales_invoice_line_id, sil.line_no, i.code AS item_code, sil.hsn_code, sil.qty::text, sil.rate::text,
                 sil.taxable_value::text, sil.tax_rate_pct::text, sil.tax_value::text, sil.cgst::text, sil.sgst::text,
                 sil.igst::text, sil.line_total::text,
+                (SELECT string_agg(dcl.lot_no, ', ' ORDER BY dcl.line_no) FROM delivery_challan_line dcl
+                  WHERE dcl.delivery_challan_id = (SELECT si.delivery_challan_id FROM sales_invoice si WHERE si.sales_invoice_id = sil.sales_invoice_id)
+                    AND dcl.sales_order_line_id = sil.sales_order_line_id AND dcl.lot_no IS NOT NULL) AS lot_no,
                 COALESCE((SELECT SUM(srl.qty) FROM sales_return_line srl WHERE srl.sales_invoice_line_id = sil.sales_invoice_line_id), 0)::text AS returned_qty
            FROM sales_invoice_line sil JOIN item i ON i.item_id = sil.item_id
           WHERE sil.sales_invoice_id = $1 ORDER BY sil.line_no`,

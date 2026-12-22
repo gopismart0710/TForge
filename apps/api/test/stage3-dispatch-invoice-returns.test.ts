@@ -298,6 +298,10 @@ test("a dispatched order lists its challan and invoice, and both print with the 
   const inv = await call("GET", `/sales-invoices/${r.body.sales_invoice_id}`, dispatchToken);
   assert.equal(inv.status, 200, JSON.stringify(inv.body));
   assert.ok(inv.body.company_name && inv.body.plant_name, "invoice carries the company and plant header");
+  assert.ok("freight_amount" in inv.body && "packages_count" in inv.body, "invoice carries freight and packing");
+  const list = await call("GET", "/delivery-challans", dispatchToken);
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  assert.ok(list.body.some((c: { delivery_challan_id: string }) => c.delivery_challan_id === r.body.delivery_challan_id), "challan is on the delivery list");
 });
 
 test("an unknown package type or a bad freight amount is refused before anything is posted", async () => {
@@ -321,4 +325,39 @@ test("the Tally export includes the posted sales invoices, and no voucher fails 
   assert.deepEqual(r.body.skipped, []);
   assert.match(r.body.xml, /<VOUCHERTYPENAME>Sales<\/VOUCHERTYPENAME>/);
   assert.match(r.body.xml, /<LEDGERNAME>Sales<\/LEDGERNAME>/);
+});
+
+test("freight and packing come from the service items at their current rate, not from what is typed", async () => {
+  const svcCat = (await db.query(`INSERT INTO item_category (company_id, code, name, item_class) VALUES ($1,'SVC','Services','SERVICE') RETURNING category_id`, [companyId])).rows[0].category_id as string;
+  const freightId = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id, standard_rate) VALUES ($1,'FREIGHT','Freight',$2,$3,150.00) RETURNING item_id`, [companyId, svcCat, uomId])).rows[0].item_id as string;
+  const packId = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id, standard_rate) VALUES ($1,'PACKING','Packing',$2,$3,25.50) RETURNING item_id`, [companyId, svcCat, uomId])).rows[0].item_id as string;
+  const o = await approvedOrder("1");
+  const r = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", packages_count: 3, package_type: "CRATE", freight_amount: "999.00",
+    freight_item_id: freightId, packing_item_id: packId,
+    lines: [{ sales_order_line_id: o.lineId, qty: "1" }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const challan = (await db.query(`SELECT freight_amount::text AS f, packing_amount::text AS p FROM delivery_challan WHERE delivery_challan_id = $1`, [r.body.delivery_challan_id])).rows[0];
+  assert.equal(challan.f, "150.00", "freight is the freight item's rate");
+  assert.equal(challan.p, "76.50", "packing is 3 crates at 25.50");
+  const inv = (await db.query(`SELECT freight_amount::text AS f, packing_amount::text AS p FROM sales_invoice WHERE sales_invoice_id = $1`, [r.body.sales_invoice_id])).rows[0];
+  assert.equal(inv.f, "150.00");
+  assert.equal(inv.p, "76.50");
+});
+
+test("a packing item with no standard rate, or an item that is not a service, is refused before anything posts", async () => {
+  const svcCat = (await db.query(`SELECT category_id FROM item_category WHERE company_id = $1 AND item_class = 'SERVICE'`, [companyId])).rows[0].category_id as string;
+  const noRate = (await db.query(`INSERT INTO item (company_id, code, description, category_id, base_uom_id) VALUES ($1,'PACK-NORATE','No rate',$2,$3) RETURNING item_id`, [companyId, svcCat, uomId])).rows[0].item_id as string;
+  const o = await approvedOrder("1");
+  const noRateRes = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", packages_count: 1, packing_item_id: noRate,
+    lines: [{ sales_order_line_id: o.lineId, qty: "1" }],
+  });
+  assert.equal(noRateRes.status, 400, JSON.stringify(noRateRes.body));
+  const fgRes = await call("POST", `/sales-orders/${o.id}/dispatch`, dispatchToken, {
+    warehouse_id: fgWarehouseId, doc_date: "2026-12-13", freight_item_id: itemId,
+    lines: [{ sales_order_line_id: o.lineId, qty: "1" }],
+  });
+  assert.equal(fgRes.status, 400, JSON.stringify(fgRes.body));
 });
