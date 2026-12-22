@@ -112,6 +112,8 @@ export function Jobs() {
   const [vItem, setVItem] = useState("");
   const [vQty, setVQty] = useState("");
   const [vStore, setVStore] = useState("");
+  // A job can have several job-order processes (BOM level); the vendor section works on the one picked here.
+  const [vOpId, setVOpId] = useState("");
   const [fgStore, setFgStore] = useState("");
   const fgStores = warehouses.filter((w) => w.kind === "FINISHED");
 
@@ -262,7 +264,8 @@ export function Jobs() {
     }
   }
 
-  const subOp = ops.find((o) => o.is_subcontract);
+  const subOps = ops.filter((o) => o.is_subcontract);
+  const subOp = subOps.find((o) => o.operation_id === vOpId) ?? subOps[0];
   const vendorStores = warehouses.filter((w) => w.kind === "VENDOR");
 
   async function vendorAction(kind: "send" | "receive" | "return") {
@@ -283,12 +286,12 @@ export function Jobs() {
     setMessage(null);
     try {
       if (kind === "send") {
-        if (!subOp) throw new Error("This job has no sub-contract process.");
+        if (!subOp) throw new Error("This job has no job-order process.");
         await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-issues`,
           { item_id: vItem, qty: q, raw_warehouse_id: raw, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
         setMessage({ kind: "ok", text: `${q} sent to the vendor. It stays on the job until used or returned.` });
       } else if (kind === "receive") {
-        if (!subOp) throw new Error("This job has no sub-contract process.");
+        if (!subOp) throw new Error("This job has no job-order process.");
         await api("POST", `/job-cards/${jobId}/operations/${subOp.operation_id}/vendor-receipts`,
           { qty: q, vendor_warehouse_id: vStore }, { idempotencyKey: newKey() });
         setMessage({ kind: "ok", text: `${q} received back from the vendor. Material used at the vendor is charged to the job.` });
@@ -682,7 +685,14 @@ export function Jobs() {
       )}
       {subOp && (
         <div className="card">
-          <h3>Sub-contract (vendor): {subOp.code} {subOp.name}</h3>
+          <h3>Job order (vendor): {subOp.code} {subOp.name}</h3>
+          {subOps.length > 1 && (
+            <label>Process
+              <select value={subOp.operation_id} onChange={(e) => setVOpId(e.target.value)}>
+                {subOps.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.seq_no}. {o.code} {o.name}</option>)}
+              </select>
+            </label>
+          )}
           <p className="muted">Material sent to the vendor stays on the job until it is used or returned. Only the material is charged to the job.</p>
           <div className="grid">
             <label>Vendor store

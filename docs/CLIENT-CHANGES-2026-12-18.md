@@ -125,3 +125,4 @@ Nothing new is committed or pushed since d7507f2. Migration 064 must be applied 
 - Tests updated for the short format. API 399 pass, 0 fail. Database tests 60 pass.
 - Migration 066 is applied to the test database only; the live server needs it with a backup first.
 - New production order form (22 Dec): opened from the top button, the For list now loads the open customer order lines for the chosen bill of materials' product.
+- Job screen (22 Dec): a job with several job-order processes (set on the BOM) shows a process picker in the vendor section; each process sends and receives its own material. The process master carries no sub-contract flag; the flag is on the BOM line only.
