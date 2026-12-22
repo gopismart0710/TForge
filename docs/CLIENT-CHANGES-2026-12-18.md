@@ -124,3 +124,4 @@ Nothing new is committed or pushed since d7507f2. Migration 064 must be applied 
 - The demo seed customer is named "Coimbatore Auto Parts" (the "(same state)" text is removed from the seed). A live customer with that text must be renamed in Masters → Customers.
 - Tests updated for the short format. API 399 pass, 0 fail. Database tests 60 pass.
 - Migration 066 is applied to the test database only; the live server needs it with a backup first.
+- New production order form (22 Dec): opened from the top button, the For list now loads the open customer order lines for the chosen bill of materials' product.

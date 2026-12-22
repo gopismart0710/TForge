@@ -322,7 +322,22 @@ function NewOrderModal({ prefill, presetSlot, onClose, onDone }: { prefill?: Pla
   const [slotId, setSlotId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const lines = prefill?.open_lines ?? [];
+  // Opened from a plan row, the lines are that row's. Opened from the top button, the form loads the open order lines
+  // and offers those for the product of the chosen bill of materials.
+  const [queueLines, setQueueLines] = useState<(OpenLine & { item_code: string })[]>([]);
+  useEffect(() => {
+    if (prefill) return;
+    api<{ queue: QueueRow[] }>("GET", "/order-planning")
+      .then((r) => setQueueLines(r.queue.map((q) => ({ sales_order_line_id: q.sales_order_line_id, sales_order_no: q.sales_order_no, customer: q.customer, open_qty: q.open_qty, item_code: q.item_code }))))
+      .catch(() => setQueueLines([]));
+  }, []);
+  const bomCode = boms.find((b) => b.bom_id === bom)?.parent_code;
+  const lines: OpenLine[] = prefill ? (prefill.open_lines ?? []) : queueLines.filter((l) => l.item_code === bomCode);
+  useEffect(() => {
+    // If the chosen product changes, drop an order line that is no longer offered.
+    if (source !== "RESERVE" && !lines.some((l) => l.sales_order_line_id === source)) setSource("RESERVE");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bom, queueLines]);
   useEffect(() => {
     Promise.all([api<BomHead[]>("GET", "/boms"), api<PlantOpt[]>("GET", "/lookups/plants"), api<RouteRow[]>("GET", "/routes")]).then(([b, p, rt]) => {
       const approved = b.filter((x) => x.approved_revision !== null);
