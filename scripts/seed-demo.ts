@@ -99,7 +99,7 @@ export async function seedDemo(db: pg.Pool, code = "DEMO"): Promise<DemoIds | nu
     // Two customers: one in the same state (CGST and SGST), one in another state (IGST).
     await c.query(
       `INSERT INTO customer (company_id, code, name, state_code, credit_days) VALUES
-         ($1, 'CUST-CBE', 'Coimbatore Auto Parts (same state)', '33', 30),
+         ($1, 'CUST-CBE', 'Coimbatore Auto Parts', '33', 30),
          ($1, 'CUST-BLR', 'Bengaluru Motors Pvt Ltd (other state)', '29', 45)`,
       [companyId],
     );

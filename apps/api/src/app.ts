@@ -2847,6 +2847,16 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
             AND ($2::uuid[] IS NULL OR so.plant_id = ANY($2::uuid[]))
           ORDER BY so.doc_date, so.doc_number, sol.line_no`,
         [s.companyId, plants])).rows;
+      // Delivery schedule slots of these lines, so the planner can raise a production order against one slot.
+      const slotRows = (await ctx.db.query(
+        `SELECT sos.sales_order_line_id, sos.schedule_id, sos.seq_no, sos.due_date::text AS due_date, sos.qty::text AS qty,
+                (SELECT COALESCE(sum(po.planned_qty), 0)::text FROM production_order po
+                  WHERE po.schedule_id = sos.schedule_id AND po.status <> 'CANCELLED') AS raised_qty
+           FROM sales_order_schedule sos
+          WHERE sos.company_id = $1 AND sos.sales_order_line_id = ANY($2::uuid[])
+          ORDER BY sos.sales_order_line_id, sos.seq_no`,
+        [s.companyId, queue.map((q) => q.sales_order_line_id)])).rows;
+      const queueWithSlots = queue.map((q) => ({ ...q, slots: slotRows.filter((x) => x.sales_order_line_id === q.sales_order_line_id) }));
       const reserve = (await ctx.db.query(
         `WITH products AS (
            SELECT DISTINCT bh.parent_item_id AS item_id FROM bom_header bh JOIN bom_version bv USING (bom_id)
@@ -2864,7 +2874,7 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
            LEFT JOIN production_reserve_target rt ON rt.item_id = i.item_id AND rt.company_id = $1
           ORDER BY i.code`,
         [s.companyId, plants])).rows;
-      return { status: 200, body: { queue, reserve } };
+      return { status: 200, body: { queue: queueWithSlots, reserve } };
     },
   },
   {

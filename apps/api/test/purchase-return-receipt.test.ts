@@ -141,5 +141,5 @@ test("a receipt takes its financial year from its date; a date outside every yea
     documents: [], rate_alert_acknowledged: true, lines: [{ item_id: itemId, qty: "1", unit_rate: "1" }],
   });
   assert.equal(ok.status, 201, JSON.stringify(ok.body));
-  assert.match(ok.body.doc_number, /^GR\/2026-27\//);
+  assert.match(ok.body.doc_number, /^GR\/26-27\//);
 });

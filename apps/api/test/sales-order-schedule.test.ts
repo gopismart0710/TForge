@@ -104,3 +104,21 @@ test("an order with no schedule still saves as before", async () => {
   const o = await order(localCustomer);
   assert.equal(o.status, 201, JSON.stringify(o.body));
 });
+
+test("the order planning list carries each line's schedule slots with what is already raised against them", async () => {
+  const roleId = (await db.query(`SELECT role_id FROM role WHERE company_id = $1 AND code = 'SALES'`, [companyId])).rows[0].role_id as string;
+  await db.query(`INSERT INTO role_permission (role_id, permission_id) SELECT $1, permission_id FROM permission WHERE code = 'PRODUCTION.VIEW' ON CONFLICT DO NOTHING`, [roleId]);
+  const o = await order(localCustomer, { lines: [{ item_id: itemId, uom_id: uomId, qty: "10", rate: "100", discount_pct: "0", tax_rate_pct: "18",
+    schedule: [{ due_date: "2027-02-01", qty: "7" }, { due_date: "2027-02-15", qty: "3" }] }] });
+  assert.equal(o.status, 201, JSON.stringify(o.body));
+  // The planning list only shows approved orders; this test has no approver, so the status is set directly.
+  await db.query(`UPDATE sales_order SET status = 'APPROVED' WHERE sales_order_id = $1`, [o.body.sales_order_id]);
+  const lineId = (await db.query(`SELECT sales_order_line_id FROM sales_order_line WHERE sales_order_id = $1`, [o.body.sales_order_id])).rows[0].sales_order_line_id as string;
+  const plan = await call("GET", "/order-planning");
+  assert.equal(plan.status, 200, JSON.stringify(plan.body));
+  const row = plan.body.queue.find((q: { sales_order_line_id: string }) => q.sales_order_line_id === lineId);
+  assert.ok(row, "the order line is in the planning list");
+  assert.equal(row.slots.length, 2);
+  assert.deepEqual(row.slots.map((x: { due_date: string; qty: string; raised_qty: string }) => [x.due_date, x.qty, x.raised_qty]),
+    [["2027-02-01", "7.000", "0"], ["2027-02-15", "3.000", "0"]]);
+});

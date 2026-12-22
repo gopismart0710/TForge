@@ -96,7 +96,7 @@ test("numbering: a sequence can be set; the next document number uses the new pr
   assert.equal(set.status, 200);
   assert.equal(Number(set.body.next_value), 10);
   const number = (await db.query(`SELECT next_doc_number($1,$2,$3,'PO') AS n`, [companyId, plantId, fyId])).rows[0].n as string;
-  assert.equal(number, "MIC/2026-27/0010");
+  assert.equal(number, "MIC/26-27/0010");
   const list = await call("GET", "/document-sequences", adminToken);
   const po = list.body.find((s: { doc_type: string }) => s.doc_type === "PO");
   assert.equal(po.prefix, "MIC");

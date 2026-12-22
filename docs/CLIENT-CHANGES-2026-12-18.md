@@ -112,3 +112,15 @@ Nothing new is committed or pushed since d7507f2. Migration 064 must be applied 
 - Point 5 (approval matrix): Store renamed to Inventory. No Sales section, per decision. Sample-order production orders go through the existing Production order approval (PRODUCTION_ORDER), so no new section was added. Please confirm this is what "OM approval" meant.
 - Tests: API 398 pass, 0 fail (new: service-item dispatch tests, sales order schedule tests). Database tests 60 pass.
 - Migration 065 is applied to the test database only. It must be applied to the live server with a backup before go-live.
+
+## Production plan: delivery schedule (22 Dec, uncommitted)
+- The Customer orders table on the Production plan lists each order line's schedule slots (slot number, due date, quantity, already raised) under the line.
+- "Raise for this slot" opens New production order with the order line and that slot already chosen; quantity is the slot's quantity less what is already raised.
+- Tests: API 399 pass, 0 fail. Web typecheck and build pass.
+- Open from the same screen: order number format (SO/26-27/001) and the "(same state)" text in the customer name, which is a customer master data edit.
+
+## Document numbers and demo customer name (22 Dec, uncommitted)
+- Migration 066: every document number uses the short financial year, for example SO/26-27/0001 (was SO/2026-27/0001). The counter stays 4 digits. Existing numbers are not changed.
+- The demo seed customer is named "Coimbatore Auto Parts" (the "(same state)" text is removed from the seed). A live customer with that text must be renamed in Masters → Customers.
+- Tests updated for the short format. API 399 pass, 0 fail. Database tests 60 pass.
+- Migration 066 is applied to the test database only; the live server needs it with a backup first.

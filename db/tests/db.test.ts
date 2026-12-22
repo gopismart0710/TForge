@@ -122,7 +122,7 @@ test("numbering: sequential within a financial year, with the FY code in the num
     for (let i = 0; i < 3; i++) {
       numbers.push((await c.query(`SELECT next_doc_number($1,$2,$3,'SO','SO') AS n`, [w.company, w.plant, w.fy])).rows[0].n);
     }
-    assert.deepEqual(numbers, ["SO/2026-27/0001", "SO/2026-27/0002", "SO/2026-27/0003"]);
+    assert.deepEqual(numbers, ["SO/26-27/0001", "SO/26-27/0002", "SO/26-27/0003"]);
   } finally {
     await c.end();
   }

@@ -1,6 +1,6 @@
 // Production orders: one order holds its job cards, material issues, recorded production, material returns
 // and (for owners and users with REPORT.FINANCIAL) its financial report. Live orders are grouped by plant.
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, explain, newKey, type Warehouse } from "./api";
 import { Modal } from "./Modal";
 import { RoutesTab, RouteCheckPanel, type RouteRow } from "./Routes";
@@ -76,13 +76,16 @@ type QueueRow = {
   sales_order_line_id: string; sales_order_no: string; order_date: string; customer: string; plant_code: string;
   item_code: string; item_description: string; ordered_qty: string; dispatched_qty: string; allocated_qty: string;
   open_qty: string; in_production_qty: string; free_stock_qty: string; allocated_in_plant_qty: string;
+  slots: QueueSlot[];
 };
+type QueueSlot = { schedule_id: string; seq_no: number; due_date: string; qty: string; raised_qty: string };
 
 // Customer orders as the planner sees them: what is open, what is allocated to each order, and what is still free.
 function OrderQueue({ perms }: { perms: Set<string> }) {
   const [rows, setRows] = useState<QueueRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [qty, setQty] = useState<Record<string, string>>({});
+  const [slotRaise, setSlotRaise] = useState<{ line: QueueRow; slot: QueueSlot } | null>(null);
   const canPlan = perms.has("PRODUCTION.PLAN");
   const load = () => api<{ queue: QueueRow[] }>("GET", "/order-planning").then((r) => setRows(r.queue)).catch((e) => setError(explain(e)));
   useEffect(() => { load(); }, []);
@@ -109,7 +112,8 @@ function OrderQueue({ perms }: { perms: Set<string> }) {
         </thead>
         <tbody>
           {rows.map((r) => (
-            <tr key={r.sales_order_line_id}>
+            <Fragment key={r.sales_order_line_id}>
+            <tr>
               <td>{r.sales_order_no}</td>
               <td>{r.customer}</td>
               <td>{r.plant_code}</td>
@@ -129,9 +133,38 @@ function OrderQueue({ perms }: { perms: Set<string> }) {
                 ) : "—"}
               </td>
             </tr>
+            {r.slots.length > 0 && (
+              <tr>
+                <td colSpan={9} className="muted">
+                  Delivery schedule: {r.slots.map((sl) => {
+                    const left = Number(sl.qty) - Number(sl.raised_qty);
+                    return (
+                      <span key={sl.schedule_id} style={{ marginRight: 16 }}>
+                        Slot {sl.seq_no} due {sl.due_date}: {sl.qty}, raised {sl.raised_qty}{" "}
+                        {canPlan && left > 0 && <button type="button" className="link" onClick={() => setSlotRaise({ line: r, slot: sl })}>Raise for this slot</button>}
+                      </span>
+                    );
+                  })}
+                </td>
+              </tr>
+            )}
+            </Fragment>
           ))}
         </tbody>
       </table>
+      {slotRaise && (
+        <NewOrderModal
+          prefill={{
+            item_id: "", item_code: slotRaise.line.item_code, item_description: slotRaise.line.item_description,
+            open_so_qty: slotRaise.line.open_qty, reserve_target: "0", available_qty: "0",
+            in_production_qty: slotRaise.line.in_production_qty, to_produce_qty: slotRaise.line.open_qty,
+            open_lines: [{ sales_order_line_id: slotRaise.line.sales_order_line_id, sales_order_no: slotRaise.line.sales_order_no, customer: slotRaise.line.customer, open_qty: slotRaise.line.open_qty }],
+          }}
+          presetSlot={{ line_id: slotRaise.line.sales_order_line_id, schedule_id: slotRaise.slot.schedule_id }}
+          onClose={() => setSlotRaise(null)}
+          onDone={() => { setSlotRaise(null); load(); }}
+        />
+      )}
       <p className="muted">Allocated stock is held for that order line; other orders cannot take it. Use Raise order below to produce against an order line or for reserve.</p>
     </>
   );
@@ -274,7 +307,7 @@ function AllOrders({ perms, onOpen, reloadKey }: { perms: Set<string>; onOpen: (
   );
 }
 
-function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClose: () => void; onDone: () => void }) {
+function NewOrderModal({ prefill, presetSlot, onClose, onDone }: { prefill?: PlanRow; presetSlot?: { line_id: string; schedule_id: string }; onClose: () => void; onDone: () => void }) {
   const [boms, setBoms] = useState<BomHead[]>([]);
   const [plants, setPlants] = useState<PlantOpt[]>([]);
   const [bom, setBom] = useState("");
@@ -299,7 +332,7 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
       setBom(match?.bom_id ?? approved[0]?.bom_id ?? "");
       setPlants(p);
       setPlant(p[0]?.plant_id ?? "");
-      if (lines.length > 0) setSource(lines[0].sales_order_line_id);
+      if (lines.length > 0) setSource(presetSlot?.line_id ?? lines[0].sales_order_line_id);
     }).catch((e) => setError(explain(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -311,6 +344,15 @@ function NewOrderModal({ prefill, onClose, onDone }: { prefill?: PlanRow; onClos
       .then((r) => setSlots(r.slots))
       .catch(() => setSlots([]));
   }, [source]);
+  // Raised from a slot on the plan: pick that slot once its line's slots have loaded.
+  const presetDone = useRef(false);
+  useEffect(() => {
+    if (presetSlot && !presetDone.current && slots.some((x) => x.schedule_id === presetSlot.schedule_id)) {
+      presetDone.current = true;
+      pickSlot(presetSlot.schedule_id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slots]);
   function pickSlot(id: string) {
     setSlotId(id);
     const slot = slots.find((x) => x.schedule_id === id);
