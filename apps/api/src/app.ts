@@ -758,6 +758,9 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
           `SELECT c.item_class FROM item i JOIN item_category c ON c.category_id = i.category_id WHERE i.item_id = $1`, [parent])).rows[0]?.item_class;
         if (parentClass !== "FINISHED") throw new HttpError(400, "BUSINESS_RULE", "a bill of materials must be for a finished-goods item");
         const comps = await cleanComponents(c, s.companyId, parent, b.components);
+        // One bill of materials per finished item: changes go in as a new revision of that BOM.
+        const existingBom = (await c.query(`SELECT bom_id FROM bom_header WHERE company_id = $1 AND parent_item_id = $2`, [s.companyId, parent])).rows[0];
+        if (existingBom) throw new HttpError(409, "DUPLICATE", "this item already has a bill of materials. Open it from the list and add a new revision instead");
         const bom = (await c.query(`INSERT INTO bom_header (company_id, parent_item_id) VALUES ($1, $2) RETURNING bom_id`, [s.companyId, parent])).rows[0].bom_id as string;
         const ver = (await c.query(
           `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, 1, $2) RETURNING bom_version_id`, [bom, s.userId],
@@ -3702,6 +3705,10 @@ const purchaseRoutes: { method: string; pattern: RegExp; handler: (ctx: Ctx, pat
         const qty = requireQty(b.qty, "qty");
         // Remark for this output, kept on the production entry (shown in Recorded production).
         const remark = typeof b.remark === "string" ? b.remark.trim().slice(0, 500) : "";
+        // A rejected or scrapped quantity always needs its remark (client point: why it was short, scrap or return).
+        if ((type === "REJECTED" || type === "SCRAP") && remark === "") {
+          throw new HttpError(400, "VALIDATION", "give the remark for the rejected or scrapped quantity");
+        }
         const job = (await c.query(`SELECT 1 FROM job_card WHERE job_card_id=$1 AND company_id=$2`, [jobId, s.companyId])).rowCount;
         if (!job) throw new HttpError(404, "NOT_FOUND", "job card not found");
         const attachRemark = async () => {

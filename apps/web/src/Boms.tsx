@@ -1,6 +1,6 @@
 // Bills of material: create, amend a draft, approve, and open a new revision of an approved BOM.
 // The server enforces every rule; this screen only shows what the server returns.
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api, explain } from "./api";
 import { Modal } from "./Modal";
 import { LineGrid } from "./LineGrid";
@@ -19,68 +19,129 @@ interface Uom { uom_id: string; code: string }
 
 const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false });
 
-/** Point 4 (BOM): the second segment of a BOM. Each process in order, in-house or job order, moved up and down.
- * The lines of a process move together; a process's choice applies to all of its lines. */
-function ProcessSequence({ lines, setLines, operations, editable }: {
-  lines: Line[]; setLines: (l: Line[]) => void; operations: Operation[]; editable: boolean;
+/** Searchable picker: type to filter, pick from the list. Stores the id of the chosen option. */
+function SearchSelect({ options, value, onChange, label, placeholder }: {
+  options: { id: string; label: string }[]; value: string; onChange: (id: string) => void; label: string; placeholder?: string;
 }) {
-  // Processes in the order they first appear in the lines, with the line indexes of each.
-  const blocks: { op: string | null; idx: number[] }[] = [];
+  const listId = useId();
+  const [text, setText] = useState(options.find((o) => o.id === value)?.label ?? "");
+  useEffect(() => { setText(options.find((o) => o.id === value)?.label ?? ""); }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <>
+      <input list={listId} aria-label={label} placeholder={placeholder ?? "Type to search"} value={text}
+        onChange={(e) => {
+          const v = e.target.value;
+          setText(v);
+          const hit = options.find((o) => o.label === v);
+          if (hit) onChange(hit.id); else if (v.trim() === "") onChange("");
+        }} />
+      <datalist id={listId}>{options.map((o) => <option key={o.id} value={o.label} />)}</datalist>
+    </>
+  );
+}
+
+/** The BOM in two segments: the process sequence, and under each process its materials (entered in that order).
+ * The process's in-house or job-order choice applies to all of its materials. Each process appears once per BOM. */
+function ProcessSequence({ lines, setLines, operations, editable, componentItems, uoms, itemLabel }: {
+  lines: Line[]; setLines: (l: Line[]) => void; operations: Operation[]; editable: boolean;
+  componentItems: Item[]; uoms: Uom[]; itemLabel: (id: string) => string;
+}) {
+  // Processes in order: a block per process, with the line indexes of its materials.
+  const blocks: { op: string; idx: number[] }[] = [];
   lines.forEach((l, i) => {
-    const key = l.operation_id ?? null;
+    const key = l.operation_id ?? "";
     const hit = blocks.find((b) => b.op === key);
     if (hit) hit.idx.push(i); else blocks.push({ op: key, idx: [i] });
   });
-  const nameOf = (op: string | null) => {
-    if (op === null) return "No process (material not tied to a process)";
+  const [pick, setPick] = useState("");
+  const [pickKey, setPickKey] = useState(0);
+  const procName = (op: string) => {
+    if (op === "") return "No process";
     const o = operations.find((x) => x.operation_id === op);
     return o ? `${o.code} ${o.name}` : "Process";
   };
-  const flatten = (bs: { op: string | null; idx: number[] }[]) => bs.flatMap((b) => b.idx.map((i) => lines[i]));
-  function move(k: number, dir: -1 | 1) {
-    const j = k + dir;
-    if (j < 0 || j >= blocks.length) return;
-    const next = [...blocks];
-    [next[k], next[j]] = [next[j], next[k]];
-    setLines(flatten(next));
-  }
-  function setMode(op: string | null, sub: boolean) {
-    setLines(lines.map((l) => ((l.operation_id ?? null) === op ? { ...l, is_subcontract: sub } : l)));
-  }
-  if (lines.length === 0) return null;
+  const rowsOf = (b: { idx: number[] }) => b.idx.map((i) => lines[i]);
+  // Rebuild the lines in sequence order, replacing the rows of one process.
+  const setBlock = (k: number, rows: Line[]) => setLines(blocks.flatMap((bl, j) => (j === k ? rows : rowsOf(bl))));
+  const setMode = (k: number, sub: boolean) =>
+    setLines(lines.map((l) => ((l.operation_id ?? "") === blocks[k].op ? { ...l, is_subcontract: sub } : l)));
+  const removeBlock = (k: number) => setLines(lines.filter((_, i) => !blocks[k].idx.includes(i)));
+  const addProcess = () => {
+    if (!pick) return;
+    setLines([...lines, { ...blankLine(uoms[0]?.uom_id ?? ""), operation_id: pick, is_subcontract: false }]);
+    setPick("");
+    setPickKey((x) => x + 1);
+  };
+  const inSequence = new Set(blocks.map((b) => b.op));
+  const available = operations.filter((o) => !inSequence.has(o.operation_id)).map((o) => ({ id: o.operation_id, label: `${o.code} ${o.name}` }));
+  const componentOptions = componentItems.map((it) => ({ id: it.item_id, label: it.code }));
+
   return (
     <div className="card">
-      <h3>Process sequence</h3>
-      <p className="muted">Material moves through the processes in this order. Each process is in-house, or a job order (sent to a vendor).</p>
-      <table>
-        <thead><tr><th>#</th><th>Process</th><th>Lines</th><th>In-house or job order</th>{editable && <th />}</tr></thead>
-        <tbody>
-          {blocks.map((b, k) => {
-            const sub = !!lines[b.idx[0]]?.is_subcontract;
-            return (
-              <tr key={String(b.op)}>
-                <td>{k + 1}</td>
-                <td>{nameOf(b.op)}</td>
-                <td>{b.idx.length}</td>
-                <td>
-                  {editable && b.op !== null ? (
-                    <select value={sub ? "JOB" : "IN"} onChange={(e) => setMode(b.op, e.target.value === "JOB")} aria-label="Process mode">
-                      <option value="IN">In-house</option>
-                      <option value="JOB">Job order (vendor)</option>
-                    </select>
-                  ) : (b.op === null ? "" : sub ? "Job order (vendor)" : "In-house")}
-                </td>
-                {editable && (
-                  <td>
-                    <button type="button" className="link" onClick={() => move(k, -1)} disabled={k === 0}>Up</button>
-                    <button type="button" className="link" onClick={() => move(k, 1)} disabled={k === blocks.length - 1}>Down</button>
-                  </td>
-                )}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      <h3>Process sequence and materials</h3>
+      <p className="muted">Material moves through the processes in this order. Enter the materials of the first process, then the next. Each process is in-house, or a job order (sent to a vendor).</p>
+      {blocks.length === 0 && <p className="muted">No process yet. Add the first process.</p>}
+      {blocks.map((b, k) => {
+        const sub = !!lines[b.idx[0]]?.is_subcontract;
+        return (
+          <div key={`${b.op}-${k}`} className="card" style={{ marginBottom: 10 }}>
+            <div className="row">
+              <strong>Step {k + 1}: {procName(b.op)}</strong>
+              {editable && b.op !== "" ? (
+                <select value={sub ? "JOB" : "IN"} onChange={(e) => setMode(k, e.target.value === "JOB")} aria-label="Process mode">
+                  <option value="IN">In-house</option>
+                  <option value="JOB">Job order (vendor)</option>
+                </select>
+              ) : <span>{sub ? "Job order (vendor)" : "In-house"}</span>}
+              {editable && <button type="button" className="link" onClick={() => removeBlock(k)}>Remove process</button>}
+            </div>
+            {editable ? (
+              <LineGrid<Line>
+                rows={rowsOf(b)}
+                setRows={(rows) => setBlock(k, rows)}
+                blank={() => ({ ...blankLine(uoms[0]?.uom_id ?? ""), operation_id: b.op || null, is_subcontract: sub })}
+                addLabel="Add material"
+                addCount={[1, 5, 10]}
+                cols={[
+                  { key: "comp", head: "Material", width: "1.6fr", cell: (l, set) => (
+                    <SearchSelect options={componentOptions} value={l.component_item_id} label="Material"
+                      onChange={(id) => set({ component_item_id: id })} />) },
+                  { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
+                    <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => set({ qty_per_unit: e.target.value })} />) },
+                  { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
+                    <select value={l.uom_id} onChange={(e) => set({ uom_id: e.target.value })} aria-label="Unit">
+                      {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
+                    </select>) },
+                  { key: "scrap", head: "Scrap %", width: "0.7fr", cell: (l, set) => (
+                    <input aria-label="Scrap %" type="number" min={0} value={String(l.scrap_pct)} onChange={(e) => set({ scrap_pct: e.target.value })} />) },
+                  { key: "loss", head: "Process loss %", width: "0.8fr", cell: (l, set) => (
+                    <input aria-label="Process loss %" type="number" min={0} value={String(l.process_loss_pct)} onChange={(e) => set({ process_loss_pct: e.target.value })} />) },
+                ]}
+              />
+            ) : (
+              <table>
+                <thead><tr><th>Material</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
+                <tbody>
+                  {rowsOf(b).map((l, i) => (
+                    <tr key={i}>
+                      <td>{itemLabel(l.component_item_id)}</td><td>{l.qty_per_unit}</td>
+                      <td>{uoms.find((u) => u.uom_id === l.uom_id)?.code ?? ""}</td>
+                      <td>{String(l.scrap_pct)}</td><td>{String(l.process_loss_pct)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        );
+      })}
+      {editable && (
+        <div className="row">
+          <SearchSelect key={pickKey} options={available} value={pick} label="Process to add" placeholder="Type a process code or name"
+            onChange={(id) => setPick(id)} />
+          <button type="button" onClick={addProcess} disabled={!pick}>Add process</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -215,68 +276,8 @@ export function Boms() {
       {detail && (
         <div className="card">
           <h3>Revision {detail.revision}: {detail.status}</h3>
-          <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable={editable} />
-          {editable ? (
-            <LineGrid<Line>
-              rows={lines}
-              setRows={setLines}
-              blank={() => blankLine(uoms[0]?.uom_id ?? "")}
-              addLabel="Add line"
-              addCount={[1, 5, 10]}
-              cols={[
-                { key: "comp", head: "Component", width: "1.4fr", cell: (l, set) => (
-                  <select value={l.component_item_id} onChange={(e) => set({ component_item_id: e.target.value })} aria-label="Component">
-                    <option value="">-</option>
-                    {componentItems.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
-                  </select>) },
-                { key: "proc", head: "Process", width: "1.2fr", cell: (l, set) => (
-                  <select value={l.operation_id ?? ""} onChange={(e) => set({ operation_id: e.target.value || null })} aria-label="Process">
-                    <option value="">None</option>
-                    {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
-                  </select>) },
-                { key: "jo", head: "Job order (sent out)", width: "0.8fr", cell: (l, set) => (
-                  <input type="checkbox" aria-label="Job order" checked={!!l.is_subcontract} onChange={(e) => set({ is_subcontract: e.target.checked })} />) },
-                { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
-                  <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => set({ qty_per_unit: e.target.value })} />) },
-                { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
-                  <select value={l.uom_id} onChange={(e) => set({ uom_id: e.target.value })} aria-label="Unit">
-                    {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
-                  </select>) },
-                { key: "scrap", head: "Scrap %", width: "0.7fr", cell: (l, set) => (
-                  <input aria-label="Scrap %" type="number" min={0} value={String(l.scrap_pct)} onChange={(e) => set({ scrap_pct: e.target.value })} />) },
-                { key: "loss", head: "Process loss %", width: "0.8fr", cell: (l, set) => (
-                  <input aria-label="Process loss %" type="number" min={0} value={String(l.process_loss_pct)} onChange={(e) => set({ process_loss_pct: e.target.value })} />) },
-              ]}
-            />
-          ) : (
-          <table>
-            <thead><tr><th>Component</th><th>Process</th><th>Job order</th><th>Qty per unit</th><th>Unit</th><th>Scrap %</th><th>Process loss %</th></tr></thead>
-            <tbody>
-              {lines.map((l, i) => (
-                <tr key={i}>
-                  <td>{editable ? (
-                    <select value={l.component_item_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
-                      <option value="">-</option>
-                      {componentItems.filter((it) => it.item_id !== detail.parent_item_id).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
-                    </select>) : itemName(l.component_item_id)}</td>
-                  <td>{editable ? (
-                    <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
-                      <option value="">None</option>
-                      {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
-                    </select>) : (operations.find((o) => o.operation_id === l.operation_id)?.code ?? "")}</td>
-                  <td>{l.is_subcontract ? "Job order" : "In-house"}</td>
-                  <td>{editable ? <input value={l.qty_per_unit} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} /> : l.qty_per_unit}</td>
-                  <td>{editable ? (
-                    <select value={l.uom_id} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>
-                      {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
-                    </select>) : (uoms.find((u) => u.uom_id === l.uom_id)?.code ?? "")}</td>
-                  <td>{editable ? <input type="number" min={0} value={String(l.scrap_pct)} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, scrap_pct: e.target.value } : x))} /> : String(l.scrap_pct)}</td>
-                  <td>{editable ? <input type="number" min={0} value={String(l.process_loss_pct)} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, process_loss_pct: e.target.value } : x))} /> : String(l.process_loss_pct)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          )}
+          <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable={editable}
+            componentItems={componentItems.filter((it) => it.item_id !== detail.parent_item_id)} uoms={uoms} itemLabel={itemName} />
           <div className="row">
             {editable && <button onClick={() => void saveDraft()}>Save draft</button>}
             {editable && <button onClick={() => void approve()}>Approve</button>}
@@ -293,28 +294,15 @@ export function Boms() {
         <label className="field"><span>Parent item</span>
           <select value={parent} required onChange={(e) => setParent(e.target.value)}>
             <option value="">-</option>
-            {finishedItems.map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}
+            {finishedItems.filter((it) => !boms.some((b) => b.parent_code === it.code)).map((it) => <option key={it.item_id} value={it.item_id}>{it.code} {it.description}</option>)}
           </select></label>
-        {lines.map((l, i) => (
-          <div key={i} className="row">
-            <select value={l.component_item_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, component_item_id: e.target.value } : x))}>
-              <option value="">Component</option>
-              {componentItems.filter((it) => it.item_id !== parent).map((it) => <option key={it.item_id} value={it.item_id}>{it.code}</option>)}
-            </select>
-            <select value={l.operation_id ?? ""} onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, operation_id: e.target.value || null } : x))}>
-              <option value="">No process</option>
-              {operations.map((o) => <option key={o.operation_id} value={o.operation_id}>{o.code} {o.name}</option>)}
-            </select>
-            <input value={l.qty_per_unit} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, qty_per_unit: e.target.value } : x))} />
-            <select value={l.uom_id} required onChange={(e) => setLines(lines.map((x, j) => j === i ? { ...x, uom_id: e.target.value } : x))}>
-              {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
-            </select>
-          </div>
-        ))}
+        <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable
+          componentItems={componentItems.filter((it) => it.item_id !== parent)} uoms={uoms}
+          itemLabel={(id) => componentItems.find((it) => it.item_id === id)?.code ?? ""} />
         <div className="row">
-          <button type="button" onClick={() => setLines([...lines, blankLine(uoms[0]?.uom_id ?? "")])}>Add line</button>
           <button type="submit" disabled={!parent || lines.length === 0}>Create BOM</button>
         </div>
+        {error && <p className="error" role="alert">{error}</p>}
       </form>
         </Modal>
       )}

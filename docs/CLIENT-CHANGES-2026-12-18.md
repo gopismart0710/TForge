@@ -127,3 +127,8 @@ Nothing new is committed or pushed since d7507f2. Migration 064 must be applied 
 - New production order form (22 Dec): opened from the top button, the For list now loads the open customer order lines for the chosen bill of materials' product.
 - Job screen (22 Dec): a job with several job-order processes (set on the BOM) shows a process picker in the vendor section; each process sends and receives its own material. The process master carries no sub-contract flag; the flag is on the BOM line only.
 - BOM (22 Dec): a bill of materials can only be created for a finished-goods parent item (client point 4). Tests updated to use finished-goods parents. API 400 pass, DB 60 pass.
+- BOM screen (22 Dec): the New BOM form has two segments (process-wise materials, then process sequence with in-house or job order per process). An item that already has a BOM is not offered as a new parent, and the create error says to add a revision instead. API 400 pass, DB tests unchanged.
+
+## Job output: remark required for rejected and scrap
+
+- Recording a REJECTED or SCRAP quantity on a job now needs a remark (why it was short, and whether it goes to scrap or is returned to material). The server refuses an empty remark with 400 VALIDATION. The job screen shows a required remark field for these two outcomes.

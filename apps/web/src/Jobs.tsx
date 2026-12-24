@@ -87,6 +87,7 @@ export function Jobs() {
   const [wipReturn, setWipReturn] = useState("");
   const key = useRef<string | null>(null);
   const [outputType, setOutputType] = useState<"PRODUCED" | "REJECTED" | "SCRAP">("PRODUCED");
+  const [outRemark, setOutRemark] = useState("");
   const [outQty, setOutQty] = useState("");
   const [ops, setOps] = useState<OpRow[]>([]);
   // Points 8 and 16: time per process and the reject reasons for the open job.
@@ -351,15 +352,20 @@ export function Jobs() {
     }
     setBusy(true);
     setMessage(null);
+    if (outputType !== "PRODUCED" && outRemark.trim() === "") {
+      setMessage({ kind: "error", text: "Give the remark: why it was rejected, and whether it goes to scrap or is returned." });
+      return;
+    }
     const body = outputType === "PRODUCED"
       ? { output_type: outputType, qty: outQty, wip_warehouse_id: wip, fg_warehouse_id: fgStore }
-      : { output_type: outputType, qty: outQty };
+      : { output_type: outputType, qty: outQty, remark: outRemark.trim() };
     try {
       const r = await api<{ material_value: string }>("POST", `/job-cards/${jobId}/outputs`, body, { idempotencyKey: newKey() });
       setMessage({ kind: "ok", text: outputType === "PRODUCED"
         ? `Recorded ${outQty} produced. Material charged ${r.material_value}.`
         : `Recorded ${outQty} ${outputType.toLowerCase()}.` });
       setOutQty("");
+      setOutRemark("");
       setJobs(await api<JobRow[]>("GET", "/job-cards"));
       await loadMaterials(jobId);
     } catch (err) {
@@ -739,13 +745,18 @@ export function Jobs() {
         <label>What happened
           <select value={outputType} onChange={(e) => setOutputType(e.target.value as "PRODUCED" | "REJECTED" | "SCRAP")}>
             <option value="PRODUCED">Produced (good)</option>
-            <option value="REJECTED">Rejected</option>
+            <option value="REJECTED">Rejected (returned to the rejected store)</option>
             <option value="SCRAP">Scrap</option>
           </select>
         </label>
         <label>Quantity
           <input inputMode="decimal" value={outQty} onChange={(e) => setOutQty(e.target.value)} required />
         </label>
+        {outputType !== "PRODUCED" && (
+          <label className="full">Remark (required: why it was rejected, and whether it is scrapped or returned)
+            <input value={outRemark} onChange={(e) => setOutRemark(e.target.value)} required />
+          </label>
+        )}
         {outputType === "PRODUCED" && (
           <label>Finished goods store
             <select value={fgStore} onChange={(e) => setFgStore(e.target.value)} required>

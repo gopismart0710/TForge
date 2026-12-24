@@ -134,7 +134,7 @@ test("a reject needs a reason (REASON_REQUIRED)", async () => {
 });
 
 test("rejects are not job-level output on a routed job (ROUTED_OUTPUT)", async () => {
-  const r = await call("POST", `/job-cards/${job}/outputs`, token, { output_type: "REJECTED", qty: "1" });
+  const r = await call("POST", `/job-cards/${job}/outputs`, token, { output_type: "REJECTED", qty: "1", remark: "test remark" });
   assert.equal(r.status, 400);
   assert.equal(r.body.code, "ROUTED_OUTPUT");
 });
