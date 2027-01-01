@@ -103,10 +103,10 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                 addLabel="Add material"
                 addCount={[1, 5, 10]}
                 cols={[
-                  { key: "comp", head: "Material", width: "1.6fr", cell: (l, set) => (
+                  { key: "comp", head: "Material", width: "0.8fr", cell: (l, set) => (
                     <SearchSelect options={componentOptions} value={l.component_item_id} label="Material"
                       onChange={(id) => set({ component_item_id: id })} />) },
-                  { key: "desc", head: "Item description", width: "1.6fr", cell: (l) => (
+                  { key: "desc", head: "Item description", width: "2.4fr", cell: (l) => (
                     <span>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? ""}</span>) },
                   { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
                     <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => set({ qty_per_unit: e.target.value })} />) },
