@@ -683,7 +683,7 @@ export function SalesOrders() {
                   <div className="card" style={{ marginTop: 10 }}>
                     <h3>Delivery schedule for line {schedOpen + 1}</h3>
                     <p className="muted">Give the dates and quantities the customer will take. The slots must add up to the line quantity ({want || 0}) and go forward in date. Currently {total}.</p>
-                    <table>
+                    <table className="sched">
                       <thead><tr><th>#</th><th>Due date</th><th className="num">Qty</th><th /></tr></thead>
                       <tbody>
                         {slots.map((x, k) => (
