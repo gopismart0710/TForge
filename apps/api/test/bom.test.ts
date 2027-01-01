@@ -278,3 +278,31 @@ test("process steps are refused when the charge is negative, repeated, or not in
   assert.equal(foreign.status, 400);
   assert.equal(foreign.body.code, "REFERENCE");
 });
+
+test("costing: a line keeps its raw material rate and inward freight; the version keeps its percentages (sheet defaults when not sent)", async () => {
+  const fg = await mkFgItem();
+  const r = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg,
+    costing: { inventory_pct: "2", wastage_pct: "1.5" },
+    components: [{ component_item_id: rm1, qty_per_unit: "0.580", uom_id: uom, rmc_rate: "23.04", freight_amount: "0.093" }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(Number(r.body.components[0].rmc_rate), 23.04);
+  assert.equal(Number(r.body.components[0].freight_amount), 0.093);
+  assert.equal(Number(r.body.inventory_pct), 2);
+  assert.equal(Number(r.body.wastage_pct), 1.5);
+  assert.equal(Number(r.body.overhead_pct), 1);
+  assert.equal(Number(r.body.profit_pct), 3);
+});
+
+test("costing: quantities with more than 3 decimals are refused; bad percentages are refused", async () => {
+  const fg = await mkFgItem();
+  const q = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg, components: [{ component_item_id: rm1, qty_per_unit: "0.5801", uom_id: uom }],
+  });
+  assert.equal(q.status, 400);
+  const p = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg, costing: { profit_pct: "100" }, components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+  });
+  assert.equal(p.status, 400);
+});
