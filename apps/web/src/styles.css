@@ -39,6 +39,9 @@ input[type="date"] { width: 11em; max-width: 100%; cursor: pointer; }
 input[type="date"]::-webkit-calendar-picker-indicator { opacity: 1; cursor: pointer; }
 /* Quantity boxes in the delivery schedule: narrow and right-aligned. */
 table.sched td.num input { width: 8em; text-align: right; }
+/* The schedule table is only as wide as its columns, so Qty sits beside the date. */
+table.sched { width: auto; }
+table.sched th, table.sched td { white-space: nowrap; }
 button { padding: 9px 16px; border: 0; border-radius: 6px; background: #2b5cb8; color: #fff; font-size: 15px; cursor: pointer; }
 button:disabled { background: #9fb3bd; cursor: default; }
 button.tab { background: transparent; color: #2b5cb8; }
