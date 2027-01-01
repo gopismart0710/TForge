@@ -100,7 +100,7 @@ button.secondary { background: #5b6b7a; }
 .actions button { margin-left: 6px; }
 
 /* Point 2: entry screens open full screen, SAP/Oracle style: a fixed title bar, the form scrolls beneath it. */
-.modal-backdrop { position: sticky; top: 0; height: 100vh; box-sizing: border-box; margin: -12px -16px calc(12px - 100vh) -16px; background: #f3f6f9; display: block; padding: 0; overflow: hidden; z-index: 100; }
+.modal-backdrop { position: fixed; top: 64px; left: 230px; right: 0; bottom: 0; box-sizing: border-box; background: #f3f6f9; display: block; padding: 0; overflow: hidden; z-index: 100; }
 .modal { background: #fff; width: 100%; height: 100vh; max-width: none; border-radius: 0; padding: 0; box-shadow: none; display: flex; flex-direction: column; }
 .tabbar { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid #d5dde6; margin: 0 0 12px; }
 .tab { display: flex; align-items: center; flex: none; background: #e6ecf2; border-radius: 6px 6px 0 0; white-space: nowrap; }
