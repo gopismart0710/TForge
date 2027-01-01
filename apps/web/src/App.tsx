@@ -66,9 +66,22 @@ export function App() {
     if (!signedIn) return;
     api<{ use_warehouses: boolean }>("GET", "/company").then((c) => setUseWarehouses(c.use_warehouses)).catch(() => setUseWarehouses(true));
     api<{ username: string; permissions: string[] }>("GET", "/auth/me")
-      .then((me) => { setUsername(me.username); setPerms(new Set(me.permissions)); })
+      .then((me) => {
+        const p = new Set(me.permissions);
+        setUsername(me.username);
+        setPerms(p);
+        // Users without an inspection permission get no Inspections tab, so they do not see its error at sign-in.
+        if (!p.has("INSPECTION.CREATE") && !p.has("INSPECTION.POST")) {
+          setTabs((prev) => prev.filter((t) => t.screen !== "inspections"));
+        }
+      })
       .catch(() => { setUsername(null); setPerms(new Set()); });
   }, [signedIn]);
+
+  // If the active tab was closed or removed, make the last open tab active.
+  useEffect(() => {
+    if (tabs.length > 0 && !tabs.some((t) => tabKey(t) === activeKey)) setActiveKey(tabKey(tabs[tabs.length - 1]));
+  }, [tabs, activeKey]);
 
   // Keep the open tabs and the active tab across a page reload.
   useEffect(() => {
