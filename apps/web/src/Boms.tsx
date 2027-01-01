@@ -10,14 +10,22 @@ interface Version { bom_version_id: string; revision: number; status: string; ap
 interface Line {
   component_item_id: string; qty_per_unit: string; uom_id: string;
   scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean; operation_id?: string | null;
-  is_subcontract?: boolean;
+  is_subcontract?: boolean; rmc_rate?: string | number; freight_amount?: string | number;
 }
+interface Costing { inventory_pct: string; wastage_pct: string; overhead_pct: string; transport_pct: string; profit_pct: string }
 interface Operation { operation_id: string; code: string; name: string; is_active?: boolean }
-interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[] }
+interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[];
+  processes?: { charge_per_unit: string; code?: string; name?: string }[];
+  inventory_pct?: string; wastage_pct?: string; overhead_pct?: string; transport_pct?: string; profit_pct?: string }
+const DEFAULT_COSTING: Costing = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3" };
 interface Item { item_id: string; code: string; description: string; is_active?: boolean }
 interface Uom { uom_id: string; code: string }
 
-const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false });
+const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false, rmc_rate: "0", freight_amount: "0" });
+const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const money = (n: number) => n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** BOM rate of one line, as on the costing sheet: qty x raw material rate, plus inward freight. */
+const lineBomRate = (l: Line) => num(l.qty_per_unit) * num(l.rmc_rate) + num(l.freight_amount);
 
 /** Searchable picker: type to filter, pick from the list. Stores the id of the chosen option. */
 function SearchSelect({ options, value, onChange, label, placeholder }: {
@@ -114,11 +122,16 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                     <select value={l.uom_id} onChange={(e) => set({ uom_id: e.target.value })} aria-label="Unit">
                       {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
                     </select>) },
+                  { key: "rmc", head: "RMC rate", width: "0.8fr", cell: (l, set) => (
+                    <input aria-label="RMC rate" inputMode="decimal" value={String(l.rmc_rate ?? "0")} onChange={(e) => set({ rmc_rate: e.target.value })} />) },
+                  { key: "freight", head: "Inward freight", width: "0.8fr", cell: (l, set) => (
+                    <input aria-label="Inward freight" inputMode="decimal" value={String(l.freight_amount ?? "0")} onChange={(e) => set({ freight_amount: e.target.value })} />) },
+                  { key: "bomrate", head: "BOM rate", width: "0.8fr", cell: (l) => <span>{money(lineBomRate(l))}</span> },
                 ]}
               />
             ) : (
               <table>
-                <thead><tr><th>Material</th><th>Item description</th><th>Qty per unit</th><th>Unit</th></tr></thead>
+                <thead><tr><th>Material</th><th>Item description</th><th>Qty per unit</th><th>Unit</th><th>RMC rate</th><th>Inward freight</th><th>BOM rate</th></tr></thead>
                 <tbody>
                   {rowsOf(b).map((l, i) => (
                     <tr key={i}>
@@ -126,7 +139,10 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                       <td>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? ""}</td>
                       <td>{l.qty_per_unit}</td>
                       <td>{uoms.find((u) => u.uom_id === l.uom_id)?.code ?? ""}</td>
-                                          </tr>
+                      <td>{String(l.rmc_rate ?? "0")}</td>
+                      <td>{String(l.freight_amount ?? "0")}</td>
+                      <td>{money(lineBomRate(l))}</td>
+                    </tr>
                   ))}
                 </tbody>
               </table>
@@ -145,6 +161,56 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
   );
 }
 
+/** The costing of a BOM as on the HLW80A sheet. Percentages are editable on a draft; the amounts follow from them. */
+function CostSummary({ lines, processes, costing, setCosting, editable }: {
+  lines: Line[]; processes: { charge_per_unit: string; code?: string; name?: string }[];
+  costing: Costing; setCosting: (c: Costing) => void; editable: boolean;
+}) {
+  const rawMaterial = lines.reduce((a, l) => a + num(l.qty_per_unit) * num(l.rmc_rate), 0);
+  const freight = lines.reduce((a, l) => a + num(l.freight_amount), 0);
+  const totalRaw = rawMaterial + freight; // sum of the BOM rates
+  const inventory = totalRaw * num(costing.inventory_pct) / 100;
+  const wastage = totalRaw * num(costing.wastage_pct) / 100;
+  const total = totalRaw + inventory + wastage;
+  const processCost = processes.reduce((a, p) => a + num(p.charge_per_unit), 0);
+  const overheads = total * num(costing.overhead_pct) / 100;
+  const transport = totalRaw * num(costing.transport_pct) / 100;
+  const profit = total * num(costing.profit_pct) / 100;
+  const costPerAssy = total + processCost + overheads + transport + profit;
+  const pctRow = (label: string, key: keyof Costing, amount: number) => (
+    <tr key={key}>
+      <td>{label}</td>
+      <td>{editable ? <input aria-label={label + " %"} type="number" min={0} step="0.01" value={costing[key]}
+        onChange={(e) => setCosting({ ...costing, [key]: e.target.value })} /> : `${costing[key]}%`}</td>
+      <td style={{ textAlign: "right" }}>{money(amount)}</td>
+    </tr>
+  );
+  return (
+    <div className="card">
+      <h3>Costing per assembly</h3>
+      <table>
+        <thead><tr><th>Item</th><th>%</th><th style={{ textAlign: "right" }}>Rs</th></tr></thead>
+        <tbody>
+          <tr><td>Raw material cost</td><td /><td style={{ textAlign: "right" }}>{money(rawMaterial)}</td></tr>
+          <tr><td>Inward freight</td><td /><td style={{ textAlign: "right" }}>{money(freight)}</td></tr>
+          <tr><td><b>Total raw material cost</b></td><td /><td style={{ textAlign: "right" }}><b>{money(totalRaw)}</b></td></tr>
+          {pctRow("Inventory", "inventory_pct", inventory)}
+          {pctRow("Wastage", "wastage_pct", wastage)}
+          <tr><td>Total</td><td /><td style={{ textAlign: "right" }}>{money(total)}</td></tr>
+          {processes.map((p, i) => (
+            <tr key={"proc" + i}><td>Process cost: {p.code ?? ""} {p.name ?? ""}</td><td /><td style={{ textAlign: "right" }}>{money(num(p.charge_per_unit))}</td></tr>
+          ))}
+          {processes.length === 0 && <tr><td>Process cost</td><td /><td style={{ textAlign: "right" }}>{money(0)}</td></tr>}
+          {pctRow("Overheads", "overhead_pct", overheads)}
+          {pctRow("Transport", "transport_pct", transport)}
+          {pctRow("Profit", "profit_pct", profit)}
+          <tr><td><b>Cost per assembly</b></td><td /><td style={{ textAlign: "right" }}><b>{money(costPerAssy)}</b></td></tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function Boms() {
   const [newOpen, setNewOpen] = useState(false);
   const [boms, setBoms] = useState<BomRow[]>([]);
@@ -157,6 +223,8 @@ export function Boms() {
   const [versions, setVersions] = useState<Version[]>([]);
   const [detail, setDetail] = useState<VersionDetail | null>(null);
   const [lines, setLines] = useState<Line[]>([]);
+  const [costing, setCosting] = useState<Costing>(DEFAULT_COSTING);
+  const [processes, setProcesses] = useState<{ charge_per_unit: string; code?: string; name?: string }[]>([]);
   const [parent, setParent] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -188,6 +256,8 @@ export function Boms() {
       const d = await api<VersionDetail>("GET", `/bom-versions/${id}`);
       setDetail(d);
       setLines(d.components.map((c) => ({ ...c, qty_per_unit: String(c.qty_per_unit) })));
+      setCosting({ inventory_pct: d.inventory_pct ?? "1.25", wastage_pct: d.wastage_pct ?? "1", overhead_pct: d.overhead_pct ?? "1", transport_pct: d.transport_pct ?? "1", profit_pct: d.profit_pct ?? "3" });
+      setProcesses(d.processes ?? []);
     } catch (err) { setError(explain(err)); }
   }
 
@@ -197,6 +267,7 @@ export function Boms() {
     try {
       const created = await api<VersionDetail>("POST", "/boms", {
         parent_item_id: parent,
+        costing,
         components: lines.map((l) => ({ ...l, qty_per_unit: l.qty_per_unit, scrap_pct: Number(l.scrap_pct), process_loss_pct: Number(l.process_loss_pct) })),
       });
       setMessage("BOM created as a draft.");
@@ -211,6 +282,7 @@ export function Boms() {
     setError(null); setMessage(null);
     try {
       await api("PATCH", `/bom-versions/${detail.bom_version_id}/components`, {
+        costing,
         components: lines.map((l) => ({ ...l, scrap_pct: Number(l.scrap_pct), process_loss_pct: Number(l.process_loss_pct) })),
       });
       setMessage("Draft saved.");
@@ -233,7 +305,7 @@ export function Boms() {
     if (!detail) return;
     setError(null); setMessage(null);
     try {
-      const d = await api<VersionDetail>("POST", `/boms/${detail.bom_id}/revisions`, { components: lines });
+      const d = await api<VersionDetail>("POST", `/boms/${detail.bom_id}/revisions`, { components: lines, costing });
       setMessage(`Revision ${d.revision} opened as a draft.`);
       await openBom(detail.bom_id);
       await loadLists();
@@ -277,6 +349,7 @@ export function Boms() {
           <h3>Revision {detail.revision}: {detail.status}</h3>
           <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable={editable}
             componentItems={componentItems.filter((it) => it.item_id !== detail.parent_item_id)} uoms={uoms} itemLabel={itemName} />
+          <CostSummary lines={lines} processes={processes} costing={costing} setCosting={setCosting} editable={editable} />
           <div className="row">
             {editable && <button onClick={() => void saveDraft()}>Save draft</button>}
             {editable && <button onClick={() => void approve()}>Approve</button>}
@@ -298,6 +371,7 @@ export function Boms() {
         <ProcessSequence lines={lines} setLines={setLines} operations={operations} editable
           componentItems={componentItems.filter((it) => it.item_id !== parent)} uoms={uoms}
           itemLabel={(id) => componentItems.find((it) => it.item_id === id)?.code ?? ""} />
+        <CostSummary lines={lines} processes={[]} costing={costing} setCosting={setCosting} editable />
         <div className="row">
           <button type="submit" disabled={!parent || lines.length === 0}>Create BOM</button>
         </div>

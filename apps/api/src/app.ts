@@ -375,7 +375,7 @@ function requestHash(path: string, body: unknown): string {
 /** Rule refusals raised by the database. Each message starts with its code. */
 // ---- BOMs ------------------------------------------------------------------------------------------
 
-const QTY_TEXT = /^\d{1,12}(\.\d{1,6})?$/;
+const QTY_TEXT = /^\d{1,12}(\.\d{1,3})?$/;
 
 interface ComponentRow {
   line_no: number;
@@ -387,6 +387,26 @@ interface ComponentRow {
   reserve_at_release: boolean;
   operation_id: string | null;
   is_subcontract: boolean;
+  rmc_rate: string;
+  freight_amount: string;
+}
+
+const MONEY_TEXT = /^\d{1,10}(\.\d{1,4})?$/;
+const PCT_TEXT = /^\d{1,3}(\.\d{1,4})?$/;
+const COSTING_DEFAULTS = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3" } as const;
+
+/** Reads the costing percentages of a BOM version. Missing ones take the HLW80A sheet defaults. */
+function cleanCosting(raw: unknown): Record<keyof typeof COSTING_DEFAULTS, string> {
+  const src = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const out = { ...COSTING_DEFAULTS } as Record<keyof typeof COSTING_DEFAULTS, string>;
+  for (const k of Object.keys(COSTING_DEFAULTS) as (keyof typeof COSTING_DEFAULTS)[]) {
+    const v = src[k];
+    if (v === undefined || v === null || v === "") continue;
+    const t = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+    if (!PCT_TEXT.test(t) || Number(t) >= 100) throw new HttpError(400, "VALIDATION", `${k} must be from 0 to under 100, with up to 4 decimals`);
+    out[k] = t;
+  }
+  return out;
 }
 
 /** Checks the component lines of a BOM version. Every item and unit must exist, be active and belong to the company. */
@@ -407,7 +427,7 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
     seen.add(item);
     const qty = String(row.qty_per_unit ?? "");
     if (!QTY_TEXT.test(qty) || Number(qty) <= 0) {
-      throw new HttpError(400, "VALIDATION", `${where}.qty_per_unit must be a positive number with up to 6 decimals`);
+      throw new HttpError(400, "VALIDATION", `${where}.qty_per_unit must be a positive number with up to 3 decimals`);
     }
     const pct = (v: unknown, name: string): number => {
       if (v === undefined) return 0;
@@ -430,7 +450,15 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
     const uomOk = (await c.query(`SELECT 1 FROM uom WHERE uom_id = $1 AND company_id = $2 AND is_active`, [uom, company])).rowCount;
     if (!itemOk) throw new HttpError(400, "REFERENCE", `${where}.component_item_id does not exist, or is deactivated, in this company`);
     if (!uomOk) throw new HttpError(400, "REFERENCE", `${where}.uom_id does not exist, or is deactivated, in this company`);
+    const money = (v: unknown, name: string): string => {
+      if (v === undefined || v === null || v === "") return "0";
+      const t = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+      if (!MONEY_TEXT.test(t)) throw new HttpError(400, "VALIDATION", `${where}.${name} must be an amount with up to 4 decimals`);
+      return t;
+    };
     out.push({
+      rmc_rate: money(row.rmc_rate, "rmc_rate"),
+      freight_amount: money(row.freight_amount, "freight_amount"),
       line_no: i + 1,
       component_item_id: item,
       qty_per_unit: qty,
@@ -459,9 +487,9 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
 async function insertComponents(c: PoolClient, version: string, rows: ComponentRow[]): Promise<void> {
   for (const r of rows) {
     await c.query(
-      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release, operation_id, is_subcontract)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release, r.operation_id, r.is_subcontract],
+      `INSERT INTO bom_component (bom_version_id, line_no, component_item_id, qty_per_unit, uom_id, scrap_pct, process_loss_pct, reserve_at_release, operation_id, is_subcontract, rmc_rate, freight_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [version, r.line_no, r.component_item_id, r.qty_per_unit, r.uom_id, r.scrap_pct, r.process_loss_pct, r.reserve_at_release, r.operation_id, r.is_subcontract, r.rmc_rate, r.freight_amount],
     );
   }
 }
@@ -509,7 +537,9 @@ async function insertProcesses(c: PoolClient, version: string, rows: ProcessRow[
 /** Reads a BOM version with its components, after any change. */
 async function readVersion(c: PoolClient | Pool, company: string, version: string): Promise<Record<string, unknown> | null> {
   const head = (await c.query(
-    `SELECT bv.bom_version_id, bv.bom_id, bv.revision, bv.status, bv.approved_by, bv.approved_at, bh.parent_item_id
+    `SELECT bv.bom_version_id, bv.bom_id, bv.revision, bv.status, bv.approved_by, bv.approved_at, bh.parent_item_id,
+            bv.inventory_pct::text AS inventory_pct, bv.wastage_pct::text AS wastage_pct, bv.overhead_pct::text AS overhead_pct,
+            bv.transport_pct::text AS transport_pct, bv.profit_pct::text AS profit_pct
        FROM bom_version bv JOIN bom_header bh USING (bom_id)
       WHERE bv.bom_version_id = $1 AND bh.company_id = $2`,
     [version, company],
@@ -517,7 +547,8 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
   if (!head) return null;
   const components = (await c.query(
     `SELECT line_no, component_item_id, qty_per_unit::text AS qty_per_unit, uom_id, operation_id,
-            scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release, is_subcontract
+            scrap_pct::text AS scrap_pct, process_loss_pct::text AS process_loss_pct, reserve_at_release, is_subcontract,
+            rmc_rate::text AS rmc_rate, freight_amount::text AS freight_amount
        FROM bom_component WHERE bom_version_id = $1 ORDER BY line_no`,
     [version],
   )).rows;
@@ -808,9 +839,12 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         // One bill of materials per finished item: changes go in as a new revision of that BOM.
         const existingBom = (await c.query(`SELECT bom_id FROM bom_header WHERE company_id = $1 AND parent_item_id = $2`, [s.companyId, parent])).rows[0];
         if (existingBom) throw new HttpError(409, "DUPLICATE", "this item already has a bill of materials. Open it from the list and add a new revision instead");
+        const costing = cleanCosting((b as Record<string, unknown>).costing);
         const bom = (await c.query(`INSERT INTO bom_header (company_id, parent_item_id) VALUES ($1, $2) RETURNING bom_id`, [s.companyId, parent])).rows[0].bom_id as string;
         const ver = (await c.query(
-          `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, 1, $2) RETURNING bom_version_id`, [bom, s.userId],
+          `INSERT INTO bom_version (bom_id, revision, created_by, inventory_pct, wastage_pct, overhead_pct, transport_pct, profit_pct)
+           VALUES ($1, 1, $2, $3, $4, $5, $6, $7) RETURNING bom_version_id`,
+          [bom, s.userId, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
@@ -832,8 +866,11 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         const comps = await cleanComponents(c, s.companyId, hdr.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
         const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
         const rev = (await c.query(`SELECT coalesce(max(revision), 0) + 1 AS r FROM bom_version WHERE bom_id = $1`, [bom])).rows[0].r as number;
+        const costing = cleanCosting(((ctx.body ?? {}) as Record<string, unknown>).costing);
         const ver = (await c.query(
-          `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, $2, $3) RETURNING bom_version_id`, [bom, rev, s.userId],
+          `INSERT INTO bom_version (bom_id, revision, created_by, inventory_pct, wastage_pct, overhead_pct, transport_pct, profit_pct)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING bom_version_id`,
+          [bom, rev, s.userId, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
@@ -856,6 +893,11 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         if (v.status !== "DRAFT") throw new HttpError(400, "BOM_NOT_DRAFT", "only a draft can be amended; open a new revision instead");
         const comps = await cleanComponents(c, s.companyId, v.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
         const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
+        const costing = cleanCosting(((ctx.body ?? {}) as Record<string, unknown>).costing);
+        await c.query(
+          `UPDATE bom_version SET inventory_pct=$2, wastage_pct=$3, overhead_pct=$4, transport_pct=$5, profit_pct=$6 WHERE bom_version_id = $1`,
+          [ver, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
+        );
         await c.query(`DELETE FROM bom_component WHERE bom_version_id = $1`, [ver]);
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
