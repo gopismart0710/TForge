@@ -12,12 +12,17 @@ interface Line {
   scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean; operation_id?: string | null;
   is_subcontract?: boolean; rmc_rate?: string | number; freight_amount?: string | number;
 }
-interface Costing { inventory_pct: string; wastage_pct: string; overhead_pct: string; transport_pct: string; profit_pct: string }
+type CostKey = "inventory" | "wastage" | "overhead" | "transport" | "profit";
+type CostMode = "PCT" | "AMT";
+interface Costing { inventory_pct: string; wastage_pct: string; overhead_pct: string; transport_pct: string; profit_pct: string;
+  inventory_mode: CostMode; wastage_mode: CostMode; overhead_mode: CostMode; transport_mode: CostMode; profit_mode: CostMode }
 interface Operation { operation_id: string; code: string; name: string; is_active?: boolean }
 interface VersionDetail { bom_version_id: string; bom_id: string; revision: number; status: string; parent_item_id: string; components: Line[];
   processes?: { charge_per_unit: string; code?: string; name?: string }[];
-  inventory_pct?: string; wastage_pct?: string; overhead_pct?: string; transport_pct?: string; profit_pct?: string }
-const DEFAULT_COSTING: Costing = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3" };
+  inventory_pct?: string; wastage_pct?: string; overhead_pct?: string; transport_pct?: string; profit_pct?: string;
+  inventory_mode?: CostMode; wastage_mode?: CostMode; overhead_mode?: CostMode; transport_mode?: CostMode; profit_mode?: CostMode }
+const DEFAULT_COSTING: Costing = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3",
+  inventory_mode: "PCT", wastage_mode: "PCT", overhead_mode: "PCT", transport_mode: "PCT", profit_mode: "PCT" };
 interface Item { item_id: string; code: string; description: string; is_active?: boolean }
 interface Uom { uom_id: string; code: string }
 
@@ -165,7 +170,7 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
   );
 }
 
-/** The costing of a BOM as on the HLW80A sheet. Percentages are editable on a draft; the amounts follow from them. */
+/** The costing of a BOM as on the HLW80A sheet. Each item is a percentage or a fixed amount (Rs), chosen per item. */
 function CostSummary({ lines, processes, costing, setCosting, editable }: {
   lines: Line[]; processes: { charge_per_unit: string; code?: string; name?: string }[];
   costing: Costing; setCosting: (c: Costing) => void; editable: boolean;
@@ -173,19 +178,35 @@ function CostSummary({ lines, processes, costing, setCosting, editable }: {
   const rawMaterial = lines.reduce((a, l) => a + num(l.qty_per_unit) * num(l.rmc_rate), 0);
   const freight = lines.reduce((a, l) => a + num(l.freight_amount), 0);
   const totalRaw = rawMaterial + freight; // sum of the BOM rates
-  const inventory = totalRaw * num(costing.inventory_pct) / 100;
-  const wastage = totalRaw * num(costing.wastage_pct) / 100;
+  const amountOf = (k: CostKey, base: number) =>
+    costing[`${k}_mode`] === "AMT" ? num(costing[`${k}_pct`]) : base * num(costing[`${k}_pct`]) / 100;
+  const inventory = amountOf("inventory", totalRaw);
+  const wastage = amountOf("wastage", totalRaw);
   const total = totalRaw + inventory + wastage;
   const processCost = processes.reduce((a, p) => a + num(p.charge_per_unit), 0);
-  const overheads = total * num(costing.overhead_pct) / 100;
-  const transport = totalRaw * num(costing.transport_pct) / 100;
-  const profit = total * num(costing.profit_pct) / 100;
+  const overheads = amountOf("overhead", total);
+  const transport = amountOf("transport", totalRaw);
+  const profit = amountOf("profit", total);
   const costPerAssy = total + processCost + overheads + transport + profit;
-  const pctRow = (label: string, key: keyof Costing, amount: number) => (
-    <tr key={key}>
+  // Typed values: digits only, at most 4 digits in all, one decimal point.
+  const setValue = (k: CostKey, v: string) => {
+    if (!/^\d*\.?\d*$/.test(v) || v.replace(".", "").length > 4) return;
+    setCosting({ ...costing, [`${k}_pct`]: v });
+  };
+  const setMode = (k: CostKey, m: CostMode) => setCosting({ ...costing, [`${k}_mode`]: m });
+  const costRow = (label: string, k: CostKey, amount: number) => (
+    <tr key={k}>
       <td>{label}</td>
-      <td>{editable ? <input aria-label={label + " %"} type="number" min={0} step="0.01" value={costing[key]}
-        onChange={(e) => setCosting({ ...costing, [key]: e.target.value })} /> : `${costing[key]}%`}</td>
+      <td>{editable ? (
+        <span className="row" style={{ gap: 4 }}>
+          <input aria-label={label + " value"} type="text" inputMode="decimal" maxLength={6} value={costing[`${k}_pct`]}
+            onChange={(e) => setValue(k, e.target.value)} style={{ width: "5em" }} />
+          <select aria-label={label + " type"} value={costing[`${k}_mode`]} onChange={(e) => setMode(k, e.target.value as CostMode)}>
+            <option value="PCT">%</option>
+            <option value="AMT">Rs</option>
+          </select>
+        </span>
+      ) : (costing[`${k}_mode`] === "AMT" ? `Rs ${costing[`${k}_pct`]}` : `${costing[`${k}_pct`]}%`)}</td>
       <td style={{ textAlign: "right" }}>{money(amount)}</td>
     </tr>
   );
@@ -193,21 +214,21 @@ function CostSummary({ lines, processes, costing, setCosting, editable }: {
     <div className="card">
       <h3>Costing per assembly</h3>
       <table>
-        <thead><tr><th>Item</th><th>%</th><th style={{ textAlign: "right" }}>Rs</th></tr></thead>
+        <thead><tr><th>Item</th><th>Value</th><th style={{ textAlign: "right" }}>Rs</th></tr></thead>
         <tbody>
           <tr><td>Raw material cost</td><td /><td style={{ textAlign: "right" }}>{money(rawMaterial)}</td></tr>
           <tr><td>Inward freight</td><td /><td style={{ textAlign: "right" }}>{money(freight)}</td></tr>
           <tr><td><b>Total raw material cost</b></td><td /><td style={{ textAlign: "right" }}><b>{money(totalRaw)}</b></td></tr>
-          {pctRow("Inventory", "inventory_pct", inventory)}
-          {pctRow("Wastage", "wastage_pct", wastage)}
+          {costRow("Inventory", "inventory", inventory)}
+          {costRow("Wastage", "wastage", wastage)}
           <tr><td>Total</td><td /><td style={{ textAlign: "right" }}>{money(total)}</td></tr>
           {processes.map((p, i) => (
             <tr key={"proc" + i}><td>Process cost: {p.code ?? ""} {p.name ?? ""}</td><td /><td style={{ textAlign: "right" }}>{money(num(p.charge_per_unit))}</td></tr>
           ))}
           {processes.length === 0 && <tr><td>Process cost</td><td /><td style={{ textAlign: "right" }}>{money(0)}</td></tr>}
-          {pctRow("Overheads", "overhead_pct", overheads)}
-          {pctRow("Transport", "transport_pct", transport)}
-          {pctRow("Profit", "profit_pct", profit)}
+          {costRow("Overheads", "overhead", overheads)}
+          {costRow("Transport", "transport", transport)}
+          {costRow("Profit", "profit", profit)}
           <tr><td><b>Cost per assembly</b></td><td /><td style={{ textAlign: "right" }}><b>{money(costPerAssy)}</b></td></tr>
         </tbody>
       </table>
@@ -260,7 +281,8 @@ export function Boms() {
       const d = await api<VersionDetail>("GET", `/bom-versions/${id}`);
       setDetail(d);
       setLines(d.components.map((c) => ({ ...c, qty_per_unit: fmt3(c.qty_per_unit), rmc_rate: fmt3Blank(c.rmc_rate), freight_amount: fmt3Blank(c.freight_amount) })));
-      setCosting({ inventory_pct: d.inventory_pct ?? "1.25", wastage_pct: d.wastage_pct ?? "1", overhead_pct: d.overhead_pct ?? "1", transport_pct: d.transport_pct ?? "1", profit_pct: d.profit_pct ?? "3" });
+      setCosting({ inventory_pct: d.inventory_pct ?? "1.25", wastage_pct: d.wastage_pct ?? "1", overhead_pct: d.overhead_pct ?? "1", transport_pct: d.transport_pct ?? "1", profit_pct: d.profit_pct ?? "3",
+        inventory_mode: d.inventory_mode ?? "PCT", wastage_mode: d.wastage_mode ?? "PCT", overhead_mode: d.overhead_mode ?? "PCT", transport_mode: d.transport_mode ?? "PCT", profit_mode: d.profit_mode ?? "PCT" });
       setProcesses(d.processes ?? []);
     } catch (err) { setError(explain(err)); }
   }
