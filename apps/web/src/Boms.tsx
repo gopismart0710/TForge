@@ -21,7 +21,11 @@ const DEFAULT_COSTING: Costing = { inventory_pct: "1.25", wastage_pct: "1", over
 interface Item { item_id: string; code: string; description: string; is_active?: boolean }
 interface Uom { uom_id: string; code: string }
 
-const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false, rmc_rate: "0", freight_amount: "0" });
+const blankLine = (uom: string): Line => ({ component_item_id: "", qty_per_unit: "1.000", uom_id: uom, scrap_pct: 0, process_loss_pct: 0, is_subcontract: false, rmc_rate: "", freight_amount: "" });
+/** Shows a quantity or rate with 3 decimals. A zero rate or freight shows blank, so no default zero is left in the column. */
+const fmt3 = (v: unknown) => Number(v).toFixed(3);
+const fmt3Blank = (v: unknown) => (Number(v) === 0 ? "" : fmt3(v));
+const THREE_DP = /^\d*(\.\d{0,3})?$/;
 const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const money = (n: number) => n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 /** BOM rate of one line, as on the costing sheet: qty x raw material rate, plus inward freight. */
@@ -117,15 +121,15 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                   { key: "desc", head: "Item description", width: "2.4fr", cell: (l) => (
                     <span>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? ""}</span>) },
                   { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
-                    <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => { if (/^\d*(\.\d{0,3})?$/.test(e.target.value)) set({ qty_per_unit: e.target.value }); }} />) },
+                    <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => { if (THREE_DP.test(e.target.value)) set({ qty_per_unit: e.target.value }); }} />) },
                   { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
                     <select value={l.uom_id} onChange={(e) => set({ uom_id: e.target.value })} aria-label="Unit">
                       {uoms.map((u) => <option key={u.uom_id} value={u.uom_id}>{u.code}</option>)}
                     </select>) },
                   { key: "rmc", head: "RMC rate", width: "0.8fr", cell: (l, set) => (
-                    <input aria-label="RMC rate" inputMode="decimal" value={String(l.rmc_rate ?? "0")} onChange={(e) => set({ rmc_rate: e.target.value })} />) },
+                    <input aria-label="RMC rate" inputMode="decimal" value={String(l.rmc_rate ?? "")} onChange={(e) => { if (THREE_DP.test(e.target.value)) set({ rmc_rate: e.target.value }); }} />) },
                   { key: "freight", head: "Inward freight", width: "0.8fr", cell: (l, set) => (
-                    <input aria-label="Inward freight" inputMode="decimal" value={String(l.freight_amount ?? "0")} onChange={(e) => set({ freight_amount: e.target.value })} />) },
+                    <input aria-label="Inward freight" inputMode="decimal" value={String(l.freight_amount ?? "")} onChange={(e) => { if (THREE_DP.test(e.target.value)) set({ freight_amount: e.target.value }); }} />) },
                   { key: "bomrate", head: "BOM rate", width: "0.8fr", cell: (l) => <span>{money(lineBomRate(l))}</span> },
                 ]}
               />
@@ -139,8 +143,8 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                       <td>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? ""}</td>
                       <td>{l.qty_per_unit}</td>
                       <td>{uoms.find((u) => u.uom_id === l.uom_id)?.code ?? ""}</td>
-                      <td>{String(l.rmc_rate ?? "0")}</td>
-                      <td>{String(l.freight_amount ?? "0")}</td>
+                      <td>{fmt3Blank(l.rmc_rate)}</td>
+                      <td>{fmt3Blank(l.freight_amount)}</td>
                       <td>{money(lineBomRate(l))}</td>
                     </tr>
                   ))}
@@ -255,7 +259,7 @@ export function Boms() {
     try {
       const d = await api<VersionDetail>("GET", `/bom-versions/${id}`);
       setDetail(d);
-      setLines(d.components.map((c) => ({ ...c, qty_per_unit: String(c.qty_per_unit) })));
+      setLines(d.components.map((c) => ({ ...c, qty_per_unit: fmt3(c.qty_per_unit), rmc_rate: fmt3Blank(c.rmc_rate), freight_amount: fmt3Blank(c.freight_amount) })));
       setCosting({ inventory_pct: d.inventory_pct ?? "1.25", wastage_pct: d.wastage_pct ?? "1", overhead_pct: d.overhead_pct ?? "1", transport_pct: d.transport_pct ?? "1", profit_pct: d.profit_pct ?? "3" });
       setProcesses(d.processes ?? []);
     } catch (err) { setError(explain(err)); }

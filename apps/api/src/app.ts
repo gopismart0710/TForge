@@ -391,7 +391,7 @@ interface ComponentRow {
   freight_amount: string;
 }
 
-const MONEY_TEXT = /^\d{1,10}(\.\d{1,4})?$/;
+const MONEY_TEXT = /^\d{1,10}(\.\d{1,3})?$/;
 const PCT_TEXT = /^\d{1,3}(\.\d{1,4})?$/;
 const COSTING_DEFAULTS = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3" } as const;
 
@@ -453,7 +453,7 @@ async function cleanComponents(c: PoolClient, company: string, parent: string, r
     const money = (v: unknown, name: string): string => {
       if (v === undefined || v === null || v === "") return "0";
       const t = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
-      if (!MONEY_TEXT.test(t)) throw new HttpError(400, "VALIDATION", `${where}.${name} must be an amount with up to 4 decimals`);
+      if (!MONEY_TEXT.test(t)) throw new HttpError(400, "VALIDATION", `${where}.${name} must be an amount with up to 3 decimals`);
       return t;
     };
     out.push({
