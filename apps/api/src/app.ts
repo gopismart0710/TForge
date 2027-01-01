@@ -466,6 +466,46 @@ async function insertComponents(c: PoolClient, version: string, rows: ComponentR
   }
 }
 
+interface ProcessRow { seq_no: number; operation_id: string; is_subcontract: boolean; charge_per_unit: string }
+
+/** Checks the process steps of a BOM version (a step may have no material lines). Null means the body did not send processes. */
+async function cleanProcesses(c: PoolClient, company: string, raw: unknown): Promise<ProcessRow[] | null> {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw new HttpError(400, "VALIDATION", "processes must be a list");
+  const out: ProcessRow[] = [];
+  const seen = new Set<string>();
+  for (const [i, item] of raw.entries()) {
+    const where = `processes[${i + 1}]`;
+    const row = bodyObject(item);
+    const op = requireUuid(row.operation_id, `${where}.operation_id`);
+    if (seen.has(op)) throw new HttpError(400, "VALIDATION", `${where}: the same process appears twice`);
+    seen.add(op);
+    const opOk = (await c.query(`SELECT 1 FROM operation WHERE operation_id = $1 AND company_id = $2 AND is_active`, [op, company])).rowCount;
+    if (!opOk) throw new HttpError(400, "REFERENCE", `${where}.operation_id does not exist, or is deactivated, in this company`);
+    if (row.is_subcontract !== undefined && typeof row.is_subcontract !== "boolean") {
+      throw new HttpError(400, "VALIDATION", `${where}.is_subcontract must be true or false`);
+    }
+    const charge = row.charge_per_unit === undefined || row.charge_per_unit === null ? "0" : String(row.charge_per_unit);
+    if (!/^\d{1,10}(\.\d{1,4})?$/.test(charge)) {
+      throw new HttpError(400, "VALIDATION", `${where}.charge_per_unit must be zero or more, with up to 4 decimals`);
+    }
+    out.push({ seq_no: i + 1, operation_id: op, is_subcontract: row.is_subcontract === true, charge_per_unit: charge });
+  }
+  return out;
+}
+
+/** Replaces the process steps of a version. Null leaves them as they are. */
+async function insertProcesses(c: PoolClient, version: string, rows: ProcessRow[] | null): Promise<void> {
+  if (rows === null) return;
+  await c.query(`DELETE FROM bom_process WHERE bom_version_id = $1`, [version]);
+  for (const r of rows) {
+    await c.query(
+      `INSERT INTO bom_process (bom_version_id, seq_no, operation_id, is_subcontract, charge_per_unit) VALUES ($1,$2,$3,$4,$5)`,
+      [version, r.seq_no, r.operation_id, r.is_subcontract, r.charge_per_unit],
+    );
+  }
+}
+
 /** Reads a BOM version with its components, after any change. */
 async function readVersion(c: PoolClient | Pool, company: string, version: string): Promise<Record<string, unknown> | null> {
   const head = (await c.query(
@@ -481,7 +521,13 @@ async function readVersion(c: PoolClient | Pool, company: string, version: strin
        FROM bom_component WHERE bom_version_id = $1 ORDER BY line_no`,
     [version],
   )).rows;
-  return { ...head, components };
+  const processes = (await c.query(
+    `SELECT bp.seq_no, bp.operation_id, o.code, o.name, bp.is_subcontract, bp.charge_per_unit::text AS charge_per_unit
+       FROM bom_process bp JOIN operation o ON o.operation_id = bp.operation_id
+      WHERE bp.bom_version_id = $1 ORDER BY bp.seq_no`,
+    [version],
+  )).rows;
+  return { ...head, components, processes };
 }
 
 // Checks and prices the counted lines of a stock count. Used by create and by editing a draft, so both follow the same rules.
@@ -758,6 +804,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
           `SELECT c.item_class FROM item i JOIN item_category c ON c.category_id = i.category_id WHERE i.item_id = $1`, [parent])).rows[0]?.item_class;
         if (parentClass !== "FINISHED") throw new HttpError(400, "BUSINESS_RULE", "a bill of materials must be for a finished-goods item");
         const comps = await cleanComponents(c, s.companyId, parent, b.components);
+        const procs = await cleanProcesses(c, s.companyId, b.processes);
         // One bill of materials per finished item: changes go in as a new revision of that BOM.
         const existingBom = (await c.query(`SELECT bom_id FROM bom_header WHERE company_id = $1 AND parent_item_id = $2`, [s.companyId, parent])).rows[0];
         if (existingBom) throw new HttpError(409, "DUPLICATE", "this item already has a bill of materials. Open it from the list and add a new revision instead");
@@ -766,6 +813,7 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
           `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, 1, $2) RETURNING bom_version_id`, [bom, s.userId],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
+        await insertProcesses(c, ver, procs);
         return { status: 201, body: await readVersion(c, s.companyId, ver) };
       });
     },
@@ -782,11 +830,13 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         const open = (await c.query(`SELECT 1 FROM bom_version WHERE bom_id = $1 AND status = 'DRAFT'`, [bom])).rowCount;
         if (open) throw new HttpError(400, "BOM_DRAFT_OPEN", "a draft revision is already open; amend that draft instead");
         const comps = await cleanComponents(c, s.companyId, hdr.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
+        const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
         const rev = (await c.query(`SELECT coalesce(max(revision), 0) + 1 AS r FROM bom_version WHERE bom_id = $1`, [bom])).rows[0].r as number;
         const ver = (await c.query(
           `INSERT INTO bom_version (bom_id, revision, created_by) VALUES ($1, $2, $3) RETURNING bom_version_id`, [bom, rev, s.userId],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
+        await insertProcesses(c, ver, procs);
         return { status: 201, body: await readVersion(c, s.companyId, ver) };
       });
     },
@@ -805,8 +855,10 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         if (!v) throw new HttpError(404, "NOT_FOUND", "BOM version not found in this company");
         if (v.status !== "DRAFT") throw new HttpError(400, "BOM_NOT_DRAFT", "only a draft can be amended; open a new revision instead");
         const comps = await cleanComponents(c, s.companyId, v.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
+        const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
         await c.query(`DELETE FROM bom_component WHERE bom_version_id = $1`, [ver]);
         await insertComponents(c, ver, comps);
+        await insertProcesses(c, ver, procs);
         return { status: 200, body: await readVersion(c, s.companyId, ver) };
       });
     },

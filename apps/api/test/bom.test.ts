@@ -209,3 +209,72 @@ test("a bill of materials can only be created for a finished-goods parent item",
   assert.equal(r.status, 400, JSON.stringify(r.body));
   assert.match(JSON.stringify(r.body), /finished-goods/);
 });
+
+// BOM processes (migration 067): a step can be a process with no material lines, e.g. a job-order pad printing step.
+async function mkProcess(tag: string, isSub: boolean): Promise<string> {
+  return (await db.query(
+    `INSERT INTO operation (company_id, code, name, is_active, inspection_required, is_subcontract) VALUES ($1,$2,$2,true,false,$3) RETURNING operation_id`,
+    [companyId, `${tag}-${randomUUID().slice(0, 6)}`, isSub])).rows[0].operation_id as string;
+}
+async function mkFgItem(): Promise<string> {
+  return (await db.query(
+    `INSERT INTO item (company_id, code, description, category_id, base_uom_id)
+     VALUES ($1,$2,$2,(SELECT category_id FROM item_category WHERE company_id=$1 AND code='FG'),$3) RETURNING item_id`,
+    [companyId, `FGPR-${randomUUID().slice(0, 8)}`, uom])).rows[0].item_id as string;
+}
+
+test("a BOM keeps its process steps in order, with a job-order charge per unit", async () => {
+  const fg = await mkFgItem();
+  const assy = await mkProcess("ASSYP", false);
+  const pad = await mkProcess("PADP", true);
+  const r = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg,
+    components: [{ component_item_id: rm1, qty_per_unit: "2", uom_id: uom, operation_id: assy }],
+    processes: [{ operation_id: assy }, { operation_id: pad, is_subcontract: true, charge_per_unit: "0.2" }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.processes.length, 2);
+  assert.equal(r.body.processes[0].operation_id, assy);
+  assert.equal(r.body.processes[0].seq_no, 1);
+  assert.equal(r.body.processes[1].operation_id, pad);
+  assert.equal(r.body.processes[1].is_subcontract, true);
+  assert.equal(Number(r.body.processes[1].charge_per_unit), 0.2);
+});
+
+test("a process step can have no material lines while the BOM keeps its materials", async () => {
+  const fg = await mkFgItem();
+  const assy = await mkProcess("ASSYONLY", false);
+  const pad = await mkProcess("PADONLY", true);
+  const r = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg,
+    components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom, operation_id: assy }],
+    processes: [{ operation_id: assy }, { operation_id: pad, is_subcontract: true, charge_per_unit: "0.2" }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.components.length, 1);
+  assert.equal(r.body.components.filter((c: { operation_id: string }) => c.operation_id === pad).length, 0);
+  assert.equal(r.body.processes.length, 2);
+});
+
+test("process steps are refused when the charge is negative, repeated, or not in this company", async () => {
+  const fg = await mkFgItem();
+  const pad = await mkProcess("PADBAD", true);
+  const neg = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg, components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+    processes: [{ operation_id: pad, charge_per_unit: "-1" }],
+  });
+  assert.equal(neg.status, 400);
+  assert.equal(neg.body.code, "VALIDATION");
+  const twice = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg, components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+    processes: [{ operation_id: pad }, { operation_id: pad }],
+  });
+  assert.equal(twice.status, 400);
+  assert.equal(twice.body.code, "VALIDATION");
+  const foreign = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg, components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+    processes: [{ operation_id: randomUUID() }],
+  });
+  assert.equal(foreign.status, 400);
+  assert.equal(foreign.body.code, "REFERENCE");
+});
