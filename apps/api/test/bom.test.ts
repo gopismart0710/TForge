@@ -306,3 +306,20 @@ test("costing: quantities with more than 3 decimals are refused; bad percentages
   });
   assert.equal(p.status, 400);
 });
+
+test("costing: each item can be a percentage or a fixed amount; the choice is kept; a percentage must stay under 100", async () => {
+  const fg = await mkFgItem();
+  const r = await call("POST", "/boms", drafterToken, {
+    parent_item_id: fg,
+    costing: { overhead_pct: "250", overhead_mode: "AMT", profit_pct: "3", profit_mode: "PCT" },
+    components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.overhead_mode, "AMT");
+  assert.equal(Number(r.body.overhead_pct), 250);
+  assert.equal(r.body.profit_mode, "PCT");
+  const bad = await call("POST", "/boms", drafterToken, {
+    parent_item_id: await mkFgItem(), costing: { profit_pct: "150", profit_mode: "PCT" }, components: [{ component_item_id: rm1, qty_per_unit: "1", uom_id: uom }],
+  });
+  assert.equal(bad.status, 400);
+});

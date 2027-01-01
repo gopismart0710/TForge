@@ -393,20 +393,38 @@ interface ComponentRow {
 
 const MONEY_TEXT = /^\d{1,10}(\.\d{1,3})?$/;
 const PCT_TEXT = /^\d{1,3}(\.\d{1,4})?$/;
-const COSTING_DEFAULTS = { inventory_pct: "1.25", wastage_pct: "1", overhead_pct: "1", transport_pct: "1", profit_pct: "3" } as const;
+const COSTING_KEYS = ["inventory", "wastage", "overhead", "transport", "profit"] as const;
+const COSTING_COLS = COSTING_KEYS.flatMap((k) => [`${k}_pct`, `${k}_mode`]);
+type Costing = Record<string, string>;
 
-/** Reads the costing percentages of a BOM version. Missing ones take the HLW80A sheet defaults. */
-function cleanCosting(raw: unknown): Record<keyof typeof COSTING_DEFAULTS, string> {
+/** Reads the five costing items of a BOM version: a percentage, or a fixed amount (mode AMT). Missing ones take the sheet defaults. */
+function cleanCosting(raw: unknown): Costing {
   const src = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
-  const out = { ...COSTING_DEFAULTS } as Record<keyof typeof COSTING_DEFAULTS, string>;
-  for (const k of Object.keys(COSTING_DEFAULTS) as (keyof typeof COSTING_DEFAULTS)[]) {
-    const v = src[k];
-    if (v === undefined || v === null || v === "") continue;
-    const t = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
-    if (!PCT_TEXT.test(t) || Number(t) >= 100) throw new HttpError(400, "VALIDATION", `${k} must be from 0 to under 100, with up to 4 decimals`);
-    out[k] = t;
+  const defaults: Record<string, string> = { inventory: "1.25", wastage: "1", overhead: "1", transport: "1", profit: "3" };
+  const out: Costing = {};
+  for (const k of COSTING_KEYS) {
+    const mode = src[`${k}_mode`] === undefined || src[`${k}_mode`] === null || src[`${k}_mode`] === "" ? "PCT" : src[`${k}_mode`];
+    if (mode !== "PCT" && mode !== "AMT") throw new HttpError(400, "VALIDATION", `${k}_mode must be PCT or AMT`);
+    const v = src[`${k}_pct`];
+    let value = defaults[k];
+    if (v !== undefined && v !== null && v !== "") {
+      value = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+      if (mode === "PCT") {
+        if (!PCT_TEXT.test(value) || Number(value) >= 100) throw new HttpError(400, "VALIDATION", `${k} percentage must be from 0 to under 100, with up to 4 decimals`);
+      } else if (!MONEY_TEXT.test(value)) {
+        throw new HttpError(400, "VALIDATION", `${k} amount must be an amount with up to 3 decimals`);
+      }
+    }
+    out[`${k}_pct`] = value;
+    out[`${k}_mode`] = mode as string;
   }
   return out;
+}
+
+/** Placeholders and values for the costing columns of a BOM version, in COSTING_COLS order. */
+function costingInsert(costing: Costing, from: number): { cols: string; marks: string; vals: string[] } {
+  const vals = COSTING_COLS.map((c) => costing[c]);
+  return { cols: COSTING_COLS.join(", "), marks: COSTING_COLS.map((_, i) => `$${from + i}`).join(", "), vals };
 }
 
 /** Checks the component lines of a BOM version. Every item and unit must exist, be active and belong to the company. */
@@ -538,8 +556,9 @@ async function insertProcesses(c: PoolClient, version: string, rows: ProcessRow[
 async function readVersion(c: PoolClient | Pool, company: string, version: string): Promise<Record<string, unknown> | null> {
   const head = (await c.query(
     `SELECT bv.bom_version_id, bv.bom_id, bv.revision, bv.status, bv.approved_by, bv.approved_at, bh.parent_item_id,
-            bv.inventory_pct::text AS inventory_pct, bv.wastage_pct::text AS wastage_pct, bv.overhead_pct::text AS overhead_pct,
-            bv.transport_pct::text AS transport_pct, bv.profit_pct::text AS profit_pct
+            bv.inventory_pct::text AS inventory_pct, bv.inventory_mode, bv.wastage_pct::text AS wastage_pct, bv.wastage_mode,
+            bv.overhead_pct::text AS overhead_pct, bv.overhead_mode, bv.transport_pct::text AS transport_pct, bv.transport_mode,
+            bv.profit_pct::text AS profit_pct, bv.profit_mode
        FROM bom_version bv JOIN bom_header bh USING (bom_id)
       WHERE bv.bom_version_id = $1 AND bh.company_id = $2`,
     [version, company],
@@ -841,10 +860,10 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         if (existingBom) throw new HttpError(409, "DUPLICATE", "this item already has a bill of materials. Open it from the list and add a new revision instead");
         const costing = cleanCosting((b as Record<string, unknown>).costing);
         const bom = (await c.query(`INSERT INTO bom_header (company_id, parent_item_id) VALUES ($1, $2) RETURNING bom_id`, [s.companyId, parent])).rows[0].bom_id as string;
+        const ci = costingInsert(costing, 3);
         const ver = (await c.query(
-          `INSERT INTO bom_version (bom_id, revision, created_by, inventory_pct, wastage_pct, overhead_pct, transport_pct, profit_pct)
-           VALUES ($1, 1, $2, $3, $4, $5, $6, $7) RETURNING bom_version_id`,
-          [bom, s.userId, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
+          `INSERT INTO bom_version (bom_id, revision, created_by, ${ci.cols}) VALUES ($1, 1, $2, ${ci.marks}) RETURNING bom_version_id`,
+          [bom, s.userId, ...ci.vals],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
@@ -867,10 +886,10 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
         const rev = (await c.query(`SELECT coalesce(max(revision), 0) + 1 AS r FROM bom_version WHERE bom_id = $1`, [bom])).rows[0].r as number;
         const costing = cleanCosting(((ctx.body ?? {}) as Record<string, unknown>).costing);
+        const ci = costingInsert(costing, 4);
         const ver = (await c.query(
-          `INSERT INTO bom_version (bom_id, revision, created_by, inventory_pct, wastage_pct, overhead_pct, transport_pct, profit_pct)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING bom_version_id`,
-          [bom, rev, s.userId, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
+          `INSERT INTO bom_version (bom_id, revision, created_by, ${ci.cols}) VALUES ($1, $2, $3, ${ci.marks}) RETURNING bom_version_id`,
+          [bom, rev, s.userId, ...ci.vals],
         )).rows[0].bom_version_id as string;
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
@@ -894,10 +913,8 @@ const routes: { method: string; pattern: RegExp; handler: (ctx: Ctx, path: strin
         const comps = await cleanComponents(c, s.companyId, v.parent_item_id as string, (ctx.body ?? {} as Record<string, unknown>).components);
         const procs = await cleanProcesses(c, s.companyId, ((ctx.body ?? {}) as Record<string, unknown>).processes);
         const costing = cleanCosting(((ctx.body ?? {}) as Record<string, unknown>).costing);
-        await c.query(
-          `UPDATE bom_version SET inventory_pct=$2, wastage_pct=$3, overhead_pct=$4, transport_pct=$5, profit_pct=$6 WHERE bom_version_id = $1`,
-          [ver, costing.inventory_pct, costing.wastage_pct, costing.overhead_pct, costing.transport_pct, costing.profit_pct],
-        );
+        const ci = costingInsert(costing, 2);
+        await c.query(`UPDATE bom_version SET ${COSTING_COLS.map((col, i) => `${col}=${ci.marks.split(", ")[i]}`).join(", ")} WHERE bom_version_id = $1`, [ver, ...ci.vals]);
         await c.query(`DELETE FROM bom_component WHERE bom_version_id = $1`, [ver]);
         await insertComponents(c, ver, comps);
         await insertProcesses(c, ver, procs);
