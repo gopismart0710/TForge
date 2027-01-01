@@ -20,12 +20,42 @@ import { Invoices, Outstanding, Receipts, SalesOrders } from "./Sales";
 
 type Screen = "owner" | "stock-moves" | "inspections" | "inward" | "orders" | "returns" | "jobs" | "material-issue" | "prod-orders" | "job-cost" | "item-cost-time" | "tally-export" | "masters" | "admin" | "boms" | "sales-orders" | "receipts" | "outstanding" | "invoices";
 
+// An open screen. Each open tab stays loaded while it is hidden, so typed entries survive switching.
+type Tab = { screen: Screen; masterKey?: string };
+const MAX_TABS = 7;
+const TABS_KEY = "tforge.tabs";
+const ACTIVE_KEY = "tforge.activeTab";
+
+function tabKey(t: Tab): string {
+  return t.masterKey ? `masters:${t.masterKey}` : t.screen;
+}
+
+// Restores the saved tabs after a page reload. The installed owner app (/?screen=owner) opens the dashboard.
+function initialTabs(): { tabs: Tab[]; active: string } {
+  let tabs: Tab[] = [];
+  let active = "";
+  try {
+    const parsed = JSON.parse(localStorage.getItem(TABS_KEY) ?? "[]");
+    if (Array.isArray(parsed)) tabs = parsed.filter((t) => t && typeof t.screen === "string").slice(-MAX_TABS);
+    active = localStorage.getItem(ACTIVE_KEY) ?? "";
+  } catch {
+    tabs = [];
+  }
+  if (new URLSearchParams(window.location.search).get("screen") === "owner") {
+    if (!tabs.some((t) => tabKey(t) === "owner")) tabs = [...tabs.slice(-(MAX_TABS - 1)), { screen: "owner" }];
+    active = "owner";
+  }
+  if (tabs.length === 0) tabs = [{ screen: "inspections" }];
+  if (!tabs.some((t) => tabKey(t) === active)) active = tabKey(tabs[tabs.length - 1]);
+  return { tabs, active };
+}
+
 export function App() {
   const [signedIn, setSignedIn] = useState(session.token !== null);
-  // The installed owner app opens straight to the dashboard (start_url /?screen=owner).
-  const [screen, setScreen] = useState<Screen>(() => (new URLSearchParams(window.location.search).get("screen") === "owner" ? "owner" : "inspections"));
+  const [init] = useState(initialTabs);
+  const [tabs, setTabs] = useState<Tab[]>(init.tabs);
+  const [activeKey, setActiveKey] = useState<string>(init.active);
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const [masterKey, setMasterKey] = useState(MASTER_TABS[0].key);
   // Warehouses are hidden for companies that switch them off (Admin → company). Loaded at sign-in.
   const [useWarehouses, setUseWarehouses] = useState(true);
   // The signed-in user's name, shown under Sign out. Loaded at sign-in.
@@ -40,6 +70,16 @@ export function App() {
       .catch(() => { setUsername(null); setPerms(new Set()); });
   }, [signedIn]);
 
+  // Keep the open tabs and the active tab across a page reload.
+  useEffect(() => {
+    try {
+      localStorage.setItem(TABS_KEY, JSON.stringify(tabs));
+      localStorage.setItem(ACTIVE_KEY, activeKey);
+    } catch {
+      // Storage may be blocked; the tabs still work for this visit.
+    }
+  }, [tabs, activeKey]);
+
   if (!signedIn) {
     return <Login onSignedIn={() => setSignedIn(true)} />;
   }
@@ -49,8 +89,34 @@ export function App() {
       await api("POST", "/auth/logout", {});
     } finally {
       session.clear();
+      try {
+        localStorage.removeItem(TABS_KEY);
+        localStorage.removeItem(ACTIVE_KEY);
+      } catch {
+        // ignore
+      }
+      setTabs([{ screen: "inspections" }]);
+      setActiveKey("inspections");
       setSignedIn(false);
     }
+  }
+
+  function openTab(t: Tab) {
+    const key = tabKey(t);
+    setTabs((prev) => {
+      if (prev.some((x) => tabKey(x) === key)) return prev;
+      let next = [...prev, t];
+      // Over the limit, the oldest tab that is not the one being opened is closed.
+      while (next.length > MAX_TABS) next = next.filter((_, i) => i !== next.findIndex((x) => tabKey(x) !== key));
+      return next;
+    });
+    setActiveKey(key);
+  }
+
+  function closeTab(key: string) {
+    const remaining = tabs.filter((x) => tabKey(x) !== key);
+    setTabs(remaining);
+    if (activeKey === key) setActiveKey(remaining.length ? tabKey(remaining[remaining.length - 1]) : "");
   }
 
   // The menu follows the module groups of the plan. A group opens and closes; "coming soon" items are shown but cannot be opened.
@@ -85,6 +151,40 @@ export function App() {
     { name: "Utilities", items: [{ label: "Admin", screen: "admin" }] },
   ];
 
+  function tabTitle(t: Tab): string {
+    if (t.masterKey) return MASTER_TABS.find((m) => m.key === t.masterKey)?.title ?? "Masters";
+    for (const g of groups) {
+      const hit = g.items.find((it) => it.screen === t.screen);
+      if (hit) return hit.label;
+    }
+    return t.screen;
+  }
+
+  function screenFor(t: Tab) {
+    const s = t.screen;
+    if (s === "owner") return <OwnerDashboard />;
+    if (s === "stock-moves") return <StockMoves />;
+    if (s === "inspections") return <Inspections />;
+    if (s === "inward") return <Inward />;
+    if (s === "orders") return <PurchaseOrders />;
+    if (s === "returns") return <PurchaseReturns />;
+    if (s === "jobs") return <Jobs />;
+    if (s === "material-issue") return <MaterialIssue />;
+    if (s === "prod-orders") return <ProductionOrders perms={perms} />;
+    if (s === "job-cost") return <JobCost />;
+    if (s === "item-cost-time") return <ItemCostTime />;
+    if (s === "tally-export") return <TallyExport />;
+    if (s === "masters") return <Masters key={t.masterKey} resKey={t.masterKey ?? MASTER_TABS[0].key} perms={perms} />;
+    if (s === "admin") return <Admin />;
+    if (s === "sales-orders") return <SalesOrders />;
+    if (s === "receipts") return <Receipts />;
+    if (s === "outstanding") return <Outstanding />;
+    if (s === "invoices") return <Invoices />;
+    return <Boms />;
+  }
+
+  const activeTab = tabs.find((t) => tabKey(t) === activeKey);
+
   return (
     <div className="shell">
       <aside className="side">
@@ -110,8 +210,8 @@ export function App() {
                 {isOpen && g.masters && MASTER_TABS.filter((t) => useWarehouses || t.key !== "warehouses").map((t) => (
                   <button
                     key={t.key}
-                    className={screen === "masters" && masterKey === t.key ? "side-sub active" : "side-sub"}
-                    onClick={() => { setScreen("masters"); setMasterKey(t.key); }}
+                    className={activeTab?.screen === "masters" && activeTab.masterKey === t.key ? "side-sub active" : "side-sub"}
+                    onClick={() => openTab({ screen: "masters", masterKey: t.key })}
                   >
                     {t.title}
                   </button>
@@ -124,8 +224,8 @@ export function App() {
                   ) : (
                     <button
                       key={it.label}
-                      className={screen === it.screen ? "side-sub active" : "side-sub"}
-                      onClick={() => setScreen(it.screen as Screen)}
+                      className={activeTab?.screen === it.screen ? "side-sub active" : "side-sub"}
+                      onClick={() => openTab({ screen: it.screen as Screen })}
                     >
                       {it.label}
                     </button>
@@ -146,10 +246,29 @@ export function App() {
         </div>
       </aside>
       <main>
-        {screen === "owner" ? <OwnerDashboard /> : screen === "stock-moves" ? <StockMoves /> : screen === "inspections" ? <Inspections /> : screen === "inward" ? <Inward /> : screen === "orders" ? <PurchaseOrders /> : screen === "returns" ? <PurchaseReturns />
-          : screen === "jobs" ? <Jobs /> : screen === "material-issue" ? <MaterialIssue /> : screen === "prod-orders" ? <ProductionOrders perms={perms} /> : screen === "job-cost" ? <JobCost /> : screen === "item-cost-time" ? <ItemCostTime /> : screen === "tally-export" ? <TallyExport /> : screen === "masters" ? <Masters key={masterKey} resKey={masterKey} perms={perms} /> : screen === "admin" ? <Admin />
-          : screen === "sales-orders" ? <SalesOrders /> : screen === "receipts" ? <Receipts /> : screen === "outstanding" ? <Outstanding /> : screen === "invoices" ? <Invoices />
-          : <Boms />}
+        <div className="tabbar" role="tablist">
+          {tabs.map((t) => {
+            const key = tabKey(t);
+            const on = key === activeKey;
+            return (
+              <div key={key} className={on ? "tab on" : "tab"}>
+                <button type="button" role="tab" aria-selected={on} className="tab-label" onClick={() => setActiveKey(key)}>
+                  {tabTitle(t)}
+                </button>
+                <button type="button" className="tab-close" aria-label={`Close ${tabTitle(t)}`} title="Close" onClick={() => closeTab(key)}>×</button>
+              </div>
+            );
+          })}
+        </div>
+        {tabs.map((t) => {
+          const key = tabKey(t);
+          return (
+            <div key={key} className="tab-page" style={{ display: key === activeKey ? "block" : "none" }}>
+              {screenFor(t)}
+            </div>
+          );
+        })}
+        {tabs.length === 0 && <p>Choose a screen from the menu.</p>}
       </main>
     </div>
   );
