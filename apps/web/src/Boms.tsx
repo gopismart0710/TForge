@@ -85,9 +85,11 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
   const onCellFocus = (k: number) => (e: React.FocusEvent<HTMLDivElement>) => {
     const el = e.target as HTMLElement;
     const col = COLUMN_OF[el.getAttribute("aria-label") ?? ""];
-    const tr = el.closest("tr") as HTMLTableRowElement | null;
-    if (!col || !tr) return;
-    setTarget({ k, row: tr.sectionRowIndex, col });
+    const rowEl = el.closest("[data-grid-row]") as HTMLElement | null;
+    if (!col || !rowEl || !rowEl.parentElement) return;
+    const rowIdx = Array.from(rowEl.parentElement.querySelectorAll(":scope > [data-grid-row]")).indexOf(rowEl);
+    if (rowIdx < 0) return;
+    setTarget({ k, row: rowIdx, col });
     setPasteErr(null);
   };
   const applyPaste = () => {
