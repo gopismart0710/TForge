@@ -68,6 +68,7 @@ function PasteColumn({ label, column, rows, uoms, componentItems, defaultUom, op
   const [text, setText] = useState("");
   const [start, setStart] = useState(1);
   const [err, setErr] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
   const decimal = /^\d+(\.\d{1,3})?$/;
   const HEADERS = ["ITEM", "MATERIAL", "CODE", "QTY", "UOM", "UNIT", "RMC RATE", "RMC", "FREIGHT", "INWARD FREIGHT"];
   const apply = () => {
@@ -99,14 +100,21 @@ function PasteColumn({ label, column, rows, uoms, componentItems, defaultUom, op
     onApply(next);
     setText("");
     setErr(null);
+    setOpen(false); // wind back after a successful paste
   };
+  if (!open) {
+    return <button type="button" onClick={() => setOpen(true)}>Paste {label}</button>;
+  }
   return (
     <div className="card" style={{ display: "inline-block", verticalAlign: "top", margin: 4, padding: 8 }}>
-      <label className="field"><span>{label}</span>
-        <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} style={{ width: "12em" }} /></label>
+      <label className="field"><span>Paste {label} column from Excel</span>
+        <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} style={{ width: "14em" }} autoFocus /></label>
       <label className="field"><span>Start at row</span>
         <input type="number" min={1} value={start} onChange={(e) => setStart(Math.max(1, Number(e.target.value) || 1))} style={{ width: "5em" }} /></label>
-      <div className="row"><button type="button" onClick={apply} disabled={!text.trim()}>Paste column</button></div>
+      <div className="row">
+        <button type="button" onClick={apply} disabled={!text.trim()}>Paste column</button>
+        <button type="button" onClick={() => { setOpen(false); setText(""); setErr(null); }}>Cancel</button>
+      </div>
       {err && <p className="error" role="alert">{err}</p>}
     </div>
   );
