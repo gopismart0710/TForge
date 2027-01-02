@@ -57,6 +57,50 @@ function SearchSelect({ options, value, onChange, label, placeholder }: {
   );
 }
 
+/** Paste material rows copied from Excel: Material code, Qty, Unit, RMC rate, Inward freight (tab-separated).
+ * Nothing is added unless every row is valid; a header row is skipped. */
+function PasteRows({ componentItems, uoms, defaultUom, op, sub, onAdd }: {
+  componentItems: Item[]; uoms: Uom[]; defaultUom: string; op: string | null; sub: boolean; onAdd: (lines: Line[]) => void;
+}) {
+  const [text, setText] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const decimal = /^\d+(\.\d{1,3})?$/;
+  const add = () => {
+    const rows = text.split(/\r?\n/).map((r) => r.trimEnd()).filter((r) => r.trim() !== "").map((r) => r.split("\t").map((c) => c.trim()));
+    const out: Line[] = [];
+    const bad: string[] = [];
+    rows.forEach((cells, i) => {
+      const [code = "", qtyRaw = "", unit = "", rmc = "", frt = ""] = cells;
+      const qty = qtyRaw.replace(/,/g, "");
+      if (i === 0 && !decimal.test(qty)) return; // header row
+      const it = componentItems.find((x) => x.code.trim().toUpperCase() === code.toUpperCase());
+      const u = uoms.find((x) => x.code.toUpperCase() === unit.toUpperCase()) ?? uoms.find((x) => x.uom_id === defaultUom);
+      const rateOk = rmc === "" || decimal.test(rmc);
+      const frtOk = frt === "" || decimal.test(frt);
+      if (!it || !decimal.test(qty) || Number(qty) <= 0 || !u || !rateOk || !frtOk) {
+        bad.push(`row ${i + 1} (${code || "blank"})`);
+        return;
+      }
+      out.push({ ...blankLine(u.uom_id), component_item_id: it.item_id, qty_per_unit: Number(qty).toFixed(3), uom_id: u.uom_id,
+        rmc_rate: rmc === "" ? "" : Number(rmc).toFixed(3), freight_amount: frt === "" ? "" : Number(frt).toFixed(3),
+        operation_id: op, is_subcontract: sub });
+    });
+    if (bad.length) { setErr(`Nothing added. Check these rows: ${bad.join("; ")}.`); return; }
+    if (out.length === 0) { setErr("Paste the rows first."); return; }
+    onAdd(out);
+    setText("");
+    setErr(null);
+  };
+  return (
+    <div className="card">
+      <label className="field"><span>Paste rows from Excel: Material code, Qty, Unit, RMC rate, Inward freight</span>
+        <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} /></label>
+      <div className="row"><button type="button" onClick={add} disabled={!text.trim()}>Add pasted rows</button></div>
+      {err && <p className="error" role="alert">{err}</p>}
+    </div>
+  );
+}
+
 /** The BOM in two segments: the process sequence, and under each process its materials (entered in that order).
  * The process's in-house or job-order choice applies to all of its materials. Each process appears once per BOM. */
 function ProcessSequence({ lines, setLines, operations, editable, componentItems, uoms, itemLabel }: {
@@ -113,6 +157,7 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
               {editable && <button type="button" className="link" onClick={() => removeBlock(k)}>Remove process</button>}
             </div>
             {editable ? (
+              <>
               <LineGrid<Line>
                 rows={rowsOf(b)}
                 setRows={(rows) => setBlock(k, rows)}
@@ -138,6 +183,9 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                   { key: "bomrate", head: "BOM rate", width: "0.8fr", cell: (l) => <span>{money(lineBomRate(l))}</span> },
                 ]}
               />
+              <PasteRows componentItems={componentItems} uoms={uoms} defaultUom={uoms[0]?.uom_id ?? ""} op={b.op || null} sub={sub}
+                onAdd={(added) => setBlock(k, [...rowsOf(b), ...added])} />
+              </>
             ) : (
               <table>
                 <thead><tr><th>Material</th><th>Item description</th><th>Qty per unit</th><th>Unit</th><th>RMC rate</th><th>Inward freight</th><th>BOM rate</th></tr></thead>
