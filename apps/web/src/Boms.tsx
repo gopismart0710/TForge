@@ -11,6 +11,8 @@ interface Line {
   component_item_id: string; qty_per_unit: string; uom_id: string;
   scrap_pct: string | number; process_loss_pct: string | number; reserve_at_release?: boolean; operation_id?: string | null;
   is_subcontract?: boolean; rmc_rate?: string | number; freight_amount?: string | number;
+  /** The name pasted from Excel, kept until a material is chosen for the row. */
+  pasted_name?: string;
 }
 type CostKey = "inventory" | "wastage" | "overhead" | "transport" | "profit";
 type CostMode = "PCT" | "AMT";
@@ -57,45 +59,54 @@ function SearchSelect({ options, value, onChange, label, placeholder }: {
   );
 }
 
-/** Paste material rows copied from Excel: Material code, Qty, Unit, RMC rate, Inward freight (tab-separated).
- * Nothing is added unless every row is valid; a header row is skipped. */
-function PasteRows({ componentItems, uoms, defaultUom, op, sub, onAdd }: {
-  componentItems: Item[]; uoms: Uom[]; defaultUom: string; op: string | null; sub: boolean; onAdd: (lines: Line[]) => void;
+/** Paste one column copied from Excel into a process block. It replaces that column from the row where the paste starts. */
+type ColumnKey = "material" | "qty" | "unit" | "rmc" | "freight";
+function PasteColumn({ label, column, rows, uoms, componentItems, defaultUom, op, sub, onApply }: {
+  label: string; column: ColumnKey; rows: Line[]; uoms: Uom[]; componentItems: Item[]; defaultUom: string;
+  op: string | null; sub: boolean; onApply: (next: Line[]) => void;
 }) {
   const [text, setText] = useState("");
+  const [start, setStart] = useState(1);
   const [err, setErr] = useState<string | null>(null);
   const decimal = /^\d+(\.\d{1,3})?$/;
-  const add = () => {
-    const rows = text.split(/\r?\n/).map((r) => r.trimEnd()).filter((r) => r.trim() !== "").map((r) => r.split("\t").map((c) => c.trim()));
-    const out: Line[] = [];
+  const HEADERS = ["ITEM", "MATERIAL", "CODE", "QTY", "UOM", "UNIT", "RMC RATE", "RMC", "FREIGHT", "INWARD FREIGHT"];
+  const apply = () => {
+    const values = text.replace(/\r?\n$/, "").split(/\r?\n/).map((v) => (v.split("\t")[0] ?? "").trim());
+    const body = values[0] !== undefined && HEADERS.includes(values[0].toUpperCase()) ? values.slice(1) : values;
     const bad: string[] = [];
-    rows.forEach((cells, i) => {
-      const [code = "", qtyRaw = "", unit = "", rmc = "", frt = ""] = cells;
-      const qty = qtyRaw.replace(/,/g, "");
-      if (i === 0 && !decimal.test(qty)) return; // header row
-      const it = componentItems.find((x) => x.code.trim().toUpperCase() === code.toUpperCase());
-      const u = uoms.find((x) => x.code.toUpperCase() === unit.toUpperCase()) ?? uoms.find((x) => x.uom_id === defaultUom);
-      const rateOk = rmc === "" || decimal.test(rmc);
-      const frtOk = frt === "" || decimal.test(frt);
-      if (!it || !decimal.test(qty) || Number(qty) <= 0 || !u || !rateOk || !frtOk) {
-        bad.push(`row ${i + 1} (${code || "blank"})`);
-        return;
+    const next = rows.map((r) => ({ ...r }));
+    body.forEach((v, i) => {
+      const idx = start - 1 + i;
+      while (next.length <= idx) next.push({ ...blankLine(defaultUom), operation_id: op, is_subcontract: sub });
+      const row = next[idx];
+      if (column === "material") {
+        const it = v === "" ? undefined : componentItems.find((x) => x.code.trim().toUpperCase() === v.toUpperCase());
+        row.component_item_id = it ? it.item_id : "";
+        row.pasted_name = v === "" || it ? undefined : v;
+      } else if (column === "unit") {
+        const u = uoms.find((x) => x.code.toUpperCase() === v.toUpperCase());
+        if (v !== "" && !u) bad.push(`row ${idx + 1} (${v})`); else if (u) row.uom_id = u.uom_id;
+      } else if (column === "qty") {
+        if (v === "" || !decimal.test(v) || Number(v) <= 0) bad.push(`row ${idx + 1} (${v || "blank"})`);
+        else row.qty_per_unit = Number(v).toFixed(3);
+      } else {
+        if (v !== "" && !decimal.test(v)) bad.push(`row ${idx + 1} (${v})`);
+        else row[column === "rmc" ? "rmc_rate" : "freight_amount"] = v === "" ? "" : Number(v).toFixed(3);
       }
-      out.push({ ...blankLine(u.uom_id), component_item_id: it.item_id, qty_per_unit: Number(qty).toFixed(3), uom_id: u.uom_id,
-        rmc_rate: rmc === "" ? "" : Number(rmc).toFixed(3), freight_amount: frt === "" ? "" : Number(frt).toFixed(3),
-        operation_id: op, is_subcontract: sub });
     });
-    if (bad.length) { setErr(`Nothing added. Check these rows: ${bad.join("; ")}.`); return; }
-    if (out.length === 0) { setErr("Paste the rows first."); return; }
-    onAdd(out);
+    if (bad.length) { setErr(`Nothing pasted. Check these values: ${bad.join("; ")}.`); return; }
+    if (body.length === 0) { setErr("Paste the column first."); return; }
+    onApply(next);
     setText("");
     setErr(null);
   };
   return (
-    <div className="card">
-      <label className="field"><span>Paste rows from Excel: Material code, Qty, Unit, RMC rate, Inward freight</span>
-        <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} /></label>
-      <div className="row"><button type="button" onClick={add} disabled={!text.trim()}>Add pasted rows</button></div>
+    <div className="card" style={{ display: "inline-block", verticalAlign: "top", margin: 4, padding: 8 }}>
+      <label className="field"><span>{label}</span>
+        <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} style={{ width: "12em" }} /></label>
+      <label className="field"><span>Start at row</span>
+        <input type="number" min={1} value={start} onChange={(e) => setStart(Math.max(1, Number(e.target.value) || 1))} style={{ width: "5em" }} /></label>
+      <div className="row"><button type="button" onClick={apply} disabled={!text.trim()}>Paste column</button></div>
       {err && <p className="error" role="alert">{err}</p>}
     </div>
   );
@@ -169,7 +180,7 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                     <SearchSelect options={componentOptions} value={l.component_item_id} label="Material"
                       onChange={(id) => set({ component_item_id: id })} />) },
                   { key: "desc", head: "Item description", width: "2.4fr", cell: (l) => (
-                    <span>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? ""}</span>) },
+                    <span>{componentItems.find((it) => it.item_id === l.component_item_id)?.description ?? l.pasted_name ?? ""}</span>) },
                   { key: "qty", head: "Qty per unit", width: "0.9fr", cell: (l, set) => (
                     <input aria-label="Qty per unit" inputMode="decimal" value={l.qty_per_unit} onChange={(e) => { if (THREE_DP.test(e.target.value)) set({ qty_per_unit: e.target.value }); }} />) },
                   { key: "uom", head: "Unit", width: "0.7fr", cell: (l, set) => (
@@ -183,8 +194,16 @@ function ProcessSequence({ lines, setLines, operations, editable, componentItems
                   { key: "bomrate", head: "BOM rate", width: "0.8fr", cell: (l) => <span>{money(lineBomRate(l))}</span> },
                 ]}
               />
-              <PasteRows componentItems={componentItems} uoms={uoms} defaultUom={uoms[0]?.uom_id ?? ""} op={b.op || null} sub={sub}
-                onAdd={(added) => setBlock(k, [...rowsOf(b), ...added])} />
+              <PasteColumn label="Material code or name" column="material" rows={rowsOf(b)} uoms={uoms} componentItems={componentItems} defaultUom={uoms[0]?.uom_id ?? ""}
+                op={b.op || null} sub={sub} onApply={(next) => setBlock(k, next)} />
+              <PasteColumn label="Qty" column="qty" rows={rowsOf(b)} uoms={uoms} componentItems={componentItems} defaultUom={uoms[0]?.uom_id ?? ""}
+                op={b.op || null} sub={sub} onApply={(next) => setBlock(k, next)} />
+              <PasteColumn label="Unit" column="unit" rows={rowsOf(b)} uoms={uoms} componentItems={componentItems} defaultUom={uoms[0]?.uom_id ?? ""}
+                op={b.op || null} sub={sub} onApply={(next) => setBlock(k, next)} />
+              <PasteColumn label="RMC rate" column="rmc" rows={rowsOf(b)} uoms={uoms} componentItems={componentItems} defaultUom={uoms[0]?.uom_id ?? ""}
+                op={b.op || null} sub={sub} onApply={(next) => setBlock(k, next)} />
+              <PasteColumn label="Inward freight" column="freight" rows={rowsOf(b)} uoms={uoms} componentItems={componentItems} defaultUom={uoms[0]?.uom_id ?? ""}
+                op={b.op || null} sub={sub} onApply={(next) => setBlock(k, next)} />
               </>
             ) : (
               <table>
